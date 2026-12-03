@@ -54,6 +54,114 @@ fn resolve_proxy_choice(proxy_override: Option<&str>, target_url: Option<&str>) 
         .map_or(ProxyChoice::Auto, ProxyChoice::Explicit)
 }
 
+/// imgenai 自家的地址（api.imgenai.net 等），国内可以直连。
+fn is_imgenai_url(url: &str) -> bool {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        })
+        .is_some_and(|host| host == "imgenai.net" || host.ends_with(".imgenai.net"))
+}
+
+/// 代理开在本机（回环地址）时返回要探测的地址；远端代理、解析不了的返回空，不探测。
+fn loopback_proxy_addrs(proxy: &str) -> Vec<std::net::SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    let proxy = proxy.trim();
+    let with_scheme = if proxy.contains("://") {
+        proxy.to_string()
+    } else {
+        format!("http://{proxy}")
+    };
+    let Ok(url) = reqwest::Url::parse(&with_scheme) else {
+        return Vec::new();
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Vec::new();
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return vec![
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        ];
+    }
+    match host.parse::<IpAddr>() {
+        Ok(ip) if ip.is_loopback() => vec![SocketAddr::from((ip, port))],
+        _ => Vec::new(),
+    }
+}
+
+/// 探测本机代理端口时最多等多久。有程序在听时回环连接几乎瞬间完成；Windows 上连没人听的
+/// 回环端口要重试约 2 秒才报「积极拒绝」，所以等不到就当没在听（误判也只是改走直连）。
+const LOCAL_PROXY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// 探测结果缓存多久：连续请求不必每次都探。
+const LOCAL_PROXY_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 本机代理有没有在听（任一地址连得上就算在听），结果缓存 [`LOCAL_PROXY_PROBE_TTL`]。
+fn local_proxy_listening(addrs: &[std::net::SocketAddr]) -> bool {
+    type ProbeCache =
+        std::collections::HashMap<Vec<std::net::SocketAddr>, (std::time::Instant, bool)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProbeCache>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let lock = || cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((checked, listening)) = lock().get(addrs)
+        && checked.elapsed() < LOCAL_PROXY_PROBE_TTL
+    {
+        return *listening;
+    }
+    let listening = addrs.iter().any(|addr| {
+        std::net::TcpStream::connect_timeout(addr, LOCAL_PROXY_PROBE_TIMEOUT).is_ok()
+    });
+    lock().insert(addrs.to_vec(), (std::time::Instant::now(), listening));
+    if !listening {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "http_client.local_proxy_down_direct",
+            serde_json::json!({
+                "proxy": addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "action": "imgenai 请求改走直连",
+            }),
+        );
+    }
+    listening
+}
+
+/// 代理软件关了或崩了、系统代理 / 代理环境变量却还指着它时，经代理的请求全部失败
+/// （Windows 报「由于目标计算机积极拒绝，无法连接」）。imgenai 自家地址国内能直连，
+/// 这种情况下改走直连。只处理开在本机的代理，远端代理不探测、照旧走。
+fn direct_when_local_proxy_down(choice: ProxyChoice, target_url: &str) -> ProxyChoice {
+    direct_when_local_proxy_down_with(choice, target_url, local_proxy_listening)
+}
+
+fn direct_when_local_proxy_down_with(
+    choice: ProxyChoice,
+    target_url: &str,
+    listening: impl FnOnce(&[std::net::SocketAddr]) -> bool,
+) -> ProxyChoice {
+    let ProxyChoice::Explicit(proxy) = &choice else {
+        return choice;
+    };
+    if !is_imgenai_url(target_url) {
+        return choice;
+    }
+    let addrs = loopback_proxy_addrs(proxy);
+    if addrs.is_empty() || listening(&addrs) {
+        return choice;
+    }
+    ProxyChoice::Direct
+}
+
+/// 供应商上游请求的代理。供应商单独设了代理（或直连）时完全按设置走；
+/// 没设、沿用系统代理时，imgenai 的地址在本机代理没开时改走直连。
+fn relay_proxy_choice(proxy: Option<&str>, base_url: &str) -> ProxyChoice {
+    let choice = resolve_proxy_choice(proxy, None);
+    if proxy.is_some() {
+        return choice;
+    }
+    direct_when_local_proxy_down(choice, base_url)
+}
+
 /// 除 UA 与代理外的 client 构建参数。
 #[derive(Default)]
 struct ClientOptions {
@@ -107,9 +215,15 @@ fn build_proxied_client_with_timeouts(
     total_timeout: Option<std::time::Duration>,
     redirect: Option<reqwest::redirect::Policy>,
 ) -> anyhow::Result<reqwest::Client> {
+    let mut proxy = resolve_proxy_choice(proxy_override, target_url);
+    if proxy_override.is_none()
+        && let Some(url) = target_url
+    {
+        proxy = direct_when_local_proxy_down(proxy, url);
+    }
     build_client_with_proxy_choice(
         user_agent,
-        &resolve_proxy_choice(proxy_override, target_url),
+        &proxy,
         ClientOptions {
             connect_timeout,
             total_timeout,
@@ -314,7 +428,7 @@ pub fn proxied_client_for_relay(
     relay: &crate::settings::RelayProfile,
 ) -> anyhow::Result<reqwest::Client> {
     let proxy = crate::relay_proxy::proxy_for_relay(relay);
-    cached_relay_client(user_agent, resolve_proxy_choice(proxy.as_deref(), None))
+    cached_relay_client(user_agent, relay_proxy_choice(proxy.as_deref(), &relay.base_url))
 }
 
 /// 代理取法与 [`proxied_client_for_relay`] 完全一致，但不进缓存，并使用调用方给的重定向策略。
@@ -328,7 +442,7 @@ pub fn relay_client_with_redirect(
     let proxy = crate::relay_proxy::proxy_for_relay(relay);
     build_client_with_proxy_choice(
         user_agent,
-        &resolve_proxy_choice(proxy.as_deref(), None),
+        &relay_proxy_choice(proxy.as_deref(), &relay.base_url),
         ClientOptions {
             redirect: Some(redirect),
             ..ClientOptions::default()
@@ -388,4 +502,138 @@ pub(crate) fn vlm_http_client_with_timeout(
         .connect_timeout(connect)
         .timeout(total))?
         .build()?)
+}
+
+#[cfg(test)]
+mod imgenai_direct_fallback_tests {
+    use super::*;
+
+    /// 拿一个刚释放、没有程序在听的本机端口。
+    fn closed_local_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    #[test]
+    fn recognizes_imgenai_hosts_only() {
+        assert!(is_imgenai_url("https://api.imgenai.net/v1"));
+        assert!(is_imgenai_url("https://imgenai.net/api/relay/subscription"));
+        assert!(is_imgenai_url("https://API.IMGENAI.NET./v1"));
+        assert!(!is_imgenai_url("https://evilimgenai.net/v1"));
+        assert!(!is_imgenai_url("https://api.imgenai.net.example.com/v1"));
+        assert!(!is_imgenai_url("https://api.openai.com/v1"));
+        assert!(!is_imgenai_url("not a url"));
+    }
+
+    #[test]
+    fn only_loopback_proxies_are_probed() {
+        assert_eq!(
+            loopback_proxy_addrs("http://127.0.0.1:7890"),
+            vec!["127.0.0.1:7890".parse().unwrap()]
+        );
+        assert_eq!(
+            loopback_proxy_addrs("127.0.0.1:7890"),
+            vec!["127.0.0.1:7890".parse().unwrap()]
+        );
+        assert_eq!(
+            loopback_proxy_addrs("socks5://[::1]:10808"),
+            vec!["[::1]:10808".parse().unwrap()]
+        );
+        assert_eq!(
+            loopback_proxy_addrs("http://user:pass@localhost:7890"),
+            vec![
+                "127.0.0.1:7890".parse().unwrap(),
+                "[::1]:7890".parse().unwrap()
+            ]
+        );
+        assert!(loopback_proxy_addrs("http://192.168.1.2:7890").is_empty());
+        assert!(loopback_proxy_addrs("http://proxy.example.com:8080").is_empty());
+    }
+
+    #[test]
+    fn dead_local_proxy_falls_back_to_direct_for_imgenai() {
+        let proxy = format!("http://127.0.0.1:{}", closed_local_port());
+        let choice = direct_when_local_proxy_down(
+            ProxyChoice::Explicit(proxy),
+            "https://api.imgenai.net/v1",
+        );
+        assert_eq!(choice, ProxyChoice::Direct);
+    }
+
+    #[test]
+    fn running_local_proxy_is_kept() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let proxy = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let choice = direct_when_local_proxy_down(
+            ProxyChoice::Explicit(proxy.clone()),
+            "https://api.imgenai.net/v1",
+        );
+        assert_eq!(choice, ProxyChoice::Explicit(proxy));
+    }
+
+    #[test]
+    fn other_hosts_and_remote_proxies_are_untouched() {
+        let dead = format!("http://127.0.0.1:{}", closed_local_port());
+        assert_eq!(
+            direct_when_local_proxy_down_with(
+                ProxyChoice::Explicit(dead.clone()),
+                "https://api.openai.com/v1",
+                |_| panic!("非 imgenai 地址不该探测"),
+            ),
+            ProxyChoice::Explicit(dead)
+        );
+        assert_eq!(
+            direct_when_local_proxy_down_with(
+                ProxyChoice::Explicit("http://10.0.0.8:7890".into()),
+                "https://api.imgenai.net/v1",
+                |_| panic!("远端代理不该探测"),
+            ),
+            ProxyChoice::Explicit("http://10.0.0.8:7890".into())
+        );
+        for choice in [ProxyChoice::Direct, ProxyChoice::Auto] {
+            assert_eq!(
+                direct_when_local_proxy_down_with(
+                    choice.clone(),
+                    "https://api.imgenai.net/v1",
+                    |_| panic!("没有显式代理时不该探测"),
+                ),
+                choice
+            );
+        }
+    }
+
+    /// 真实网络：本机代理没开时，经它请求 api.imgenai.net 连不上（客户遇到的 502 就是这样来的）；
+    /// 改直连后能到 imgenai（没带 Key，服务器回 4xx）。需要联网，手动跑：
+    /// `bash scripts/imgenai/test.sh -p codex-plus-core --lib real_request_reaches_imgenai -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn real_request_reaches_imgenai_when_local_proxy_is_down() {
+        let url = "https://api.imgenai.net/v1/models";
+        let dead = ProxyChoice::Explicit(format!("http://127.0.0.1:{}", closed_local_port()));
+        let through_dead =
+            build_client_with_proxy_choice("imgenai-test", &dead, ClientOptions::default()).unwrap();
+        let error = through_dead.get(url).send().await.expect_err("代理没开，经它请求应当失败");
+        assert!(error.is_connect(), "{error:?}");
+
+        let choice = direct_when_local_proxy_down(dead, "https://api.imgenai.net/v1");
+        assert_eq!(choice, ProxyChoice::Direct);
+        let direct =
+            build_client_with_proxy_choice("imgenai-test", &choice, ClientOptions::default()).unwrap();
+        let response = direct.get(url).send().await.expect("直连应当能到 imgenai");
+        assert!(response.status().is_client_error(), "{}", response.status());
+        eprintln!("经没开的代理：{error}\n改直连后：HTTP {}", response.status());
+    }
+
+    #[test]
+    fn provider_specific_proxy_is_never_overridden() {
+        let dead = format!("http://127.0.0.1:{}", closed_local_port());
+        assert_eq!(
+            relay_proxy_choice(Some(&dead), "https://api.imgenai.net/v1"),
+            ProxyChoice::Explicit(dead)
+        );
+        assert_eq!(
+            relay_proxy_choice(Some("direct"), "https://api.imgenai.net/v1"),
+            ProxyChoice::Direct
+        );
+    }
 }

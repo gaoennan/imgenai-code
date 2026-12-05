@@ -15,6 +15,8 @@ pub const GATEWAY_URL: &str = "https://api.imgenai.net";
 pub const GATEWAY_WIRE_PROTOCOL: &str = "genai";
 /// 官方 Antigravity 企业网关模式最低桌面版版本要求（2.15.0）。
 pub const MIN_DESKTOP_VERSION: (u64, u64, u64) = (2, 15, 0);
+/// VS Code 官方 Google Antigravity 插件 ID（扩展目录为 `<id>-<version>`）。
+pub const VSCODE_EXTENSION_ID: &str = "google.google-antigravity";
 /// 当前 imgenai Gemini 分组支持的模型列表（与 new-api 渠道 2 一致）。
 pub const GATEWAY_MODELS: &[&str] = &[
     "gemini-3.8-flash",
@@ -26,7 +28,7 @@ pub const GATEWAY_MODELS: &[&str] = &[
     "gemini-3-flash",
 ];
 
-/// 本机 Antigravity 桌面版与 `agy` CLI 的安装与运行探测结果。
+/// 本机 Antigravity 桌面版、`agy` CLI 与 VS Code（Antigravity 插件）的安装与运行探测结果。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentStatus {
@@ -37,6 +39,10 @@ pub struct EnvironmentStatus {
     pub desktop_running: bool,
     pub cli_installed: bool,
     pub cli_path: Option<String>,
+    pub vscode_installed: bool,
+    pub vscode_path: Option<String>,
+    pub vscode_running: bool,
+    pub vscode_extension_installed: bool,
     pub gateway_url: String,
     pub models: Vec<String>,
 }
@@ -94,13 +100,16 @@ pub fn extract_plist_short_version(plist_xml: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
-/// 探测本机 Antigravity 桌面版与 `agy` CLI 状态。
+/// 探测本机 Antigravity 桌面版、`agy` CLI 与 VS Code（Antigravity 插件）状态。
 pub fn detect_environment() -> EnvironmentStatus {
     let desktop = detect_desktop_executable();
     let desktop_version = desktop.as_deref().and_then(read_desktop_version);
     let desktop_version_supported = version_meets_min(desktop_version.as_deref());
     let desktop_running = desktop.as_deref().is_some_and(is_desktop_running);
     let cli = detect_cli_executable();
+    let vscode = detect_vscode_executable();
+    let vscode_running = vscode.as_deref().is_some_and(is_vscode_running);
+    let vscode_extension_installed = detect_vscode_extension();
     EnvironmentStatus {
         desktop_installed: desktop.is_some(),
         desktop_path: desktop.map(|p| p.display().to_string()),
@@ -109,6 +118,10 @@ pub fn detect_environment() -> EnvironmentStatus {
         desktop_running,
         cli_installed: cli.is_some(),
         cli_path: cli.map(|p| p.display().to_string()),
+        vscode_installed: vscode.is_some(),
+        vscode_path: vscode.map(|p| p.display().to_string()),
+        vscode_running,
+        vscode_extension_installed,
         gateway_url: GATEWAY_URL.to_string(),
         models: GATEWAY_MODELS.iter().map(|m| (*m).to_string()).collect(),
     }
@@ -188,6 +201,67 @@ pub fn launch_desktop(api_key: &str, data_dir: &Path, isolated: bool) -> Result<
         "已以独立窗口模式启动 Antigravity（走 imgenai 网关，不影响现有窗口与 Google 登录）".into()
     } else {
         "已通过 imgenai 网关启动 Antigravity 桌面版".into()
+    })
+}
+
+/// 按官方网关模式启动 VS Code，使其内置的 Google Antigravity 插件（`agy --hub`）直接继承 `AGY_LLM_GATEWAY_*` 环境变量。
+///
+/// - `isolated == false`：使用默认用户数据目录，保留所有工作区、主题与扩展；若 VS Code 已在运行则提示先完全退出
+///   （Electron 单实例锁会直接复用旧进程，导致新环境变量无法生效）。
+/// - `isolated == true`：使用独立的 `--user-data-dir` 与现有 VS Code 并存，同时保留默认 `~/.vscode/extensions`
+///   （不改写 `HOME`），让已安装的 Google Antigravity 插件在新窗口里直接可用。
+pub fn launch_vscode(api_key: &str, data_dir: &Path, isolated: bool) -> Result<String, LaunchError> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err(LaunchError::new("NO_GEMINI_KEY", "缺少可用的 Gemini 密钥"));
+    }
+    let Some(executable) = detect_vscode_executable() else {
+        return Err(LaunchError::new(
+            "VSCODE_NOT_INSTALLED",
+            "未在本机检测到 Visual Studio Code，请先安装 VS Code 并在扩展市场安装 Google Antigravity 插件",
+        ));
+    };
+    if !isolated && is_vscode_running(&executable) {
+        return Err(LaunchError::new(
+            "VSCODE_RUNNING",
+            "VS Code 正在运行，环境变量只在启动时生效。请先完全退出 VS Code 再点启动，或勾选「独立窗口启动」",
+        ));
+    }
+
+    let mut command = Command::new(&executable);
+    for (name, value) in gateway_env(api_key) {
+        command.env(name, value);
+    }
+
+    if isolated {
+        let userdata = data_dir.join("vscode-isolated").join("userdata");
+        std::fs::create_dir_all(&userdata)
+            .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("创建 VS Code 独立目录失败：{error}")))?;
+        #[cfg(unix)]
+        set_private_dir_permissions(&userdata);
+        command.arg(format!("--user-data-dir={}", userdata.display()));
+    }
+
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::windows_create_no_window());
+    }
+    let child = command
+        .spawn()
+        .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("启动 VS Code 失败：{error}")))?;
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+
+    let ext_installed = detect_vscode_extension();
+    Ok(match (isolated, ext_installed) {
+        (true, true) => "已以独立窗口模式启动 VS Code（Antigravity 插件将自动走 imgenai 网关）".into(),
+        (true, false) => "已以独立窗口模式启动 VS Code（请在扩展市场安装「Google Antigravity」插件后即可免登录使用）".into(),
+        (false, true) => "已通过 imgenai 网关启动 VS Code（打开左侧 Antigravity 图标即可直接使用）".into(),
+        (false, false) => "已通过 imgenai 网关启动 VS Code（未检测到 Google Antigravity 插件，请在扩展市场搜索安装后使用）".into(),
     })
 }
 
@@ -387,6 +461,86 @@ pub fn detect_cli_executable() -> Option<PathBuf> {
         .or_else(|| resolve_in_path("agy"))
 }
 
+/// 查找本机 Visual Studio Code 可执行文件。
+pub fn detect_vscode_executable() -> Option<PathBuf> {
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    vscode_candidates(
+        home.as_deref(),
+        local_appdata.as_deref(),
+        program_files.as_deref(),
+        program_files_x86.as_deref(),
+    )
+    .into_iter()
+    .find(|path| is_executable(path))
+}
+
+fn vscode_candidates(
+    home: Option<&Path>,
+    local_appdata: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (local_appdata, program_files, program_files_x86);
+        candidates.push(PathBuf::from("/Applications/Visual Studio Code.app/Contents/MacOS/Code"));
+        candidates.push(PathBuf::from("/Applications/Visual Studio Code.app/Contents/MacOS/Electron"));
+        if let Some(home) = home {
+            candidates.push(home.join("Applications/Visual Studio Code.app/Contents/MacOS/Code"));
+            candidates.push(home.join("Applications/Visual Studio Code.app/Contents/MacOS/Electron"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = home;
+        if let Some(local) = local_appdata {
+            candidates.push(local.join("Programs/Microsoft VS Code/Code.exe"));
+        }
+        if let Some(pf) = program_files {
+            candidates.push(pf.join("Microsoft VS Code/Code.exe"));
+        }
+        if let Some(pf86) = program_files_x86 {
+            candidates.push(pf86.join("Microsoft VS Code/Code.exe"));
+        }
+        if let Some(found) = resolve_in_path("Code") {
+            if found.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+                candidates.push(found);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (home, local_appdata, program_files, program_files_x86);
+        if let Some(found) = resolve_in_path("code") {
+            candidates.push(found);
+        }
+    }
+    candidates
+}
+
+/// 检查 `~/.vscode/extensions` 里是否已安装官方 Google Antigravity 插件。
+pub fn detect_vscode_extension() -> bool {
+    let Some(dirs) = directories::BaseDirs::new() else {
+        return false;
+    };
+    detect_vscode_extension_in(&dirs.home_dir().join(".vscode").join("extensions"))
+}
+
+fn detect_vscode_extension_in(extensions_dir: &Path) -> bool {
+    let prefix = format!("{VSCODE_EXTENSION_ID}-");
+    let Ok(entries) = std::fs::read_dir(extensions_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        (name == VSCODE_EXTENSION_ID || name.starts_with(&prefix)) && entry.path().is_dir()
+    })
+}
+
 fn resolve_in_path(command: &str) -> Option<PathBuf> {
     let search_path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&search_path) {
@@ -499,6 +653,47 @@ fn is_desktop_running(executable: &Path) -> bool {
     }
 }
 
+fn is_vscode_running(executable: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = executable;
+        Command::new("pgrep")
+            .args(["-f", "Visual Studio Code.app/Contents/MacOS/"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let Some(image_name) = executable.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let filter = format!("IMAGENAME eq {image_name}");
+        let Ok(output) = Command::new("tasklist")
+            .args(["/FI", &filter, "/NH"])
+            .creation_flags(crate::windows_create_no_window())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        stdout.contains(&image_name.to_ascii_lowercase())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = executable;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,5 +767,22 @@ mod tests {
         assert!(script.contains("chcp 65001 >nul"));
         assert!(script.contains(r#""C:\Users\100%%\agy\bin\agy.exe""#));
         assert!(!script.contains("AGY_LLM_GATEWAY_API_KEY"));
+    }
+
+    #[test]
+    fn vscode_extension_detection_is_case_insensitive() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!detect_vscode_extension_in(temp.path()));
+        std::fs::create_dir_all(temp.path().join("openai.chatgpt-1.0.0")).unwrap();
+        assert!(!detect_vscode_extension_in(temp.path()));
+        std::fs::create_dir_all(temp.path().join("Google.google-antigravity-0.9.1-darwin-arm64")).unwrap();
+        assert!(detect_vscode_extension_in(temp.path()));
+    }
+
+    #[test]
+    fn launch_vscode_rejects_empty_api_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let err = launch_vscode("   ", temp.path(), false).unwrap_err();
+        assert_eq!(err.code, "NO_GEMINI_KEY");
     }
 }

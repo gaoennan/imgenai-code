@@ -526,10 +526,10 @@ impl Account {
         }))
     }
 
-    /// 用当前账号的 Gemini 密钥，按 Google 官方企业网关模式启动 Antigravity 桌面版或 `agy` CLI。
+    /// 用当前账号的 Gemini 密钥，按 Google 官方企业网关模式启动 Antigravity 桌面版、VS Code（Antigravity 插件）或 `agy` CLI。
     async fn launch_antigravity(&self, params: &Value) -> ApiResult<Value> {
         let mode = params.get("mode").and_then(Value::as_str).unwrap_or("desktop");
-        if mode != "desktop" && mode != "cli" {
+        if mode != "desktop" && mode != "cli" && mode != "vscode" {
             return Err(ApiError::code("不支持的启动方式", "INVALID_INPUT"));
         }
         let isolated = params.get("isolated").and_then(Value::as_bool).unwrap_or(false);
@@ -540,10 +540,10 @@ impl Account {
                 "NO_GEMINI_KEY",
             ));
         };
-        let launched = if mode == "cli" {
-            crate::imgenai_antigravity::launch_cli(&key, &self.data_dir)
-        } else {
-            crate::imgenai_antigravity::launch_desktop(&key, &self.data_dir, isolated)
+        let launched = match mode {
+            "cli" => crate::imgenai_antigravity::launch_cli(&key, &self.data_dir),
+            "vscode" => crate::imgenai_antigravity::launch_vscode(&key, &self.data_dir, isolated),
+            _ => crate::imgenai_antigravity::launch_desktop(&key, &self.data_dir, isolated),
         };
         match launched {
             Ok(message) => Ok(json!({ "mode": mode, "isolated": isolated, "message": message })),

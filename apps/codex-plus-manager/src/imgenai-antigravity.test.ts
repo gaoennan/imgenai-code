@@ -19,5 +19,7 @@ test("Antigravity 接入页调用内置账户后台的探测与启动方法且�
   assert.match(page, /extension_manager_backend_call/);
   assert.match(page, /"antigravityStatus"/);
   assert.match(page, /"launchAntigravity"/);
+  assert.match(page, /handleLaunch\("vscode"\)/);
+  assert.match(page, /vscodeExtensionInstalled/);
   assert.doesNotMatch(page, /AGY_LLM_GATEWAY_API_KEY/);
 });

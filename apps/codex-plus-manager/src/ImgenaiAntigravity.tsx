@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ExternalLink, Loader2, Play, RefreshCw, Sparkles, Terminal } from "lucide-react";
+import { Code2, ExternalLink, Loader2, Play, RefreshCw, Sparkles, Terminal } from "lucide-react";
 import { getLanguage } from "./i18n";
 import type { Notify } from "./gateway-ui";
 import { IMGENAI_ACCOUNT_KEY } from "./imgenai-guide-model";
@@ -17,8 +17,8 @@ const L = (zh: string, en: string) => (getLanguage() === "en" ? en : zh);
 export const antigravityLabel = () => L("Antigravity 接入", "Antigravity");
 export const antigravitySubtitle = () =>
   L(
-    "按 Google 官方企业网关模式启动 Antigravity 桌面版或命令行 agy，免登录 Google、免翻墙使用 Gemini 4 全系模型",
-    "Launch Antigravity Desktop or agy CLI via the official enterprise gateway mode using your imgenai Gemini key",
+    "按 Google 官方企业网关模式启动 Antigravity 桌面版、VS Code（Antigravity 插件）或命令行 agy，免登录 Google、免翻墙使用 Gemini 4 全系模型",
+    "Launch Antigravity Desktop, VS Code (Antigravity extension), or agy CLI via the official enterprise gateway mode using your imgenai Gemini key",
   );
 
 type AntigravityEnv = {
@@ -29,6 +29,10 @@ type AntigravityEnv = {
   desktopRunning?: boolean;
   cliInstalled?: boolean;
   cliPath?: string | null;
+  vscodeInstalled?: boolean;
+  vscodePath?: string | null;
+  vscodeRunning?: boolean;
+  vscodeExtensionInstalled?: boolean;
   gatewayUrl?: string;
   models?: string[];
 };
@@ -64,7 +68,7 @@ export function ImgenaiAntigravityPage({
   onOpenAccount: () => void;
 }) {
   const [loading, setLoading] = useState(true);
-  const [busyMode, setBusyMode] = useState<"desktop" | "cli" | null>(null);
+  const [busyMode, setBusyMode] = useState<"desktop" | "vscode" | "cli" | null>(null);
   const [isolated, setIsolated] = useState(false);
   const [status, setStatus] = useState<AntigravityStatusResult | null>(null);
   const [errorText, setErrorText] = useState("");
@@ -90,13 +94,13 @@ export function ImgenaiAntigravityPage({
     void load();
   }, [load]);
 
-  const handleLaunch = async (mode: "desktop" | "cli") => {
+  const handleLaunch = async (mode: "desktop" | "vscode" | "cli") => {
     if (busyMode) return;
     setBusyMode(mode);
     try {
       const result = await callAccount<LaunchResult>("launchAntigravity", {
         mode,
-        isolated: mode === "desktop" ? isolated : false,
+        isolated: mode === "desktop" || mode === "vscode" ? isolated : false,
       });
       if (result?.ok) {
         void notify("Antigravity", result.message || L("已启动", "Launched"), "ok");
@@ -113,6 +117,12 @@ export function ImgenaiAntigravityPage({
 
   const openDocs = () => {
     void callAccount("openUrl", { url: "https://antigravity.google/docs" }).catch(() => {});
+  };
+
+  const openVscodeMarketplace = () => {
+    void callAccount("openUrl", {
+      url: "https://marketplace.visualstudio.com/items?itemName=Google.google-antigravity",
+    }).catch(() => {});
   };
 
   const env = status?.env ?? {};
@@ -136,6 +146,18 @@ export function ImgenaiAntigravityPage({
     ? L("已安装", "Installed")
     : L("未安装（可选，终端命令行版）", "Not installed (optional CLI)");
 
+  const vscodeText = !env.vscodeInstalled
+    ? L("未检测到 VS Code", "VS Code not detected")
+    : env.vscodeExtensionInstalled
+      ? L(
+          `已安装 · 插件就绪${env.vscodeRunning ? "（运行中）" : ""}`,
+          `Installed · Extension ready${env.vscodeRunning ? " (running)" : ""}`,
+        )
+      : L(
+          `已安装 · 待装 Antigravity 插件${env.vscodeRunning ? "（运行中）" : ""}`,
+          `Installed · Install Antigravity extension${env.vscodeRunning ? " (running)" : ""}`,
+        );
+
   const badge = !loggedIn
     ? { cls: "", text: L("未登录", "Signed out") }
     : hasGeminiKey
@@ -150,11 +172,19 @@ export function ImgenaiAntigravityPage({
         "Antigravity Desktop must be 2.15.0 or newer for enterprise gateway mode.",
       ),
     );
-  } else if (hasGeminiKey && env.desktopInstalled && env.desktopRunning) {
+  } else if (hasGeminiKey && env.desktopInstalled && env.desktopRunning && !isolated) {
     warnings.push(
       L(
         "检测到 Antigravity 桌面版正在运行：直接启动不会应用网关配置。请先完全退出 Antigravity，或勾选下方「独立窗口启动」。",
         "Antigravity Desktop is currently running. Quit it first so gateway environment variables take effect, or tick Isolated window mode below.",
+      ),
+    );
+  }
+  if (hasGeminiKey && env.vscodeInstalled && env.vscodeRunning && !isolated) {
+    warnings.push(
+      L(
+        "检测到 VS Code 正在运行：直接启动 VS Code 不会应用新环境变量，请先完全退出 VS Code，或勾选「独立窗口启动」。",
+        "VS Code is currently running. Quit VS Code completely first or tick Isolated window mode so gateway env vars take effect.",
       ),
     );
   }
@@ -208,6 +238,15 @@ export function ImgenaiAntigravityPage({
                 >
                   {busyMode === "desktop" ? <Loader2 size={14} className="spin" /> : <Play size={14} />}
                   <span>{L("用 imgenai 打开 Antigravity", "Launch Antigravity")}</span>
+                </button>
+                <button
+                  className={`imgenai-agy-btn ${!env.desktopInstalled && env.vscodeInstalled ? "is-primary" : ""}`.trim()}
+                  disabled={busyMode !== null || !env.vscodeInstalled}
+                  onClick={() => void handleLaunch("vscode")}
+                  type="button"
+                >
+                  {busyMode === "vscode" ? <Loader2 size={14} className="spin" /> : <Code2 size={14} />}
+                  <span>{L("用 imgenai 打开 VS Code", "Launch VS Code")}</span>
                 </button>
                 <button
                   className="imgenai-agy-btn"
@@ -273,6 +312,20 @@ export function ImgenaiAntigravityPage({
 
             <div className="imgenai-agy-row">
               <div className="imgenai-agy-row-main">
+                <div className="imgenai-agy-row-label">{L("VS Code（Google Antigravity 插件）", "VS Code (Google Antigravity extension)")}</div>
+                <div className="imgenai-agy-row-detail imgenai-agy-mono">
+                  {env.vscodePath
+                    ? `${env.vscodePath}${env.vscodeExtensionInstalled ? "" : L(" · 请先在扩展市场安装 Google Antigravity 插件", " · Install the Google Antigravity extension in VS Code")}`
+                    : L("未在本机默认应用目录找到 Visual Studio Code", "Visual Studio Code not found in default paths")}
+                </div>
+              </div>
+              <span className={`imgenai-agy-badge ${env.vscodeInstalled ? (env.vscodeExtensionInstalled ? "is-ok" : "is-warn") : ""}`}>
+                {vscodeText}
+              </span>
+            </div>
+
+            <div className="imgenai-agy-row">
+              <div className="imgenai-agy-row-main">
                 <div className="imgenai-agy-row-label">{L("命令行 agy", "Antigravity CLI (agy)")}</div>
                 <div className="imgenai-agy-row-detail imgenai-agy-mono">{env.cliPath || L("可前往官方文档一键安装", "Install from official docs if needed")}</div>
               </div>
@@ -286,14 +339,20 @@ export function ImgenaiAntigravityPage({
         <div className="imgenai-agy-row">
           <div className="imgenai-agy-row-detail" style={{ marginTop: 0 }}>
             {L(
-              "需要 Antigravity 桌面版 2.15.0 及以上，或已安装 agy 命令行。",
-              "Requires Antigravity Desktop 2.15.0+ or the agy CLI.",
+              "支持 Antigravity 桌面版（2.15.0+）、VS Code 官方 Google Antigravity 插件，或 agy 命令行。",
+              "Supports Antigravity Desktop (2.15.0+), the official VS Code Google Antigravity extension, or the agy CLI.",
             )}
           </div>
-          <button className="imgenai-agy-link" onClick={openDocs} type="button">
-            <span>{L("下载 Antigravity / 安装 agy", "Get Antigravity / agy")}</span>
-            <ExternalLink size={13} />
-          </button>
+          <div className="imgenai-agy-actions">
+            <button className="imgenai-agy-link" onClick={openVscodeMarketplace} type="button">
+              <span>{L("安装 VS Code 插件", "VS Code extension")}</span>
+              <ExternalLink size={13} />
+            </button>
+            <button className="imgenai-agy-link" onClick={openDocs} type="button">
+              <span>{L("下载 Antigravity / agy", "Get Antigravity / agy")}</span>
+              <ExternalLink size={13} />
+            </button>
+          </div>
         </div>
       </div>
 

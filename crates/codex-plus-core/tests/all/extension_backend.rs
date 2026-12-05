@@ -717,6 +717,8 @@ async fn imgenai_account_backend_runs_under_the_real_host() {
         assert_eq!(agy_status["hasGeminiKey"], true, "{agy_status}");
         assert_eq!(agy_status["keyName"], "gemini");
         assert_eq!(agy_status["keyMasked"], "sk-gem…9999");
+        assert!(agy_status["env"]["vscodeInstalled"].is_boolean(), "{agy_status}");
+        assert!(agy_status["env"]["vscodeExtensionInstalled"].is_boolean(), "{agy_status}");
         assert!(!agy_status.to_string().contains("geminisecretkey9999"), "状态接口不能泄露完整密钥：{agy_status}");
         assert_eq!(run("launchAntigravity", json!({ "mode": "bad" })).await.unwrap()["code"], "INVALID_INPUT");
 
@@ -727,6 +729,7 @@ async fn imgenai_account_backend_runs_under_the_real_host() {
         let first_agy = run("antigravityStatus", json!(null)).await.unwrap();
         assert_eq!(first_agy["hasGeminiKey"], false, "{first_agy}");
         assert_eq!(run("launchAntigravity", json!({ "mode": "desktop" })).await.unwrap()["code"], "NO_GEMINI_KEY");
+        assert_eq!(run("launchAntigravity", json!({ "mode": "vscode" })).await.unwrap()["code"], "NO_GEMINI_KEY");
         let missing = run("switchAccount", json!({ "id": "nope" })).await.unwrap();
         assert_eq!(missing["code"], "ACCOUNT_NOT_FOUND", "{missing}");
         // 同一账号重新登录：换新令牌，选过的密钥照样保留。

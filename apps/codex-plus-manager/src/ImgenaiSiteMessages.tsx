@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Bell, ExternalLink, Loader2, RefreshCw, X } from "lucide-react";
+import { Bell, CheckCircle2, ExternalLink, Loader2, RefreshCw, X } from "lucide-react";
 import { getLanguage } from "./i18n";
 import { IMGENAI_ACCOUNT_KEY } from "./imgenai-guide-model";
 import {
@@ -39,6 +39,240 @@ type MessagesApiResult = {
 
 function callAccount<T>(method: string, params: Record<string, unknown> = {}) {
   return invoke<T>("extension_manager_backend_call", { key: IMGENAI_ACCOUNT_KEY, method, params });
+}
+
+type WechatMeResult = {
+  ok?: boolean;
+  loggedIn?: boolean;
+  enabled?: boolean;
+  name?: string;
+  bound?: boolean;
+  enterprise?: boolean;
+  phone?: string;
+};
+
+type WechatQrResult = {
+  ok?: boolean;
+  scene?: string;
+  qrDataUrl?: string;
+  message?: string;
+};
+
+type WechatCheckResult = {
+  ok?: boolean;
+  status?: string;
+  confirmTicket?: string;
+  message?: string;
+};
+
+type WechatConfirmResult = {
+  ok?: boolean;
+  bound?: boolean;
+  code?: string;
+  message?: string;
+};
+
+function maskPhone(phone: string): string {
+  const s = phone.trim();
+  if (s.length >= 7) return `${s.slice(0, 3)}****${s.slice(-4)}`;
+  return s || L("当前账号", "this account");
+}
+
+/**
+ * 站内信顶部的微信扫码绑定卡片（二维码在上、公告正文在下，打开弹窗第一眼即可直接扫码）。
+ */
+function WechatBindCard({ onOpenSite }: { onOpenSite: () => void }) {
+  const [me, setMe] = useState<WechatMeResult | null>(null);
+  const [phase, setPhase] = useState<"loading" | "scan" | "expired" | "confirm" | "done" | "declined" | "error">("loading");
+  const [qrDataUrl, setQrDataUrl] = useState("");
+  const [scene, setScene] = useState("");
+  const [confirmTicket, setConfirmTicket] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [errMsg, setErrMsg] = useState("");
+
+  const loadQr = useCallback(async () => {
+    setPhase("loading");
+    setErrMsg("");
+    setScene("");
+    setQrDataUrl("");
+    try {
+      const qr = await callAccount<WechatQrResult>("wechatBindQrcode");
+      if (!qr || qr.ok === false || !qr.scene || !qr.qrDataUrl) {
+        setErrMsg(qr?.message || L("二维码加载失败，可前往官网扫码绑定", "Failed to load QR code"));
+        setPhase("error");
+        return;
+      }
+      setScene(qr.scene);
+      setQrDataUrl(qr.qrDataUrl);
+      setPhase("scan");
+    } catch (error) {
+      setErrMsg(String((error as Error)?.message || error));
+      setPhase("error");
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void callAccount<WechatMeResult>("wechatMe")
+      .then((res) => {
+        if (cancelled) return;
+        setMe(res);
+        if (res?.ok && res.enabled && !res.enterprise) {
+          if (res.bound) setPhase("done");
+          else void loadQr();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [loadQr]);
+
+  // 扫码状态轮询（每 2.5 秒查一次，扫完即停）。
+  useEffect(() => {
+    if (phase !== "scan" || !scene) return;
+    let stopped = false;
+    const timer = window.setInterval(async () => {
+      if (stopped) return;
+      try {
+        const res = await callAccount<WechatCheckResult>("wechatCheck", { scene });
+        if (stopped || !res || res.ok === false) return;
+        if (res.status === "need_confirm" && res.confirmTicket) {
+          stopped = true;
+          setConfirmTicket(res.confirmTicket);
+          setPhase("confirm");
+        } else if (res.status === "bound") {
+          stopped = true;
+          setPhase("done");
+        } else if (res.status === "expired") {
+          stopped = true;
+          setPhase("expired");
+        } else if (res.status === "error") {
+          stopped = true;
+          setErrMsg(res.message || L("扫码绑定失败，请重试", "WeChat bind failed"));
+          setPhase("error");
+        }
+      } catch {
+        // 瞬时网络抖动忽略，下个周期继续轮询。
+      }
+    }, 2500);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [phase, scene]);
+
+  const handleDecide = async (match: boolean) => {
+    if (busy || !confirmTicket) return;
+    setBusy(true);
+    setErrMsg("");
+    try {
+      const res = await callAccount<WechatConfirmResult>("wechatBindConfirm", { confirmTicket, match });
+      if (res?.ok) {
+        setPhase(res.bound ? "done" : "declined");
+      } else if (res?.code === "BIND_EXPIRED") {
+        setErrMsg(res.message || L("确认已超时，请重新扫码", "Expired, please scan again"));
+        void loadQr();
+      } else {
+        setErrMsg(res?.message || L("操作失败，请重试", "Operation failed"));
+      }
+    } catch (error) {
+      setErrMsg(String((error as Error)?.message || error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!me || !me.ok || !me.enabled || me.enterprise) return null;
+
+  const wxName = me.name ? `「${me.name}」` : L("服务号", "WeChat Service Account");
+
+  if (phase === "done") {
+    return (
+      <div className="imgenai-msg-wx-card is-bound">
+        <CheckCircle2 size={15} />
+        <span>{L("你的账号已绑定微信，可及时接收服务号通知与额度预警", "WeChat is bound to your account")}</span>
+      </div>
+    );
+  }
+
+  if (phase === "declined") {
+    return (
+      <div className="imgenai-msg-wx-card">
+        <div className="imgenai-msg-wx-title">{L("未绑定微信", "Not bound")}</div>
+        <div className="imgenai-msg-wx-sub">
+          {L(`已关注${wxName}，账号不受影响；之后可随时在官网侧栏重新绑定。`, "You can bind later anytime on imgenai.net.")}
+        </div>
+      </div>
+    );
+  }
+
+  if (phase === "confirm") {
+    return (
+      <div className="imgenai-msg-wx-card">
+        <div className="imgenai-msg-wx-confirm">
+          <div className="imgenai-msg-wx-title">{L(`扫码成功，已关注${wxName}`, "QR scanned successfully")}</div>
+          <div className="imgenai-msg-wx-sub">
+            {L(
+              `这个微信绑定的手机号，和你当前账号（${maskPhone(me.phone || "")}）是同一个吗？确认是同一个才会完成绑定。`,
+              `Does this WeChat use the same phone as ${maskPhone(me.phone || "")}? Confirm to complete binding.`,
+            )}
+          </div>
+          {errMsg ? <div className="imgenai-msg-wx-err">{errMsg}</div> : null}
+          <div className="imgenai-msg-wx-confirm-actions">
+            <button className="imgenai-msg-btn-ghost" disabled={busy} onClick={() => void handleDecide(false)} type="button">
+              {L("不是同一个", "Not the same")}
+            </button>
+            <button className="imgenai-msg-btn-primary" disabled={busy} onClick={() => void handleDecide(true)} type="button">
+              {busy ? L("处理中…", "Binding…") : L("是同一个，绑定", "Yes, bind")}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="imgenai-msg-wx-card">
+      <div className="imgenai-msg-wx-qr-wrap">
+        {phase === "loading" ? (
+          <Loader2 size={22} className="spin" />
+        ) : qrDataUrl ? (
+          <>
+            <img alt={L("微信绑定二维码", "WeChat bind QR")} className="imgenai-msg-wx-qr" src={qrDataUrl} />
+            {phase === "expired" ? (
+              <div className="imgenai-msg-wx-overlay">
+                <span>{L("二维码已过期", "QR expired")}</span>
+                <button className="imgenai-msg-btn-primary" onClick={() => void loadQr()} type="button">
+                  <RefreshCw size={12} />
+                  <span>{L("刷新二维码", "Refresh")}</span>
+                </button>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <div className="imgenai-msg-wx-overlay">
+            <button className="imgenai-msg-btn-ghost" onClick={() => void loadQr()} type="button">
+              <RefreshCw size={12} />
+              <span>{L("重试", "Retry")}</span>
+            </button>
+          </div>
+        )}
+      </div>
+      <div className="imgenai-msg-wx-title">{L(`微信扫码关注${wxName}并绑定`, `Scan with WeChat to bind ${wxName}`)}</div>
+      <div className="imgenai-msg-wx-sub">
+        {L("扫码后直接在当前窗口确认手机号即可完成绑定", "Scan and confirm right here in this dialog")}
+      </div>
+      {errMsg ? (
+        <div className="imgenai-msg-wx-err">
+          {errMsg}{" "}
+          <button className="imgenai-msg-link" onClick={onOpenSite} type="button">
+            {L("前往官网扫码", "Bind on website")}
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function RichMessageBody({ content, onOpenUrl }: { content: string; onOpenUrl: (url: string) => void }) {
@@ -351,12 +585,8 @@ export function ImgenaiSiteMessages({
                     </button>
                     {expanded ? (
                       <div className="imgenai-msg-item-body">
+                        {msg.wxBind ? <WechatBindCard key={`inbox-wx-${msg.id}`} onOpenSite={() => openSite()} /> : null}
                         <RichMessageBody content={msg.content} onOpenUrl={openUrl} />
-                        {msg.wxBind ? (
-                          <div className="imgenai-msg-wx-hint">
-                            <span>{L("该通知包含微信服务号绑定提醒，请在官网扫码完成绑定。", "This notice includes a WeChat binding prompt — open the website to bind.")}</span>
-                          </div>
-                        ) : null}
                       </div>
                     ) : null}
                   </div>
@@ -404,17 +634,8 @@ export function ImgenaiSiteMessages({
         </div>
 
         <div className="imgenai-msg-body">
+          {currentPopup.wxBind ? <WechatBindCard key={`popup-wx-${currentPopup.id}`} onOpenSite={() => openSite()} /> : null}
           <RichMessageBody content={currentPopup.content} onOpenUrl={openUrl} />
-          {currentPopup.wxBind ? (
-            <div className="imgenai-msg-wx-hint">
-              <span>
-                {L(
-                  "绑定微信服务号可在官网扫码完成，绑定后可及时收到额度预警与重要公告。",
-                  "Scan the QR code on imgenai.net to bind WeChat for quota alerts and announcements.",
-                )}
-              </span>
-            </div>
-          ) : null}
         </div>
 
         <div className="imgenai-msg-foot">

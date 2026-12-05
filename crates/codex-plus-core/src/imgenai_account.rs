@@ -82,6 +82,10 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "unreadMessages" => account.unread_messages().await,
         "messages" => account.messages().await,
         "readMessage" => account.read_message(params).await,
+        "wechatMe" => account.wechat_me().await,
+        "wechatBindQrcode" => account.wechat_bind_qrcode().await,
+        "wechatCheck" => account.wechat_check(params).await,
+        "wechatBindConfirm" => account.wechat_bind_confirm(params).await,
         "openUrl" => open_url_param(params),
         "openSite" => account.open_site(params),
         _ => anyhow::bail!("后台没有方法 {method}"),
@@ -590,6 +594,76 @@ impl Account {
         self.api(reqwest::Method::POST, &format!("/api/messages/{id}/read"), Some(json!({})), true).await?;
         Ok(json!({ "id": id }))
     }
+
+    /// 查询当前账号的微信服务号绑定状态（`GET /api/wechat/me`）。
+    async fn wechat_me(&self) -> ApiResult<Value> {
+        let sessions = self.read_sessions();
+        if sessions.active_entry().is_none() {
+            return Ok(json!({ "loggedIn": false, "enabled": false, "bound": false }));
+        }
+        let user = sessions.user();
+        let phone = text_of(user.get("phone")).unwrap_or_default();
+        let res = self.api(reqwest::Method::GET, "/api/wechat/me", None, true).await?;
+        Ok(json!({
+            "loggedIn": true,
+            "enabled": res.get("enabled").is_some_and(truthy),
+            "name": res.get("name").and_then(text_value).unwrap_or_default(),
+            "bound": res.get("bound").is_some_and(truthy),
+            "hasPhone": res.get("hasPhone").is_some_and(truthy),
+            "enterprise": res.get("enterprise").is_some_and(truthy),
+            "phone": phone,
+        }))
+    }
+
+    /// 申请微信绑定二维码，并把微信图片地址转成 data URL（桌面面板 CSP 不放行外部图片）。
+    async fn wechat_bind_qrcode(&self) -> ApiResult<Value> {
+        let res = self.api(reqwest::Method::GET, "/api/wechat/bind-qrcode", None, true).await?;
+        let scene = text_of(res.get("scene")).unwrap_or_default();
+        let qrcode_url = text_of(res.get("qrcodeUrl")).unwrap_or_default();
+        let expires_in = res.get("expiresIn").and_then(Value::as_u64).unwrap_or(300);
+        if scene.is_empty() || qrcode_url.is_empty() {
+            return Err(ApiError::new("未能生成微信绑定二维码"));
+        }
+        let qr_data_url = image_data_url(&qrcode_url).await;
+        Ok(json!({
+            "scene": scene,
+            "qrcodeUrl": qrcode_url,
+            "qrDataUrl": qr_data_url,
+            "expiresIn": expires_in,
+        }))
+    }
+
+    /// 轮询微信扫码结果（`GET /api/wechat/check?scene=...`）。
+    async fn wechat_check(&self, params: &Value) -> ApiResult<Value> {
+        let scene = params.get("scene").and_then(text_value).unwrap_or_default();
+        if !is_safe_token_param(&scene, 80) {
+            return Err(ApiError::code("二维码参数不合法", "INVALID_INPUT"));
+        }
+        let res = self.api(reqwest::Method::GET, &format!("/api/wechat/check?scene={scene}"), None, false).await?;
+        Ok(json!({
+            "status": text_of(res.get("status")).unwrap_or_else(|| "waiting".into()),
+            "confirmTicket": text_of(res.get("confirmTicket")).unwrap_or_default(),
+            "message": text_of(res.get("message")).unwrap_or_default(),
+        }))
+    }
+
+    /// 扫码后在客户端内确认手机号一致并完成微信绑定（`POST /api/wechat/bind-confirm`）。
+    async fn wechat_bind_confirm(&self, params: &Value) -> ApiResult<Value> {
+        let ticket = params.get("confirmTicket").and_then(text_value).unwrap_or_default();
+        if !is_safe_token_param(&ticket, 160) {
+            return Err(ApiError::code("确认凭证不合法", "INVALID_INPUT"));
+        }
+        let matched = params.get("match").and_then(Value::as_bool).unwrap_or(false);
+        let res = self
+            .api(
+                reqwest::Method::POST,
+                "/api/wechat/bind-confirm",
+                Some(json!({ "confirmTicket": ticket, "match": matched })),
+                true,
+            )
+            .await?;
+        Ok(json!({ "bound": res.get("bound").is_some_and(truthy) }))
+    }
 }
 
 /// 在系统浏览器里打开：只接受 http(s) 地址。
@@ -834,6 +908,12 @@ fn parse_positive_id(value: Option<&Value>) -> Option<u64> {
         Value::String(text) => text.trim().parse::<u64>().ok().filter(|id| *id > 0),
         _ => None,
     }
+}
+
+/// 校验 URL 参数 / 扫码 scene / 确认 ticket：只放行字母数字与 `_-`，防止路径穿越或参数注入。
+fn is_safe_token_param(value: &str, max_len: usize) -> bool {
+    (1..=max_len).contains(&value.len())
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// 把官网 `/api/messages` 或 `/api/messages/unread` 的原始数组整理成固定结构供前端展示。

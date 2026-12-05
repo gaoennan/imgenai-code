@@ -159,17 +159,100 @@
   opacity: 0.85;
 }
 
-.imgenai-msg-wx-hint {
+.imgenai-msg-wx-card {
   display: flex;
+  flex-direction: column;
   align-items: center;
   gap: 8px;
-  margin-top: 14px;
-  padding: 10px 12px;
-  border: 1px solid rgb(22 163 74 / 0.3);
-  border-radius: 9px;
-  background: rgb(22 163 74 / 0.08);
+  margin-bottom: 14px;
+  padding: 14px 16px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 11px;
+  background: hsl(var(--background) / 0.65);
+  white-space: normal;
+  text-align: center;
+}
+
+.imgenai-msg-wx-card.is-bound {
+  flex-direction: row;
+  justify-content: center;
+  padding: 10px 14px;
+  border-color: rgb(16 185 129 / 0.35);
+  background: rgb(16 185 129 / 0.08);
+  color: #059669;
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.imgenai-msg-wx-qr-wrap {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 168px;
+  height: 168px;
+  padding: 6px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 10px;
+  background: #fff;
+}
+
+.imgenai-msg-wx-qr {
+  display: block;
+  width: 156px;
+  height: 156px;
+  object-fit: contain;
+}
+
+.imgenai-msg-wx-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.92);
+  color: #0f172a;
   font-size: 12.5px;
-  line-height: 1.5;
+  font-weight: 550;
+}
+
+.imgenai-msg-wx-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: hsl(var(--foreground));
+}
+
+.imgenai-msg-wx-sub {
+  font-size: 12px;
+  line-height: 1.55;
+  color: hsl(var(--muted-foreground));
+}
+
+.imgenai-msg-wx-confirm {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+}
+
+.imgenai-msg-wx-confirm-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.imgenai-msg-wx-err {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgb(220 38 38 / 0.3);
+  background: rgb(220 38 38 / 0.08);
+  color: #dc2626;
+  font-size: 12px;
+  text-align: left;
 }
 
 .imgenai-msg-foot {

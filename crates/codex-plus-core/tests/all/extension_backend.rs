@@ -613,6 +613,14 @@ async fn imgenai_account_backend_runs_under_the_real_host() {
                 } else {
                     refused("bad id")
                 }
+            } else if request.starts_with("GET /api/wechat/me") && authed {
+                r#"{"success":true,"enabled":true,"name":"imgenai服务号","bound":false,"hasPhone":true,"enterprise":false}"#.to_string()
+            } else if request.starts_with("GET /api/wechat/bind-qrcode") && authed {
+                format!(r#"{{"success":true,"scene":"Lwxscene123","qrcodeUrl":"{site}/pay/qrcode","expiresIn":300}}"#)
+            } else if request.starts_with("GET /api/wechat/check?scene=Lwxscene123") {
+                r#"{"success":true,"status":"need_confirm","confirmTicket":"ct_abc_123"}"#.to_string()
+            } else if request.starts_with("POST /api/wechat/bind-confirm") && authed {
+                r#"{"success":true,"bound":true}"#.to_string()
             } else {
                 String::new()
             };
@@ -788,6 +796,24 @@ async fn imgenai_account_backend_runs_under_the_real_host() {
         assert_eq!(unread_after["messages"], json!([]), "标已读后未读列表清空");
         let all_after = run("messages", json!(null)).await.unwrap();
         assert_eq!(all_after["messages"][0]["isRead"], true);
+
+        // 微信绑定二维码（供站内信顶部直接扫码）：状态查询、二维码转 data URL、扫码轮询、确认绑定与参数校验。
+        let wx_me = run("wechatMe", json!(null)).await.unwrap();
+        assert_eq!(wx_me["ok"], true, "{wx_me}");
+        assert_eq!(wx_me["enabled"], true);
+        assert_eq!(wx_me["bound"], false);
+        assert_eq!(wx_me["phone"], "13800000000");
+        let wx_qr = run("wechatBindQrcode", json!(null)).await.unwrap();
+        assert_eq!(wx_qr["ok"], true, "{wx_qr}");
+        assert_eq!(wx_qr["scene"], "Lwxscene123");
+        assert!(wx_qr["qrDataUrl"].as_str().unwrap_or("").starts_with("data:image/png;base64,"), "{wx_qr}");
+        assert_eq!(run("wechatCheck", json!({ "scene": "../bad" })).await.unwrap()["code"], "INVALID_INPUT");
+        let wx_check = run("wechatCheck", json!({ "scene": "Lwxscene123" })).await.unwrap();
+        assert_eq!(wx_check["status"], "need_confirm");
+        assert_eq!(wx_check["confirmTicket"], "ct_abc_123");
+        assert_eq!(run("wechatBindConfirm", json!({ "confirmTicket": "bad/ticket", "match": true })).await.unwrap()["code"], "INVALID_INPUT");
+        let wx_confirm = run("wechatBindConfirm", json!({ "confirmTicket": "ct_abc_123", "match": true })).await.unwrap();
+        assert_eq!(wx_confirm, json!({ "ok": true, "bound": true }));
 
         // 网站回 401：只把当前这个账号当作登录过期移除，另一个账号还在，可以切过去。
         let expired = run("freeTrial", json!(null)).await.unwrap();

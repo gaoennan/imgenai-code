@@ -160,6 +160,7 @@ import { CodexLaunchButton, type CodexLaunchState } from "./CodexLaunchButton";
 import { OnboardingTour } from "./OnboardingTour";
 import { guideLabel, ImgenaiGuideCard, ImgenaiGuidePanel, readGuideRecord, readNoAutoOpen, writeGuideRecord, type GuideActions } from "./ImgenaiGuide";
 import { antigravitySubtitle, ImgenaiAntigravityPage } from "./ImgenaiAntigravity";
+import { ImgenaiSiteMessages, siteMessagesLabel } from "./ImgenaiSiteMessages";
 import { IMGENAI_ACCOUNT_KEY, type GuideRecord } from "./imgenai-guide-model";
 import { SETUP_STORAGE_KEY, serializeSetupState, shouldShowSetup } from "./onboarding-setup-model";
 import { AgentFocusDialog } from "./AgentFocusDialog";
@@ -1794,6 +1795,9 @@ export function App() {
   const [guideRecord, setGuideRecord] = useState(readGuideRecord);
   // 每次打开客户端都弹欢迎卡，欢迎卡上勾了「以后不再弹出」才不弹；侧栏「上手指引」随时再打开。
   const [guidePanel, setGuidePanel] = useState<"welcome" | "guide" | null>(() => (readNoAutoOpen() ? null : "welcome"));
+  // imgenai：站内信弹窗与侧栏「站内信」中心（见 ImgenaiSiteMessages.tsx）。
+  const [messagesInboxOpen, setMessagesInboxOpen] = useState(false);
+  const [unreadMessageCount, setUnreadMessageCount] = useState(0);
   const recordGuide = useCallback((state: GuideRecord) => {
     writeGuideRecord(state);
     setGuideRecord(state);
@@ -5253,6 +5257,8 @@ export function App() {
         onToggleTheme={actions.toggleTheme}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenGuide={() => setGuidePanel("welcome")}
+        onOpenMessages={() => setMessagesInboxOpen(true)}
+        unreadMessageCount={unreadMessageCount}
         pendingUpdateVersion={update?.latestVersion && updateNotifications.current.shouldRemind(update) ? update.latestVersion : null}
         pendingUpdateReady={Boolean(update?.updateAvailable && update.latestVersion && (update.downloaded || (updateDownload?.version === update.latestVersion && updateDownload.state === "ready")))}
         pendingUpdateProgress={update?.latestVersion && updateDownload?.version === update.latestVersion && updateDownload.state === "downloading" ? (updateDownload.percent ?? -1) : null}
@@ -5314,6 +5320,14 @@ export function App() {
           }}
         />
       ) : null}
+      <ImgenaiSiteMessages
+        blocked={agentFocusOpen || agentFocusChecking || guidePanel === "welcome"}
+        inboxOpen={messagesInboxOpen}
+        onCloseInbox={() => setMessagesInboxOpen(false)}
+        onOpenAccount={guideActions.openAccount}
+        onUnreadCountChange={setUnreadMessageCount}
+        refreshKey={`${route}:${extensionPageKey ?? ""}`}
+      />
       <main className="workspace">
         <section
           className={`screen ${isManagementScreen ? "management-screen" : ""} ${route === "requestLog" ? "request-log-screen" : ""}`.trim()}
@@ -17638,6 +17652,8 @@ function AppSidebar({
   onToggleTheme,
   onOpenPalette,
   onOpenGuide,
+  onOpenMessages,
+  unreadMessageCount = 0,
   pendingUpdateVersion,
   pendingUpdateReady = false,
   pendingUpdateProgress = null,
@@ -17682,6 +17698,9 @@ function AppSidebar({
   onOpenPalette: () => void;
   /** imgenai：侧栏「上手指引」入口。 */
   onOpenGuide?: () => void;
+  /** imgenai：侧栏「站内信」入口与未读计数。 */
+  onOpenMessages?: () => void;
+  unreadMessageCount?: number;
   /** 后台检查到的新版本号；没有新版本时为 null。 */
   pendingUpdateVersion: string | null;
   /** 新版本的安装包已经在后台下好：卡片直接写「点击安装」。 */
@@ -17865,6 +17884,14 @@ function AppSidebar({
             <button className="cx-side-item" data-guide="open-guide" onClick={onOpenGuide} title={guideLabel()} type="button">
               <CircleHelp aria-hidden="true" className="cx-side-icon" />
               <span className="cx-side-label">{guideLabel()}</span>
+            </button>
+          ) : null}
+          {/* imgenai：站内信入口，随时回看公告；有未读时显示角标。 */}
+          {onOpenMessages ? (
+            <button className="cx-side-item" data-imgenai="open-messages" onClick={onOpenMessages} title={siteMessagesLabel()} type="button">
+              <Bell aria-hidden="true" className="cx-side-icon" />
+              <span className="cx-side-label">{siteMessagesLabel()}</span>
+              {unreadMessageCount > 0 ? <span className="imgenai-side-badge">{unreadMessageCount > 9 ? "9+" : unreadMessageCount}</span> : null}
             </button>
           ) : null}
         </div>

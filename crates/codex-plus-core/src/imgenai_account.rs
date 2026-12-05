@@ -79,6 +79,9 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "orderStatus" => account.order_status(params).await,
         "antigravityStatus" => account.antigravity_status().await,
         "launchAntigravity" => account.launch_antigravity(params).await,
+        "unreadMessages" => account.unread_messages().await,
+        "messages" => account.messages().await,
+        "readMessage" => account.read_message(params).await,
         "openUrl" => open_url_param(params),
         "openSite" => account.open_site(params),
         _ => anyhow::bail!("后台没有方法 {method}"),
@@ -556,6 +559,37 @@ impl Account {
         open_external(&format!("{}{suffix}", self.site))?;
         Ok(json!({}))
     }
+
+    /// 拉取当前账号的未读弹窗站内信（`GET /api/messages/unread`）。未登录时直接返回空列表，不报 401。
+    async fn unread_messages(&self) -> ApiResult<Value> {
+        let sessions = self.read_sessions();
+        if sessions.active_entry().is_none() {
+            return Ok(json!({ "loggedIn": false, "accountId": Value::Null, "site": self.site, "messages": [] }));
+        }
+        let data = unwrap(self.api(reqwest::Method::GET, "/api/messages/unread", None, true).await?);
+        let list = normalize_site_messages(&data);
+        Ok(json!({ "loggedIn": true, "accountId": sessions.active, "site": self.site, "messages": list }))
+    }
+
+    /// 拉取当前账号的全部可见站内信（`GET /api/messages`，含已读状态）。未登录时直接返回空列表。
+    async fn messages(&self) -> ApiResult<Value> {
+        let sessions = self.read_sessions();
+        if sessions.active_entry().is_none() {
+            return Ok(json!({ "loggedIn": false, "accountId": Value::Null, "site": self.site, "messages": [] }));
+        }
+        let data = unwrap(self.api(reqwest::Method::GET, "/api/messages", None, true).await?);
+        let list = normalize_site_messages(&data);
+        Ok(json!({ "loggedIn": true, "accountId": sessions.active, "site": self.site, "messages": list }))
+    }
+
+    /// 标记站内信已读（`POST /api/messages/:id/read`，与网页端共用已读状态）。
+    async fn read_message(&self, params: &Value) -> ApiResult<Value> {
+        let Some(id) = parse_positive_id(params.get("id")) else {
+            return Err(ApiError::code("无效的站内信编号", "INVALID_INPUT"));
+        };
+        self.api(reqwest::Method::POST, &format!("/api/messages/{id}/read"), Some(json!({})), true).await?;
+        Ok(json!({ "id": id }))
+    }
 }
 
 /// 在系统浏览器里打开：只接受 http(s) 地址。
@@ -793,6 +827,51 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
+/// 解析正整数 ID（兼容 JSON number 与纯数字字符串）。
+fn parse_positive_id(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::Number(number) => number.as_u64().filter(|id| *id > 0),
+        Value::String(text) => text.trim().parse::<u64>().ok().filter(|id| *id > 0),
+        _ => None,
+    }
+}
+
+/// 把官网 `/api/messages` 或 `/api/messages/unread` 的原始数组整理成固定结构供前端展示。
+fn normalize_site_messages(data: &Value) -> Vec<Value> {
+    let Some(items) = data.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = parse_positive_id(item.get("id"))?;
+            let title = item.get("title").and_then(text_value).unwrap_or_default().trim().to_string();
+            let content = item.get("content").and_then(text_value).unwrap_or_default();
+            if title.is_empty() && content.trim().is_empty() {
+                return None;
+            }
+            let level_raw = item.get("level").and_then(text_value).unwrap_or_default();
+            let level = match level_raw.trim().to_ascii_lowercase().as_str() {
+                "important" => "important",
+                "warn" | "warning" => "warn",
+                _ => "info",
+            };
+            let wx_bind = item.get("wx_bind").or_else(|| item.get("wxBind")).is_some_and(truthy);
+            let is_read = item.get("is_read").or_else(|| item.get("isRead")).is_some_and(truthy);
+            let created_at = item.get("created_at").or_else(|| item.get("createdAt")).and_then(text_value).unwrap_or_default();
+            Some(json!({
+                "id": id,
+                "title": title,
+                "content": content,
+                "level": level,
+                "wxBind": wx_bind,
+                "isRead": is_read,
+                "createdAt": created_at,
+            }))
+        })
+        .collect()
+}
+
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -886,5 +965,41 @@ mod tests {
         assert_eq!(unwrap(json!({ "data": { "a": 1 } })), json!({ "a": 1 }));
         assert_eq!(unwrap(json!({ "data": null })), Value::Null);
         assert_eq!(unwrap(json!({ "a": 1 })), json!({ "a": 1 }));
+    }
+
+    #[test]
+    fn site_messages_normalization_and_id_parsing() {
+        assert_eq!(parse_positive_id(Some(&json!(14))), Some(14));
+        assert_eq!(parse_positive_id(Some(&json!(" 27 "))), Some(27));
+        assert_eq!(parse_positive_id(Some(&json!(0))), None);
+        assert_eq!(parse_positive_id(Some(&json!(-5))), None);
+        assert_eq!(parse_positive_id(Some(&json!("14/extra"))), None);
+
+        let raw = json!([
+            { "id": 14, "title": " Gemini 4 上线 ", "content": "支持申请试用", "level": "important", "wx_bind": 0, "is_read": 0, "created_at": "2026-12-05T03:00:00Z" },
+            { "id": "15", "title": "绑定微信", "content": "接收通知", "level": "WARN", "wx_bind": 1, "is_read": 1, "created_at": "2026-12-04T10:00:00Z" },
+            { "id": 0, "title": "无效编号", "content": "跳过" },
+            { "id": 16, "title": "   ", "content": "  " },
+        ]);
+        let list = normalize_site_messages(&raw);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0], json!({
+            "id": 14,
+            "title": "Gemini 4 上线",
+            "content": "支持申请试用",
+            "level": "important",
+            "wxBind": false,
+            "isRead": false,
+            "createdAt": "2026-12-05T03:00:00Z",
+        }));
+        assert_eq!(list[1], json!({
+            "id": 15,
+            "title": "绑定微信",
+            "content": "接收通知",
+            "level": "warn",
+            "wxBind": true,
+            "isRead": true,
+            "createdAt": "2026-12-04T10:00:00Z",
+        }));
     }
 }

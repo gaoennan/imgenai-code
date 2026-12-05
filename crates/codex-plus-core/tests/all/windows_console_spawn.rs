@@ -53,6 +53,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "Command::new(\"cmd\")",
         "在新终端里继续会话 / 启动 CLI Agent，窗口是用户要的",
     ),
+    (
+        "crates/codex-plus-core/src/imgenai_antigravity.rs",
+        "Command::new(\"cmd\")",
+        "在 Windows 新终端里启动 agy CLI，窗口是用户要的",
+    ),
     // 只构造不执行：返回的 Command 由调用方交给 git_output（其中设置标志）。
     (
         "crates/codex-plus-core/src/plugin_market.rs",
@@ -64,6 +69,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "crates/codex-plus-core/src/gateway/sessions.rs",
         "Command::new(\"open\")",
         "#[cfg(target_os = \"macos\")] 块里用「终端」打开 .command 文件",
+    ),
+    (
+        "crates/codex-plus-core/src/imgenai_antigravity.rs",
+        "Command::new(\"open\")",
+        "#[cfg(target_os = \"macos\")] 块里用「终端」打开 agy 启动脚本",
     ),
     // 只在 macOS 运行期分支里走到的调用（用 `if cfg!` / 平台判断而非 cfg 属性门控）。
     (

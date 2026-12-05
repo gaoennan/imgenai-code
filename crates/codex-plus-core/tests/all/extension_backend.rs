@@ -497,6 +497,8 @@ async fn imgenai_account_backend_runs_under_the_real_host() {
     // 第一个账号的密钥列表：None 表示还没新建「桌面客户端」（列表里只有一把打码的），Some 是新建之后的完整列表。
     let first_tokens: Arc<std::sync::Mutex<Option<Vec<serde_json::Value>>>> = Arc::new(std::sync::Mutex::new(None));
     let created = first_tokens.clone();
+    let read_msg_ids: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let read_ids_server = read_msg_ids.clone();
     let server = tokio::spawn(async move {
         let site = site_for_server;
         loop {
@@ -587,6 +589,30 @@ async fn imgenai_account_backend_runs_under_the_real_host() {
                 let before = list.len();
                 list.retain(|token| token["id"].as_u64() != id);
                 if list.len() < before { ok() } else { refused("令牌不存在") }
+            } else if request.starts_with("GET /api/messages/unread") && authed {
+                let read = read_ids_server.lock().unwrap();
+                let mut list = Vec::new();
+                if !read.contains(&14) {
+                    list.push(json!({ "id": 14, "title": "Gemini 4 灰度上线", "content": "欢迎试用", "level": "important", "wx_bind": 0, "created_at": "2026-12-05T03:00:00Z" }));
+                }
+                json!({ "success": true, "data": list }).to_string()
+            } else if request.starts_with("GET /api/messages ") && authed {
+                let read = read_ids_server.lock().unwrap();
+                json!({
+                    "success": true,
+                    "data": [
+                        { "id": 14, "title": "Gemini 4 灰度上线", "content": "欢迎试用", "level": "important", "wx_bind": 0, "is_read": i32::from(read.contains(&14)), "created_at": "2026-12-05T03:00:00Z" },
+                        { "id": 12, "title": "旧公告", "content": "已读内容", "level": "info", "wx_bind": 0, "is_read": 1, "created_at": "2026-12-01T00:00:00Z" }
+                    ]
+                }).to_string()
+            } else if request.starts_with("POST /api/messages/") && request.contains("/read ") && authed {
+                let id = request["POST /api/messages/".len()..].split('/').next().and_then(|id| id.parse::<u64>().ok());
+                if let Some(id) = id {
+                    read_ids_server.lock().unwrap().push(id);
+                    ok()
+                } else {
+                    refused("bad id")
+                }
             } else {
                 String::new()
             };
@@ -617,6 +643,12 @@ async fn imgenai_account_backend_runs_under_the_real_host() {
         assert_eq!(state["loggedIn"], false);
         assert_eq!(state["accounts"], json!([]));
         assert_eq!(state["site"], json!(site), "配置里的服务地址传进了后台");
+
+        // 未登录时拉站内信：直接返回 loggedIn=false 与空数组，不报 401。
+        let logged_out_msgs = run("unreadMessages", json!(null)).await.unwrap();
+        assert_eq!(logged_out_msgs["ok"], true, "{logged_out_msgs}");
+        assert_eq!(logged_out_msgs["loggedIn"], false);
+        assert_eq!(logged_out_msgs["messages"], json!([]));
 
         // 没登录：概览直接说没登录，要令牌的接口给 NOT_LOGGED_IN。
         let overview = run("overview", json!(null)).await.unwrap();
@@ -735,6 +767,24 @@ async fn imgenai_account_backend_runs_under_the_real_host() {
         assert_eq!(bad["code"], "INVALID_INPUT", "{bad}");
         let not_web = run("openUrl", json!({ "url": "file:///etc/passwd" })).await.unwrap();
         assert_eq!(not_web["code"], "INVALID_INPUT", "{not_web}");
+
+        // 站内信：未读拉取、全部列表、标已读、无效编号拦截。
+        let unread = run("unreadMessages", json!(null)).await.unwrap();
+        assert_eq!(unread["ok"], true, "{unread}");
+        assert_eq!(unread["loggedIn"], true);
+        assert_eq!(unread["messages"].as_array().map(Vec::len), Some(1), "{unread}");
+        assert_eq!(unread["messages"][0]["id"], 14);
+        assert_eq!(unread["messages"][0]["level"], "important");
+        let all_before = run("messages", json!(null)).await.unwrap();
+        assert_eq!(all_before["messages"].as_array().map(Vec::len), Some(2), "{all_before}");
+        assert_eq!(all_before["messages"][0]["isRead"], false);
+        assert_eq!(run("readMessage", json!({ "id": "bad" })).await.unwrap()["code"], "INVALID_INPUT");
+        let marked = run("readMessage", json!({ "id": 14 })).await.unwrap();
+        assert_eq!(marked, json!({ "ok": true, "id": 14 }));
+        let unread_after = run("unreadMessages", json!(null)).await.unwrap();
+        assert_eq!(unread_after["messages"], json!([]), "标已读后未读列表清空");
+        let all_after = run("messages", json!(null)).await.unwrap();
+        assert_eq!(all_after["messages"][0]["isRead"], true);
 
         // 网站回 401：只把当前这个账号当作登录过期移除，另一个账号还在，可以切过去。
         let expired = run("freeTrial", json!(null)).await.unwrap();

@@ -303,7 +303,7 @@ export function ImgenaiAntigravityPage({
             <div>
               <div className="imgenai-agy-row-label">{L("可用 Gemini 模型", "Available Gemini models")}</div>
               <div className="imgenai-agy-sub">
-                {L("启动时自动注入官方企业网关模型列表（OpenAI 协议 · 多轮缓存自动命中）", "Injected automatically via AGY_LLM_GATEWAY_MODELS (OpenAI wire protocol)")}
+                {L("启动时自动注入官方企业网关模型列表（原生 Gemini 协议 · 支持 PDF/多模态附件与多轮缓存）", "Injected automatically via AGY_LLM_GATEWAY_MODELS (native Gemini genai protocol, supports PDF & multimodal attachments)")}
               </div>
             </div>
           </div>

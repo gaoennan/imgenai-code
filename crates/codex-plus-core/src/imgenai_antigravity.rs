@@ -1,7 +1,7 @@
 //! imgenai 分发版：按 Google 官方企业网关模式启动 Antigravity 桌面版与 `agy` CLI。
 //!
 //! 只使用 Google 官方文档化的 `AGY_LLM_GATEWAY_*` 环境变量将推理请求指向 `https://api.imgenai.net`
-//! （OpenAI 协议），不修改 Antigravity 自身的任何配置文件或系统提示词；退出后按常规方式重新打开
+//! （Google 原生 `genai` 协议，完整支持 PDF 附件、多模态与思考签名），不修改 Antigravity 自身的任何配置文件或系统提示词；退出后按常规方式重新打开
 //! Antigravity 即可恢复原有的 Google 登录状态。
 
 use std::path::{Path, PathBuf};
@@ -9,10 +9,10 @@ use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
-/// 官方企业网关地址：不带 `/v1` 后缀，Antigravity 会自动拼接 `/v1/chat/completions`。
+/// 官方企业网关地址：不带 `/v1` 或 `/v1beta` 后缀，Antigravity 会自动拼接 `/v1beta/models/...`。
 pub const GATEWAY_URL: &str = "https://api.imgenai.net";
-/// 官方企业网关协议类型。
-pub const GATEWAY_WIRE_PROTOCOL: &str = "openai";
+/// 官方企业网关协议类型：使用 Google 原生 `genai` 协议，支持 PDF 等内联附件与原生思考签名。
+pub const GATEWAY_WIRE_PROTOCOL: &str = "genai";
 /// 官方 Antigravity 企业网关模式最低桌面版版本要求（2.15.0）。
 pub const MIN_DESKTOP_VERSION: (u64, u64, u64) = (2, 15, 0);
 /// 当前 imgenai Gemini 分组支持的模型列表（与 new-api 渠道 2 一致）。
@@ -170,6 +170,11 @@ pub fn launch_desktop(api_key: &str, data_dir: &Path, isolated: bool) -> Result<
     }
 
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::windows_create_no_window());
+    }
     let child = command
         .spawn()
         .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("启动 Antigravity 失败：{error}")))?;
@@ -506,13 +511,13 @@ mod tests {
             vec![
                 ("AGY_LLM_GATEWAY_URL", "https://api.imgenai.net".to_string()),
                 ("AGY_LLM_GATEWAY_API_KEY", "sk-gemini-test".to_string()),
-                ("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai".to_string()),
+                ("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai".to_string()),
                 ("AGY_LLM_GATEWAY_MODELS", GATEWAY_MODELS.join(",")),
             ]
         );
         assert!(
-            !GATEWAY_URL.ends_with("/v1"),
-            "Antigravity 会自动拼接 /v1/chat/completions，URL 不能带 /v1"
+            !GATEWAY_URL.ends_with("/v1") && !GATEWAY_URL.ends_with("/v1beta"),
+            "Antigravity 会自动拼接 /v1beta/models/...，URL 不能带路径后缀"
         );
     }
 
@@ -557,7 +562,7 @@ mod tests {
         assert_eq!(lines[1], "rm -f -- '/tmp/a b/launch-agy.command'");
         assert!(script.contains("export AGY_LLM_GATEWAY_URL='https://api.imgenai.net'"));
         assert!(script.contains("export AGY_LLM_GATEWAY_API_KEY='sk-abc'\\''def'"));
-        assert!(script.contains("export AGY_LLM_GATEWAY_WIRE_PROTOCOL='openai'"));
+        assert!(script.contains("export AGY_LLM_GATEWAY_WIRE_PROTOCOL='genai'"));
         assert!(script.ends_with("exec '/Users/test/.local/bin/agy'\n"));
     }
 

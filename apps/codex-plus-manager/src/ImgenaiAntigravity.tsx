@@ -1,0 +1,319 @@
+/**
+ * imgenai：侧栏「聚合网关 → Antigravity 接入」专属页面。
+ *
+ * 复用内置拓展 `imgenai-account` 的 Rust 后台方法（`antigravityStatus` / `launchAntigravity` / `openUrl`），
+ * 不新增 Tauri 命令、不改上游翻译表，合并上游更新时冲突极小。
+ */
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { ExternalLink, Loader2, Play, RefreshCw, Sparkles, Terminal } from "lucide-react";
+import { getLanguage } from "./i18n";
+import type { Notify } from "./gateway-ui";
+import { IMGENAI_ACCOUNT_KEY } from "./imgenai-guide-model";
+import "./ImgenaiAntigravity.css";
+
+const L = (zh: string, en: string) => (getLanguage() === "en" ? en : zh);
+
+export const antigravityLabel = () => L("Antigravity 接入", "Antigravity");
+export const antigravitySubtitle = () =>
+  L(
+    "按 Google 官方企业网关模式启动 Antigravity 桌面版或命令行 agy，免登录 Google、免翻墙使用 Gemini 4 全系模型",
+    "Launch Antigravity Desktop or agy CLI via the official enterprise gateway mode using your imgenai Gemini key",
+  );
+
+type AntigravityEnv = {
+  desktopInstalled?: boolean;
+  desktopPath?: string | null;
+  desktopVersion?: string | null;
+  desktopVersionSupported?: boolean;
+  desktopRunning?: boolean;
+  cliInstalled?: boolean;
+  cliPath?: string | null;
+  gatewayUrl?: string;
+  models?: string[];
+};
+
+type AntigravityStatusResult = {
+  ok?: boolean;
+  loggedIn?: boolean;
+  hasGeminiKey?: boolean;
+  keyName?: string;
+  keyMasked?: string;
+  env?: AntigravityEnv;
+  code?: string;
+  message?: string;
+};
+
+type LaunchResult = {
+  ok?: boolean;
+  mode?: string;
+  isolated?: boolean;
+  code?: string;
+  message?: string;
+};
+
+function callAccount<T>(method: string, params: Record<string, unknown> = {}) {
+  return invoke<T>("extension_manager_backend_call", { key: IMGENAI_ACCOUNT_KEY, method, params });
+}
+
+export function ImgenaiAntigravityPage({
+  notify,
+  onOpenAccount,
+}: {
+  notify: Notify;
+  onOpenAccount: () => void;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [busyMode, setBusyMode] = useState<"desktop" | "cli" | null>(null);
+  const [isolated, setIsolated] = useState(false);
+  const [status, setStatus] = useState<AntigravityStatusResult | null>(null);
+  const [errorText, setErrorText] = useState("");
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setErrorText("");
+    try {
+      const result = await callAccount<AntigravityStatusResult>("antigravityStatus");
+      setStatus(result);
+      if (result && result.ok === false) {
+        setErrorText(result.message || L("读取 Antigravity 状态失败", "Failed to load Antigravity status"));
+      }
+    } catch (error) {
+      setStatus(null);
+      setErrorText(String((error as Error)?.message || error));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleLaunch = async (mode: "desktop" | "cli") => {
+    if (busyMode) return;
+    setBusyMode(mode);
+    try {
+      const result = await callAccount<LaunchResult>("launchAntigravity", {
+        mode,
+        isolated: mode === "desktop" ? isolated : false,
+      });
+      if (result?.ok) {
+        void notify("Antigravity", result.message || L("已启动", "Launched"), "ok");
+      } else {
+        void notify("Antigravity", result?.message || L("启动失败", "Failed to launch"), "failed");
+      }
+    } catch (error) {
+      void notify("Antigravity", String((error as Error)?.message || error), "failed");
+    } finally {
+      setBusyMode(null);
+      void load();
+    }
+  };
+
+  const openDocs = () => {
+    void callAccount("openUrl", { url: "https://antigravity.google/docs" }).catch(() => {});
+  };
+
+  const env = status?.env ?? {};
+  const loggedIn = status?.ok === true && status.loggedIn === true;
+  const hasGeminiKey = loggedIn && status?.hasGeminiKey === true;
+  const models = Array.isArray(env.models) ? env.models : [];
+
+  const desktopText = !env.desktopInstalled
+    ? L("未检测到 Antigravity 桌面版", "Antigravity Desktop not detected")
+    : !env.desktopVersionSupported
+      ? L(
+          `版本 v${env.desktopVersion ?? ""} 过低（企业网关模式需要 2.15.0 及以上）`,
+          `Version v${env.desktopVersion ?? ""} is too old (2.15.0+ required)`,
+        )
+      : L(
+          `已安装${env.desktopVersion ? ` v${env.desktopVersion}` : ""}${env.desktopRunning ? "（运行中）" : ""}`,
+          `Installed${env.desktopVersion ? ` v${env.desktopVersion}` : ""}${env.desktopRunning ? " (running)" : ""}`,
+        );
+
+  const cliText = env.cliInstalled
+    ? L("已安装", "Installed")
+    : L("未安装（可选，终端命令行版）", "Not installed (optional CLI)");
+
+  const badge = !loggedIn
+    ? { cls: "", text: L("未登录", "Signed out") }
+    : hasGeminiKey
+      ? { cls: "is-ok", text: L("Gemini 已开通", "Gemini enabled") }
+      : { cls: "is-warn", text: L("暂未开通 Gemini", "Gemini not enabled") };
+
+  const warnings: string[] = [];
+  if (hasGeminiKey && env.desktopInstalled && !env.desktopVersionSupported) {
+    warnings.push(
+      L(
+        "当前 Antigravity 桌面版低于 2.15.0，企业网关模式不可用，请先更新到最新版。",
+        "Antigravity Desktop must be 2.15.0 or newer for enterprise gateway mode.",
+      ),
+    );
+  } else if (hasGeminiKey && env.desktopInstalled && env.desktopRunning) {
+    warnings.push(
+      L(
+        "检测到 Antigravity 桌面版正在运行：直接启动不会应用网关配置。请先完全退出 Antigravity，或勾选下方「独立窗口启动」。",
+        "Antigravity Desktop is currently running. Quit it first so gateway environment variables take effect, or tick Isolated window mode below.",
+      ),
+    );
+  }
+
+  return (
+    <div className="imgenai-agy-page">
+      <div className="imgenai-agy-card">
+        <div className="imgenai-agy-head">
+          <div className="imgenai-agy-identity">
+            <div className="imgenai-agy-logo" aria-hidden="true">
+              <Sparkles size={18} />
+            </div>
+            <div className="imgenai-agy-row-main">
+              <div className="imgenai-agy-title-row">
+                <strong>Antigravity</strong>
+                <span className={`imgenai-agy-badge ${badge.cls}`}>{badge.text}</span>
+              </div>
+              <div className="imgenai-agy-sub">
+                {loading && !status
+                  ? L("正在检查账号与本机 Antigravity 环境…", "Checking account and local Antigravity installation…")
+                  : errorText
+                    ? errorText
+                    : !loggedIn
+                      ? L("请先登录 imgenai 账号，再使用官方企业网关模式一键启动 Antigravity。", "Sign in to your imgenai account to launch Antigravity via the enterprise gateway.")
+                      : !hasGeminiKey
+                        ? L("当前账号暂未创建 Gemini 密钥；专业档或白名单用户可先在 imgenai.net「中转 API → Gemini 专区」一键创建，然后点右侧刷新即可启动。", "This account does not have a Gemini key yet. Pro or whitelisted users can create one on imgenai.net, then refresh here.")
+                        : L(
+                            `密钥${status?.keyName ? `「${status.keyName}」` : ""}（${status?.keyMasked || "已配置"}） · 网关 ${env.gatewayUrl || "https://api.imgenai.net"} · ${models.length} 个模型`,
+                            `Key ${status?.keyName || "gemini"} (${status?.keyMasked || "ready"}) · ${env.gatewayUrl || "https://api.imgenai.net"} · ${models.length} models`,
+                          )}
+              </div>
+            </div>
+          </div>
+
+          <div className="imgenai-agy-actions">
+            {!loggedIn ? (
+              <button className="imgenai-agy-btn is-primary" onClick={onOpenAccount} type="button">
+                {L("去登录 imgenai 账户", "Sign in to imgenai")}
+              </button>
+            ) : !hasGeminiKey ? (
+              <button className="imgenai-agy-btn" onClick={onOpenAccount} type="button">
+                {L("打开 imgenai 账户", "Open imgenai account")}
+              </button>
+            ) : (
+              <>
+                <button
+                  className="imgenai-agy-btn is-primary"
+                  disabled={busyMode !== null || !env.desktopInstalled || !env.desktopVersionSupported}
+                  onClick={() => void handleLaunch("desktop")}
+                  type="button"
+                >
+                  {busyMode === "desktop" ? <Loader2 size={14} className="spin" /> : <Play size={14} />}
+                  <span>{L("用 imgenai 打开 Antigravity", "Launch Antigravity")}</span>
+                </button>
+                <button
+                  className="imgenai-agy-btn"
+                  disabled={busyMode !== null || !env.cliInstalled}
+                  onClick={() => void handleLaunch("cli")}
+                  type="button"
+                >
+                  {busyMode === "cli" ? <Loader2 size={14} className="spin" /> : <Terminal size={14} />}
+                  <span>{L("在终端启动 agy", "Launch agy CLI")}</span>
+                </button>
+              </>
+            )}
+            <button
+              aria-label={L("重新检测", "Refresh")}
+              className="imgenai-agy-icon-btn"
+              disabled={loading || busyMode !== null}
+              onClick={() => void load()}
+              title={L("重新检测", "Refresh")}
+              type="button"
+            >
+              <RefreshCw size={14} />
+            </button>
+          </div>
+        </div>
+
+        {warnings.length > 0 ? (
+          <div className="imgenai-agy-warn" role="status">
+            {warnings.join(" ")}
+          </div>
+        ) : null}
+
+        {hasGeminiKey ? (
+          <>
+            <div className="imgenai-agy-row">
+              <div className="imgenai-agy-row-main">
+                <div className="imgenai-agy-row-label">{L("启动方式", "Launch mode")}</div>
+                <div className="imgenai-agy-row-detail">
+                  {L(
+                    "只通过启动环境变量生效，不改动 Antigravity 配置文件；退出后正常双击打开即可恢复原 Google 登录。",
+                    "Applies via launch environment variables only without modifying Antigravity config files.",
+                  )}
+                </div>
+              </div>
+              <label className="imgenai-agy-checkbox">
+                <input
+                  checked={isolated}
+                  onChange={(event) => setIsolated(event.target.checked)}
+                  type="checkbox"
+                />
+                <span>{L("独立窗口启动（不影响已登录的 Google 账号）", "Isolated window mode")}</span>
+              </label>
+            </div>
+
+            <div className="imgenai-agy-row">
+              <div className="imgenai-agy-row-main">
+                <div className="imgenai-agy-row-label">{L("Antigravity 桌面版", "Antigravity Desktop")}</div>
+                <div className="imgenai-agy-row-detail imgenai-agy-mono">{env.desktopPath || L("未在本机默认应用目录找到", "Not found in default application paths")}</div>
+              </div>
+              <span className={`imgenai-agy-badge ${env.desktopInstalled && env.desktopVersionSupported ? "is-ok" : ""}`}>
+                {desktopText}
+              </span>
+            </div>
+
+            <div className="imgenai-agy-row">
+              <div className="imgenai-agy-row-main">
+                <div className="imgenai-agy-row-label">{L("命令行 agy", "Antigravity CLI (agy)")}</div>
+                <div className="imgenai-agy-row-detail imgenai-agy-mono">{env.cliPath || L("可前往官方文档一键安装", "Install from official docs if needed")}</div>
+              </div>
+              <span className={`imgenai-agy-badge ${env.cliInstalled ? "is-ok" : ""}`}>
+                {cliText}
+              </span>
+            </div>
+          </>
+        ) : null}
+
+        <div className="imgenai-agy-row">
+          <div className="imgenai-agy-row-detail" style={{ marginTop: 0 }}>
+            {L(
+              "需要 Antigravity 桌面版 2.15.0 及以上，或已安装 agy 命令行。",
+              "Requires Antigravity Desktop 2.15.0+ or the agy CLI.",
+            )}
+          </div>
+          <button className="imgenai-agy-link" onClick={openDocs} type="button">
+            <span>{L("下载 Antigravity / 安装 agy", "Get Antigravity / agy")}</span>
+            <ExternalLink size={13} />
+          </button>
+        </div>
+      </div>
+
+      {models.length > 0 ? (
+        <div className="imgenai-agy-card">
+          <div className="imgenai-agy-head" style={{ paddingBottom: 12 }}>
+            <div>
+              <div className="imgenai-agy-row-label">{L("可用 Gemini 模型", "Available Gemini models")}</div>
+              <div className="imgenai-agy-sub">
+                {L("启动时自动注入官方企业网关模型列表（OpenAI 协议 · 多轮缓存自动命中）", "Injected automatically via AGY_LLM_GATEWAY_MODELS (OpenAI wire protocol)")}
+              </div>
+            </div>
+          </div>
+          <div className="imgenai-agy-models">
+            {models.map((model) => (
+              <span className="imgenai-agy-model-chip" key={model}>{model}</span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

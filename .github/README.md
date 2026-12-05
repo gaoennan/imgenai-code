@@ -38,6 +38,7 @@ imgenai Code 是 [imgenai](https://imgenai.net) 的桌面客户端，在开源�
 | **旧对话照常打开** | 接入后，以前用其他供应商建的对话不会报「提供商已移除配置」 |
 | **首轮不卡顿** | 上游不支持 WebSocket 时自动改走 HTTP，Codex 不再等十几秒才出字 |
 | **微信连接** | 扫码把微信接到本机 Codex |
+| **Antigravity（Gemini）一键启动** | 左侧栏「聚合网关 → Antigravity 接入」专属入口，开通 Gemini 密钥后直接以官方企业网关模式启动 Antigravity 桌面版（支持独立窗口）或终端 `agy`，免登录 Google、免翻墙使用 Gemini 4 全系模型 |
 
 继承自 Codex++ 的部分：50 多个 Agent 共用一份供应商池的本地网关、Codex 与 Claude Code 的会话管理、Codex 界面增强与多开、拓展、Computer Use 共享等，介绍见 [Codex++ 项目主页](https://github.com/BigPizzaV3/CodexPlusPlus)。
 

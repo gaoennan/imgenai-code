@@ -1,0 +1,233 @@
+/* imgenai：Antigravity（Gemini）专属接入页，沿用管理器的卡片与色彩变量。 */
+
+.imgenai-agy-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 860px;
+}
+
+.imgenai-agy-card {
+  border: 1px solid hsl(var(--border));
+  border-radius: 12px;
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+  overflow: hidden;
+}
+
+.imgenai-agy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 16px 18px;
+}
+
+.imgenai-agy-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.imgenai-agy-logo {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: hsl(var(--imgenai-guide) / 0.14);
+  color: hsl(var(--imgenai-guide));
+}
+
+.imgenai-agy-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.imgenai-agy-title-row strong {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.imgenai-agy-sub {
+  margin-top: 2px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12.5px;
+}
+
+.imgenai-agy-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 550;
+  background: hsl(var(--accent));
+  color: hsl(var(--muted-foreground));
+}
+
+.imgenai-agy-badge.is-ok {
+  background: rgba(22, 163, 74, 0.12);
+  color: #16a34a;
+}
+
+.imgenai-agy-badge.is-warn {
+  background: rgba(217, 119, 6, 0.14);
+  color: #d97706;
+}
+
+.imgenai-agy-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.imgenai-agy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+  background: transparent;
+  color: hsl(var(--foreground));
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.imgenai-agy-btn:hover:not(:disabled) {
+  background: hsl(var(--accent));
+}
+
+.imgenai-agy-btn.is-primary {
+  border-color: hsl(var(--imgenai-guide));
+  background: hsl(var(--imgenai-guide));
+  color: #fff;
+}
+
+.imgenai-agy-btn.is-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.imgenai-agy-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.imgenai-agy-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  cursor: pointer;
+}
+
+.imgenai-agy-icon-btn:hover:not(:disabled) {
+  background: hsl(var(--accent));
+  color: hsl(var(--foreground));
+}
+
+.imgenai-agy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 18px;
+  border-top: 1px solid hsl(var(--border));
+  font-size: 13px;
+}
+
+.imgenai-agy-row-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.imgenai-agy-row-label {
+  font-weight: 550;
+}
+
+.imgenai-agy-row-detail {
+  margin-top: 2px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.imgenai-agy-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.imgenai-agy-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 13px;
+}
+
+.imgenai-agy-checkbox input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: hsl(var(--imgenai-guide));
+}
+
+.imgenai-agy-warn {
+  margin: 0 18px 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(217, 119, 6, 0.08);
+  color: #d97706;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.imgenai-agy-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 14px 18px 16px;
+  border-top: 1px solid hsl(var(--border));
+}
+
+.imgenai-agy-model-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid hsl(var(--border));
+  background: hsl(var(--accent) / 0.55);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: hsl(var(--foreground));
+}
+
+.imgenai-agy-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: hsl(var(--imgenai-guide));
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.imgenai-agy-link:hover {
+  text-decoration: underline;
+}

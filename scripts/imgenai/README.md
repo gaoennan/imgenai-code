@@ -6,7 +6,8 @@ imgenai Code 是在开源项目 [Codex++](https://github.com/BigPizzaV3/CodexPlu
 
 | 内容 | 位置 | 说明 |
 | --- | --- | --- |
-| imgenai 账户（登录、多账号切换、新建 / 删除 / 选用密钥、额度、重置卡、订阅与加油包） | `assets/extensions/imgenai-account/`，后台在 `crates/codex-plus-core/src/imgenai_account.rs` | 第六个官方内置拓展包，默认启用；后台内置在客户端里，不依赖 Node。本机可存多个账号（`session.json` 的 `accounts`），当前账号的密钥写进拓展配置 `apiKey`；每个账号记住自己选的密钥（`keyId`），没选过时用「桌面客户端」那把 |
+| imgenai 账户（登录、多账号切换、新建 / 删除 / 选用密钥、额度、重置卡、订阅与加油包） | `assets/extensions/imgenai-account/`，后台在 `crates/codex-plus-core/src/imgenai_account.rs` | 第六个官方内置拓展包，默认启用；后台内置在客户端里，不依赖 Node。本机可存多个账号（`session.json` 的 `accounts`），当前账号的密钥写进拓展配置 `apiKey`；每个账号记住自己选的密钥（`keyId`），没选过时用「桌面客户端」那把；`group=gemini` 专用密钥自动从 Codex 密钥列表中隔离 |
+| Antigravity（Gemini）网关启动入口 | `crates/codex-plus-core/src/imgenai_antigravity.rs`、`apps/codex-plus-manager/src/ImgenaiAntigravity.tsx`、账户页卡片在 `assets/extensions/imgenai-account/manager.html` | 在左侧栏「聚合网关 → Antigravity 接入」（紧挨「Codex 接入」）提供专属页面，同时在「imgenai 账户」页保留快捷卡片；检测到当前账号开通了 `group=gemini` 密钥后，可一键以 Google 官方企业网关模式启动本机 Antigravity 桌面版（支持独立窗口模式）或终端 `agy`（地址 `https://api.imgenai.net`、协议 `openai`、7 个 Gemini 模型），不改 Antigravity 配置文件 |
 | 客户端关着时 Codex 直连 imgenai、首次启动默认开机启动 | `apps/codex-plus-manager/src-tauri/src/imgenai.rs`、`crates/codex-plus-core/src/imgenai_codex_direct.rs` | 退出时把连着本机网关的 Codex 改成直连 api.imgenai.net，启动时最先改回；首次启动打开开机启动并隐藏到托盘（只设一次） |
 | 开着代理时 Codex 连本机网关不走代理 | `crates/codex-plus-core/src/imgenai_loopback_proxy.rs`，调用点在 `imgenai.rs` | Windows 启动时给当前用户的 `NO_PROXY` 补 `localhost,127.0.0.1,::1`（setx）。Codex 的网络库不认系统代理例外里的 `127.*`，也不自动放过回环地址，大请求在代理那里失败回空 502 |
 | 内置拓展包注册、默认启用 | `crates/codex-plus-core/src/bundled_extensions.rs`、`user_scripts.rs` | 几十行 |

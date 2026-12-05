@@ -224,6 +224,30 @@
       </div>
     </div>
 
+    <div class="card" id="antigravity-card">
+      <div class="row spread" style="margin-bottom: 8px">
+        <div class="row">
+          <h3 style="margin: 0">Antigravity（Gemini）</h3>
+          <span class="badge hidden" id="agy-badge">Gemini 已开通</span>
+        </div>
+        <button id="agy-refresh-btn" type="button">重新检测</button>
+      </div>
+      <div id="agy-summary">—</div>
+      <div class="muted" id="agy-env" style="margin-top: 4px"></div>
+      <div class="muted hidden" id="agy-warn" style="margin-top: 6px; color: var(--warn)"></div>
+      <div class="hidden" id="agy-actions" style="margin-top: 10px">
+        <label class="row" style="margin: 0 0 10px; cursor: pointer; color: var(--text)">
+          <input type="checkbox" id="agy-isolated" style="width: auto; margin: 0">
+          <span>独立窗口启动（不影响已登录的 Google 账号和当前窗口）</span>
+        </label>
+        <div class="row">
+          <button id="agy-desktop-btn" type="button" class="primary">用 imgenai 打开 Antigravity</button>
+          <button id="agy-cli-btn" type="button">在终端启动 agy</button>
+          <button id="agy-download-btn" type="button" class="link">下载 Antigravity / 安装 agy</button>
+        </div>
+      </div>
+    </div>
+
     <div class="row muted" style="padding: 0 4px">
       <button class="link" data-site="">打开官网（充值记录、修改密码等）</button>
     </div>
@@ -422,7 +446,7 @@
     render();
     renderAccounts();
     show("account-view");
-    await renderKeys();
+    await Promise.all([renderKeys(), renderAntigravity()]);
   }
 
   function render() {
@@ -783,6 +807,69 @@
     await renderKeys();
     return true;
   }
+
+  // ---------- Antigravity（Gemini） ----------
+  async function renderAntigravity() {
+    const result = await call("antigravityStatus");
+    if (!result.ok) {
+      $("agy-badge").classList.add("hidden");
+      $("agy-actions").classList.add("hidden");
+      $("agy-warn").classList.add("hidden");
+      $("agy-summary").textContent = `检查状态失败：${result.message || "未知错误"}`;
+      $("agy-env").textContent = "";
+      return;
+    }
+    if (!result.loggedIn) return;
+    const env = result.env || {};
+    const hasKey = !!result.hasGeminiKey;
+    $("agy-badge").classList.toggle("hidden", !hasKey);
+    $("agy-actions").classList.toggle("hidden", !hasKey);
+    if (!hasKey) {
+      $("agy-summary").textContent = "当前账号暂未开通 Gemini 密钥";
+      $("agy-env").textContent = "开通后可一键用 imgenai 网关启动 Antigravity 桌面版或命令行 agy，免登录 Google、免翻墙使用 Gemini 4 全系模型。";
+      $("agy-warn").classList.add("hidden");
+      return;
+    }
+
+    const models = Array.isArray(env.models) ? env.models : [];
+    const keyLabel = result.keyName ? `「${result.keyName}」` : "";
+    $("agy-summary").textContent = `密钥${keyLabel}（${result.keyMasked || "已配置"}） · ${models.length} 个 Gemini 模型`;
+
+    const desktopText = !env.desktopInstalled
+      ? "桌面版：未检测到"
+      : !env.desktopVersionSupported
+        ? `桌面版：v${env.desktopVersion}（需 2.15.0 及以上）`
+        : `桌面版：已安装${env.desktopVersion ? ` v${env.desktopVersion}` : ""}${env.desktopRunning ? "（运行中）" : ""}`;
+    const cliText = env.cliInstalled ? "命令行 agy：已安装" : "命令行 agy：未安装";
+    $("agy-env").textContent = `${desktopText} · ${cliText} · 退出后按正常方式打开即恢复原 Google 登录`;
+
+    const warnings = [];
+    if (env.desktopInstalled && !env.desktopVersionSupported) {
+      warnings.push("当前 Antigravity 桌面版低于 2.15.0，企业网关模式不可用，请先更新到最新版。");
+    } else if (env.desktopInstalled && env.desktopRunning) {
+      warnings.push("检测到 Antigravity 桌面版正在运行：直接启动不会应用网关配置。请先完全退出 Antigravity，或勾选上方「独立窗口启动」。");
+    }
+    $("agy-warn").textContent = warnings.join(" ");
+    $("agy-warn").classList.toggle("hidden", warnings.length === 0);
+
+    $("agy-desktop-btn").disabled = !env.desktopInstalled || !env.desktopVersionSupported;
+    $("agy-cli-btn").disabled = !env.cliInstalled;
+  }
+
+  async function launchAntigravity(mode) {
+    const button = mode === "cli" ? $("agy-cli-btn") : $("agy-desktop-btn");
+    const isolated = mode === "desktop" && $("agy-isolated").checked;
+    const result = await runAction(button, "launchAntigravity", { mode, isolated });
+    if (result?.ok) {
+      api.toast?.(result.message || "已启动");
+    }
+    await renderAntigravity();
+  }
+
+  $("agy-refresh-btn").addEventListener("click", () => renderAntigravity());
+  $("agy-desktop-btn").addEventListener("click", () => launchAntigravity("desktop"));
+  $("agy-cli-btn").addEventListener("click", () => launchAntigravity("cli"));
+  $("agy-download-btn").addEventListener("click", () => call("openUrl", { url: "https://antigravity.google/docs" }));
 
   $("agents-btn").addEventListener("click", () => api.navigate?.("gateway"));
 

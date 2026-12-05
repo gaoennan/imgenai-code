@@ -557,7 +557,7 @@ async fn imgenai_account_backend_runs_under_the_real_host() {
             } else if request.starts_with("GET /api/relay/subscription") && authed {
                 r#"{"success":true,"data":{"active":true,"tier":"paid","daily_cap_usd":35}}"#.to_string()
             } else if request.starts_with("GET /api/relay/tokens") && second {
-                r#"{"success":true,"data":[{"id":9,"name":"桌面客户端","key":"sk-secondaccountkey99"}]}"#.to_string()
+                r#"{"success":true,"data":[{"id":9,"name":"桌面客户端","key":"sk-secondaccountkey99"},{"id":171,"name":"gemini","group":"gemini","status":1,"key":"sk-geminisecretkey9999"}]}"#.to_string()
             } else if request.starts_with("GET /api/relay/tokens") && first {
                 // 新建之前只有一把打码的同名密钥（不能用），新建之后列表换成 items 包装的完整密钥，另有一把别的密钥和一把打码的。
                 match created.lock().unwrap().as_ref() {
@@ -675,11 +675,26 @@ async fn imgenai_account_backend_runs_under_the_real_host() {
         assert_eq!(second["user"]["phone"], "13900000000", "{second}");
         assert_eq!(second["accounts"].as_array().map(Vec::len), Some(2));
         assert_eq!(run("ensureKey", json!(null)).await.unwrap()["key"], "sk-secondaccountkey99");
+        // 二号有 group=gemini 密钥：不出现在 Codex 密钥列表里、不能被 selectKey 选给 Codex，
+        // 在 antigravityStatus 里仅返回打码后的信息（绝不泄露明文密钥）。
+        let second_keys = run("keys", json!(null)).await.unwrap();
+        assert_eq!(second_keys["keys"].as_array().map(Vec::len), Some(1), "Codex 密钥列表应过滤 gemini 分组：{second_keys}");
+        assert_eq!(run("selectKey", json!({ "id": "171" })).await.unwrap()["code"], "GEMINI_KEY_ONLY");
+        let agy_status = run("antigravityStatus", json!(null)).await.unwrap();
+        assert_eq!(agy_status["ok"], true, "{agy_status}");
+        assert_eq!(agy_status["hasGeminiKey"], true, "{agy_status}");
+        assert_eq!(agy_status["keyName"], "gemini");
+        assert_eq!(agy_status["keyMasked"], "sk-gem…9999");
+        assert!(!agy_status.to_string().contains("geminisecretkey9999"), "状态接口不能泄露完整密钥：{agy_status}");
+        assert_eq!(run("launchAntigravity", json!({ "mode": "bad" })).await.unwrap()["code"], "INVALID_INPUT");
 
-        // 切回第一个账号：不用重新登录，选过的密钥还在。
+        // 切回第一个账号：不用重新登录，选过的密钥还在；它没有 Gemini 密钥。
         let switched = run("switchAccount", json!({ "id": "1" })).await.unwrap();
         assert_eq!(switched["user"]["phone"], "13800000000", "{switched}");
         assert_eq!(run("ensureKey", json!(null)).await.unwrap()["key"], "sk-scriptkey123456");
+        let first_agy = run("antigravityStatus", json!(null)).await.unwrap();
+        assert_eq!(first_agy["hasGeminiKey"], false, "{first_agy}");
+        assert_eq!(run("launchAntigravity", json!({ "mode": "desktop" })).await.unwrap()["code"], "NO_GEMINI_KEY");
         let missing = run("switchAccount", json!({ "id": "nope" })).await.unwrap();
         assert_eq!(missing["code"], "ACCOUNT_NOT_FOUND", "{missing}");
         // 同一账号重新登录：换新令牌，选过的密钥照样保留。

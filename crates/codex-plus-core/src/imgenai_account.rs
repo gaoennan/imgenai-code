@@ -56,6 +56,7 @@ type ApiResult<T> = Result<T, ApiError>;
 pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value) -> anyhow::Result<Value> {
     let account = Account {
         site: normalize_site(config.get("siteBase")),
+        data_dir: data_dir.to_path_buf(),
         session_file: data_dir.join("session.json"),
         current_key: config.get("apiKey").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
     };
@@ -76,6 +77,8 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "useResetCard" => account.post_message("/api/relay/reset-card/use", "已使用重置卡").await,
         "createOrder" => account.create_order(params).await,
         "orderStatus" => account.order_status(params).await,
+        "antigravityStatus" => account.antigravity_status().await,
+        "launchAntigravity" => account.launch_antigravity(params).await,
         "openUrl" => open_url_param(params),
         "openSite" => account.open_site(params),
         _ => anyhow::bail!("后台没有方法 {method}"),
@@ -95,6 +98,7 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
 
 struct Account {
     site: String,
+    data_dir: PathBuf,
     session_file: PathBuf,
     /// 拓展配置里正在用的中转密钥，用来在密钥列表里标出「当前使用」的那把。
     current_key: String,
@@ -348,10 +352,18 @@ impl Account {
 
     /// 当前账号要用的密钥：选过的那把还在就用它，否则用「桌面客户端」，没有就新建；
     /// 没订阅时网站会拒绝新建（RELAY_NO_SUBSCRIPTION / RELAY_NOT_ENABLED）。
+    /// 自动跳过 group=gemini 专用密钥，避免把 Gemini 密钥误配给 Codex。
     async fn ensure_key(&self) -> ApiResult<Value> {
         let tokens = self.list_tokens().await?;
         if let Some(preferred) = self.preferred_key() {
-            if let Some(token) = tokens.iter().find(|token| token_id(token).as_deref() == Some(preferred.as_str())).filter(|token| usable_key(token).is_some()) {
+            if let Some(token) = tokens
+                .iter()
+                .find(|token| {
+                    !is_gemini_token(token)
+                        && token_id(token).as_deref() == Some(preferred.as_str())
+                        && usable_key(token).is_some()
+                })
+            {
                 return Ok(key_result(token));
             }
             // 选过的密钥在网站上删掉了（或拿不到完整内容）：回到默认密钥。
@@ -368,12 +380,14 @@ impl Account {
         }
     }
 
-    /// 当前账号在网站上的全部密钥，只给打码后的样子；`current` 标出拓展配置里正在用的那把。
+    /// 当前账号在网站上的 Codex / GPT 密钥（排除 group=gemini 专用密钥），只给打码后的样子；
+    /// `current` 标出拓展配置里正在用的那把。
     async fn keys(&self) -> ApiResult<Value> {
         let tokens = self.list_tokens().await?;
         let preferred = self.preferred_key();
         let keys: Vec<Value> = tokens
             .iter()
+            .filter(|token| !is_gemini_token(token))
             .filter_map(|token| {
                 let id = token_id(token)?;
                 let key = usable_key(token);
@@ -401,6 +415,9 @@ impl Account {
         let Some(token) = tokens.iter().find(|token| token_id(token).as_deref() == Some(id.as_str())) else {
             return Err(ApiError::code("这把密钥在网站上已经删除了，请刷新后重选", "KEY_NOT_FOUND"));
         };
+        if is_gemini_token(token) {
+            return Err(ApiError::code("这是 Gemini 专用密钥，请在下方 Antigravity 卡片中使用", "GEMINI_KEY_ONLY"));
+        }
         if usable_key(token).is_none() {
             return Err(ApiError::code("网站没有给出这把密钥的完整内容，客户端用不了，请换一把", "KEY_UNAVAILABLE"));
         }
@@ -484,6 +501,51 @@ impl Account {
             .or_else(|| text_of(json.get("status")))
             .unwrap_or_else(|| "pending".into());
         Ok(json!({ "status": status }))
+    }
+
+    /// 查询当前账号的 Gemini 密钥状态与本机 Antigravity 桌面版 / `agy` CLI 安装情况（只返回打码密钥）。
+    async fn antigravity_status(&self) -> ApiResult<Value> {
+        let sessions = self.read_sessions();
+        if sessions.active_entry().is_none() {
+            return Ok(json!({ "loggedIn": false }));
+        }
+        let tokens = self.list_tokens().await?;
+        let gemini = pick_gemini_token(&tokens);
+        let key_masked = gemini.and_then(usable_key).as_deref().map(mask_key).unwrap_or_default();
+        let key_name = gemini.and_then(|token| token.get("name").and_then(text_value)).unwrap_or_default();
+        let env = crate::imgenai_antigravity::detect_environment();
+        Ok(json!({
+            "loggedIn": true,
+            "hasGeminiKey": gemini.is_some(),
+            "keyName": key_name,
+            "keyMasked": key_masked,
+            "env": env,
+        }))
+    }
+
+    /// 用当前账号的 Gemini 密钥，按 Google 官方企业网关模式启动 Antigravity 桌面版或 `agy` CLI。
+    async fn launch_antigravity(&self, params: &Value) -> ApiResult<Value> {
+        let mode = params.get("mode").and_then(Value::as_str).unwrap_or("desktop");
+        if mode != "desktop" && mode != "cli" {
+            return Err(ApiError::code("不支持的启动方式", "INVALID_INPUT"));
+        }
+        let isolated = params.get("isolated").and_then(Value::as_bool).unwrap_or(false);
+        let tokens = self.list_tokens().await?;
+        let Some(key) = pick_gemini_token(&tokens).and_then(usable_key) else {
+            return Err(ApiError::code(
+                "当前账号暂未开通 Gemini 密钥，请联系客服开通",
+                "NO_GEMINI_KEY",
+            ));
+        };
+        let launched = if mode == "cli" {
+            crate::imgenai_antigravity::launch_cli(&key, &self.data_dir)
+        } else {
+            crate::imgenai_antigravity::launch_desktop(&key, &self.data_dir, isolated)
+        };
+        match launched {
+            Ok(message) => Ok(json!({ "mode": mode, "isolated": isolated, "message": message })),
+            Err(error) => Err(ApiError::code(error.message, error.code)),
+        }
     }
 
     /// 打开官网的某个页面（注册、找回密码、财务中心等都在官网完成）。
@@ -638,9 +700,23 @@ fn pick_user(user: Option<&Value>, phone: &str) -> Value {
     })
 }
 
-/// 列表里的默认密钥：名字是「桌面客户端」，且拿得到完整内容。
+/// 是否是 Gemini 分组专用密钥（走 new-api `gemini` 分组，不能给 Codex / GPT 渠道使用）。
+fn is_gemini_token(token: &Value) -> bool {
+    token.get("group").and_then(Value::as_str).is_some_and(|group| group.trim().eq_ignore_ascii_case("gemini"))
+}
+
+/// 列表里的默认 Codex 密钥：名字是「桌面客户端」、非 Gemini 分组，且拿得到完整内容。
 fn pick_token(list: &[Value]) -> Option<&Value> {
-    list.iter().find(|token| token.get("name").and_then(Value::as_str) == Some(KEY_NAME) && usable_key(token).is_some())
+    list.iter()
+        .find(|token| !is_gemini_token(token) && token.get("name").and_then(Value::as_str) == Some(KEY_NAME) && usable_key(token).is_some())
+}
+
+/// 列表里可用的 Gemini 分组密钥：优先未禁用（status != 2），且拿得到完整内容。
+fn pick_gemini_token(list: &[Value]) -> Option<&Value> {
+    let eligible = |token: &&Value| is_gemini_token(token) && usable_key(token).is_some();
+    list.iter()
+        .find(|token| eligible(token) && token.get("status").and_then(Value::as_i64) != Some(2))
+        .or_else(|| list.iter().find(eligible))
 }
 
 /// 密钥的完整内容（补上 sk- 前缀）；空的或打码的（含 * 说明网站只给了掩码）返回 None。
@@ -743,12 +819,27 @@ mod tests {
             json!({ "id": 1, "name": KEY_NAME, "key": "sk-ab**cd" }),
             json!({ "id": 2, "name": "别的", "key": "sk-other" }),
             json!({ "id": 3, "name": KEY_NAME, "key": "plain" }),
+            json!({ "id": 4, "name": KEY_NAME, "group": "gemini", "key": "geminikey" }),
         ];
         let picked = pick_token(&list).unwrap();
         assert_eq!(key_result(picked), json!({ "key": "sk-plain", "name": KEY_NAME, "id": "3" }));
         assert_eq!(usable_key(&list[0]), None, "打码的密钥用不了");
         assert_eq!(normalize_key("plain"), "sk-plain");
         assert_eq!(normalize_key("sk-x"), "sk-x");
+    }
+
+    #[test]
+    fn gemini_tokens_are_isolated_from_codex_tokens() {
+        let list = vec![
+            json!({ "id": 10, "name": KEY_NAME, "group": "gemini", "status": 2, "key": "disabledgemini123456" }),
+            json!({ "id": 11, "name": "gemini", "group": "gemini", "status": 1, "key": "activegemini123456" }),
+            json!({ "id": 12, "name": KEY_NAME, "group": "default", "status": 1, "key": "codexkey123456" }),
+        ];
+        assert!(is_gemini_token(&list[0]));
+        assert!(is_gemini_token(&list[1]));
+        assert!(!is_gemini_token(&list[2]));
+        assert_eq!(token_id(pick_token(&list).unwrap()).as_deref(), Some("12"), "Codex 默认密钥不能挑中 gemini 分组");
+        assert_eq!(token_id(pick_gemini_token(&list).unwrap()).as_deref(), Some("11"), "Gemini 密钥优先未禁用项");
     }
 
     #[test]

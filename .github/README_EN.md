@@ -29,6 +29,7 @@ imgenai Code is the desktop client for [imgenai](https://imgenai.net), built on 
 | **Old chats keep working** | Chats created with other providers no longer report "provider configuration removed" |
 | **No first-turn stall** | Falls back to HTTP when the upstream rejects WebSocket, instead of waiting a dozen seconds |
 | **WeChat** | Scan a QR code to connect WeChat to Codex on this computer |
+| **Antigravity (Gemini) launcher** | Dedicated "Antigravity" entry under the gateway sidebar section to launch Antigravity Desktop (including isolated window mode) or `agy` CLI in official enterprise gateway mode with your Gemini key |
 
 ## Getting started
 

@@ -1,0 +1,571 @@
+//! imgenai 分发版：按 Google 官方企业网关模式启动 Antigravity 桌面版与 `agy` CLI。
+//!
+//! 只使用 Google 官方文档化的 `AGY_LLM_GATEWAY_*` 环境变量将推理请求指向 `https://api.imgenai.net`
+//! （OpenAI 协议），不修改 Antigravity 自身的任何配置文件或系统提示词；退出后按常规方式重新打开
+//! Antigravity 即可恢复原有的 Google 登录状态。
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::Serialize;
+
+/// 官方企业网关地址：不带 `/v1` 后缀，Antigravity 会自动拼接 `/v1/chat/completions`。
+pub const GATEWAY_URL: &str = "https://api.imgenai.net";
+/// 官方企业网关协议类型。
+pub const GATEWAY_WIRE_PROTOCOL: &str = "openai";
+/// 官方 Antigravity 企业网关模式最低桌面版版本要求（2.15.0）。
+pub const MIN_DESKTOP_VERSION: (u64, u64, u64) = (2, 15, 0);
+/// 当前 imgenai Gemini 分组支持的模型列表（与 new-api 渠道 2 一致）。
+pub const GATEWAY_MODELS: &[&str] = &[
+    "gemini-3.8-flash",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash",
+];
+
+/// 本机 Antigravity 桌面版与 `agy` CLI 的安装与运行探测结果。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentStatus {
+    pub desktop_installed: bool,
+    pub desktop_path: Option<String>,
+    pub desktop_version: Option<String>,
+    pub desktop_version_supported: bool,
+    pub desktop_running: bool,
+    pub cli_installed: bool,
+    pub cli_path: Option<String>,
+    pub gateway_url: String,
+    pub models: Vec<String>,
+}
+
+/// 启动失败的结构化错误，供 `imgenai_account` 转成页面可识别的错误码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl LaunchError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+/// 组装传给 Antigravity / `agy` 的 4 个官方网关环境变量。
+pub fn gateway_env(api_key: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("AGY_LLM_GATEWAY_URL", GATEWAY_URL.to_string()),
+        ("AGY_LLM_GATEWAY_API_KEY", api_key.trim().to_string()),
+        ("AGY_LLM_GATEWAY_WIRE_PROTOCOL", GATEWAY_WIRE_PROTOCOL.to_string()),
+        ("AGY_LLM_GATEWAY_MODELS", GATEWAY_MODELS.join(",")),
+    ]
+}
+
+/// 解析形如 `2.33.0` / `2.15` / `v2.33.0-beta.1` 的版本号。
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+', ' ']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// 检查版本号是否满足最低要求（未知版本号返回 true，避免因无法读取版本信息误拦截）。
+pub fn version_meets_min(raw: Option<&str>) -> bool {
+    match raw.and_then(parse_semver) {
+        Some(ver) => ver >= MIN_DESKTOP_VERSION,
+        None => true,
+    }
+}
+
+/// 从 macOS XML Info.plist 文本中提取 `CFBundleShortVersionString`。
+pub fn extract_plist_short_version(plist_xml: &str) -> Option<String> {
+    let key = "<key>CFBundleShortVersionString</key>";
+    let rest = plist_xml.split_once(key)?.1;
+    let start = rest.find("<string>")? + "<string>".len();
+    let after = &rest[start..];
+    let end = after.find("</string>")?;
+    let value = after[..end].trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// 探测本机 Antigravity 桌面版与 `agy` CLI 状态。
+pub fn detect_environment() -> EnvironmentStatus {
+    let desktop = detect_desktop_executable();
+    let desktop_version = desktop.as_deref().and_then(read_desktop_version);
+    let desktop_version_supported = version_meets_min(desktop_version.as_deref());
+    let desktop_running = desktop.as_deref().is_some_and(is_desktop_running);
+    let cli = detect_cli_executable();
+    EnvironmentStatus {
+        desktop_installed: desktop.is_some(),
+        desktop_path: desktop.map(|p| p.display().to_string()),
+        desktop_version,
+        desktop_version_supported,
+        desktop_running,
+        cli_installed: cli.is_some(),
+        cli_path: cli.map(|p| p.display().to_string()),
+        gateway_url: GATEWAY_URL.to_string(),
+        models: GATEWAY_MODELS.iter().map(|m| (*m).to_string()).collect(),
+    }
+}
+
+/// 按官方网关模式启动 Antigravity 桌面版。
+///
+/// - `isolated == false`：使用用户默认目录启动，保留工作区与扩展；若桌面版已在运行则拒绝，
+///   因为 Electron 单实例锁会直接复用旧进程，导致新环境变量无法生效。
+/// - `isolated == true`：使用独立的 `--user-data-dir`（macOS / Linux 同时隔离 `HOME`），
+///   可与已登录 Google 的主窗口并存，互不干扰。
+pub fn launch_desktop(api_key: &str, data_dir: &Path, isolated: bool) -> Result<String, LaunchError> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err(LaunchError::new("NO_GEMINI_KEY", "缺少可用的 Gemini 密钥"));
+    }
+    let Some(executable) = detect_desktop_executable() else {
+        return Err(LaunchError::new(
+            "ANTIGRAVITY_NOT_INSTALLED",
+            "未在本机检测到 Antigravity 桌面版，请先到 antigravity.google 下载安装",
+        ));
+    };
+    let version = read_desktop_version(&executable);
+    if !version_meets_min(version.as_deref()) {
+        let found = version.unwrap_or_else(|| "未知版本".into());
+        return Err(LaunchError::new(
+            "ANTIGRAVITY_VERSION_TOO_OLD",
+            format!("当前 Antigravity 版本为 {found}，企业网关模式需要 2.15.0 及以上，请先更新"),
+        ));
+    }
+    if !isolated && is_desktop_running(&executable) {
+        return Err(LaunchError::new(
+            "ANTIGRAVITY_RUNNING",
+            "Antigravity 正在运行，环境变量只在启动时生效。请先完全退出 Antigravity 再点启动，或勾选「独立窗口启动」",
+        ));
+    }
+
+    let mut command = Command::new(&executable);
+    for (name, value) in gateway_env(api_key) {
+        command.env(name, value);
+    }
+
+    if isolated {
+        let base = data_dir.join("antigravity-isolated");
+        let userdata = base.join("userdata");
+        std::fs::create_dir_all(&userdata)
+            .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("创建独立窗口目录失败：{error}")))?;
+        #[cfg(unix)]
+        {
+            let home = base.join("home");
+            std::fs::create_dir_all(&home)
+                .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("创建独立主目录失败：{error}")))?;
+            set_private_dir_permissions(&base);
+            set_private_dir_permissions(&home);
+            set_private_dir_permissions(&userdata);
+            command.env("HOME", &home);
+        }
+        command.arg(format!("--user-data-dir={}", userdata.display()));
+    }
+
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let child = command
+        .spawn()
+        .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("启动 Antigravity 失败：{error}")))?;
+    // 后台等待回收，避免在 Unix 上留下僵尸进程。
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+
+    Ok(if isolated {
+        "已以独立窗口模式启动 Antigravity（走 imgenai 网关，不影响现有窗口与 Google 登录）".into()
+    } else {
+        "已通过 imgenai 网关启动 Antigravity 桌面版".into()
+    })
+}
+
+/// 按官方网关模式在新的终端窗口启动 `agy` CLI。
+pub fn launch_cli(api_key: &str, data_dir: &Path) -> Result<String, LaunchError> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err(LaunchError::new("NO_GEMINI_KEY", "缺少可用的 Gemini 密钥"));
+    }
+    let Some(executable) = detect_cli_executable() else {
+        return Err(LaunchError::new(
+            "AGY_CLI_NOT_INSTALLED",
+            "未在本机检测到 agy 命令行，请先按官方文档安装 Antigravity CLI",
+        ));
+    };
+
+    let tmp_dir = data_dir.join("tmp");
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("无法创建临时目录：{error}")))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        set_private_dir_permissions(&tmp_dir);
+        let script = tmp_dir.join(format!("launch-agy-{}.command", unique_stamp()));
+        let content = build_macos_cli_script(&script, &executable, api_key);
+        std::fs::write(&script, content)
+            .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("写入启动脚本失败：{error}")))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("设置脚本权限失败：{error}")))?;
+        let status = Command::new("open")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("无法打开终端：{error}")))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&script);
+            return Err(LaunchError::new("LAUNCH_FAILED", "无法打开终端窗口"));
+        }
+        Ok("已在新的终端窗口启动 agy（走 imgenai 网关）".into())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // Windows 经由 Command::env 直接把密钥继承给新终端窗口，不把任何明文密钥写入磁盘脚本。
+        let script = tmp_dir.join(format!("launch-agy-{}.cmd", unique_stamp()));
+        let content = build_windows_cli_script(&executable);
+        std::fs::write(&script, content)
+            .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("写入启动脚本失败：{error}")))?;
+        let mut command = Command::new("cmd");
+        command.args(["/c", "start", "", "cmd", "/k"]).arg(&script);
+        for (name, value) in gateway_env(api_key) {
+            command.env(name, value);
+        }
+        command
+            .spawn()
+            .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("无法打开终端：{error}")))?;
+        Ok("已在新的终端窗口启动 agy（走 imgenai 网关）".into())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let mut command = Command::new("x-terminal-emulator");
+        command.arg("-e").arg(&executable);
+        for (name, value) in gateway_env(api_key) {
+            command.env(name, value);
+        }
+        command
+            .spawn()
+            .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("无法打开终端：{error}")))?;
+        Ok("已在新的终端窗口启动 agy（走 imgenai 网关）".into())
+    }
+}
+
+/// 生成 macOS `.command` 启动脚本：第一行立即删除脚本自身（避免密钥残留磁盘），再导出环境变量并 `exec agy`。
+pub fn build_macos_cli_script(script_path: &Path, executable: &Path, api_key: &str) -> String {
+    let mut lines = vec![
+        "#!/bin/zsh -l".to_string(),
+        format!("rm -f -- {}", shell_quote(&script_path.display().to_string())),
+    ];
+    for (name, value) in gateway_env(api_key) {
+        lines.push(format!("export {name}={}", shell_quote(&value)));
+    }
+    lines.push(format!("exec {}", shell_quote(&executable.display().to_string())));
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// 生成 Windows `.cmd` 终端启动包装脚本（不含密钥，密钥由父进程环境变量继承）。
+pub fn build_windows_cli_script(executable: &Path) -> String {
+    let escaped = executable.display().to_string().replace('%', "%%");
+    format!("@echo off\r\nchcp 65001 >nul\r\n\"{escaped}\"\r\n")
+}
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn unique_stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn set_private_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+/// 查找本机 Antigravity 桌面版可执行文件。
+pub fn detect_desktop_executable() -> Option<PathBuf> {
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    desktop_candidates(
+        home.as_deref(),
+        local_appdata.as_deref(),
+        program_files.as_deref(),
+        program_files_x86.as_deref(),
+    )
+    .into_iter()
+    .find(|path| is_executable(path))
+}
+
+fn desktop_candidates(
+    home: Option<&Path>,
+    local_appdata: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (local_appdata, program_files, program_files_x86);
+        candidates.push(PathBuf::from("/Applications/Antigravity.app/Contents/MacOS/Antigravity"));
+        if let Some(home) = home {
+            candidates.push(home.join("Applications/Antigravity.app/Contents/MacOS/Antigravity"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = home;
+        if let Some(local) = local_appdata {
+            candidates.push(local.join("Programs/Antigravity/Antigravity.exe"));
+            candidates.push(local.join("Programs/Antigravity IDE/Antigravity IDE.exe"));
+            candidates.push(local.join("Antigravity/Antigravity.exe"));
+        }
+        if let Some(pf) = program_files {
+            candidates.push(pf.join("Antigravity/Antigravity.exe"));
+            candidates.push(pf.join("Antigravity IDE/Antigravity IDE.exe"));
+        }
+        if let Some(pf86) = program_files_x86 {
+            candidates.push(pf86.join("Antigravity/Antigravity.exe"));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (home, local_appdata, program_files, program_files_x86);
+        if let Some(found) = resolve_in_path("antigravity") {
+            candidates.push(found);
+        }
+    }
+    candidates
+}
+
+/// 查找本机 `agy` CLI 可执行文件（与 `agent_collaboration::executor` 路径约定对齐）。
+pub fn detect_cli_executable() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            candidates.push(local.join("agy/bin/agy.exe"));
+        }
+        if let Some(home) = directories::BaseDirs::new() {
+            candidates.push(home.home_dir().join(".local/bin/agy.exe"));
+            candidates.push(home.home_dir().join(".cargo/bin/agy.exe"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = directories::BaseDirs::new() {
+            candidates.push(home.home_dir().join(".local/bin/agy"));
+            candidates.push(home.home_dir().join(".cargo/bin/agy"));
+        }
+        candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
+        candidates.push(PathBuf::from("/usr/local/bin/agy"));
+    }
+    candidates
+        .into_iter()
+        .find(|path| is_executable(path))
+        .or_else(|| resolve_in_path("agy"))
+}
+
+fn resolve_in_path(command: &str) -> Option<PathBuf> {
+    let search_path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&search_path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let candidate = dir.join(format!("{command}.{ext}"));
+                if is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        let candidate = dir.join(command);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn read_desktop_version(executable: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let info_plist = executable.parent()?.parent()?.join("Info.plist");
+        if let Ok(text) = std::fs::read_to_string(&info_plist) {
+            if let Some(version) = extract_plist_short_version(&text) {
+                return Some(version);
+            }
+        }
+        // 二进制 plist 兜底用 PlistBuddy 读取。
+        let output = Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :CFBundleShortVersionString"])
+            .arg(&info_plist)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (!version.is_empty()).then_some(version)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = executable;
+        None
+    }
+}
+
+fn is_desktop_running(executable: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = executable;
+        Command::new("pgrep")
+            .args(["-x", "Antigravity"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let Some(image_name) = executable.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let filter = format!("IMAGENAME eq {image_name}");
+        let Ok(output) = Command::new("tasklist")
+            .args(["/FI", &filter, "/NH"])
+            .creation_flags(crate::windows_integration::CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        stdout.contains(&image_name.to_ascii_lowercase())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = executable;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_env_uses_verified_endpoint_and_protocol() {
+        let env = gateway_env("  sk-gemini-test  ");
+        assert_eq!(
+            env,
+            vec![
+                ("AGY_LLM_GATEWAY_URL", "https://api.imgenai.net".to_string()),
+                ("AGY_LLM_GATEWAY_API_KEY", "sk-gemini-test".to_string()),
+                ("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai".to_string()),
+                ("AGY_LLM_GATEWAY_MODELS", GATEWAY_MODELS.join(",")),
+            ]
+        );
+        assert!(
+            !GATEWAY_URL.ends_with("/v1"),
+            "Antigravity 会自动拼接 /v1/chat/completions，URL 不能带 /v1"
+        );
+    }
+
+    #[test]
+    fn semver_parsing_and_minimum_version_check() {
+        assert_eq!(parse_semver("2.33.0"), Some((2, 33, 0)));
+        assert_eq!(parse_semver("v2.15"), Some((2, 15, 0)));
+        assert_eq!(parse_semver("2.14.9-beta.1"), Some((2, 14, 9)));
+        assert_eq!(parse_semver(""), None);
+
+        assert!(version_meets_min(Some("2.33.0")));
+        assert!(version_meets_min(Some("2.15.0")));
+        assert!(version_meets_min(Some("3.0.0")));
+        assert!(!version_meets_min(Some("2.14.9")));
+        assert!(!version_meets_min(Some("1.99.0")));
+        assert!(version_meets_min(None), "读不到版本号时不误拦");
+    }
+
+    #[test]
+    fn extract_short_version_from_xml_plist() {
+        let xml = r#"
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Antigravity</string>
+            <key>CFBundleShortVersionString</key>
+            <string>2.33.0</string>
+        </dict></plist>
+        "#;
+        assert_eq!(extract_plist_short_version(xml).as_deref(), Some("2.33.0"));
+        assert_eq!(extract_plist_short_version("<plist></plist>"), None);
+    }
+
+    #[test]
+    fn macos_cli_script_self_deletes_and_escapes_quotes() {
+        let script = build_macos_cli_script(
+            Path::new("/tmp/a b/launch-agy.command"),
+            Path::new("/Users/test/.local/bin/agy"),
+            "sk-abc'def",
+        );
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(lines[0], "#!/bin/zsh -l");
+        assert_eq!(lines[1], "rm -f -- '/tmp/a b/launch-agy.command'");
+        assert!(script.contains("export AGY_LLM_GATEWAY_URL='https://api.imgenai.net'"));
+        assert!(script.contains("export AGY_LLM_GATEWAY_API_KEY='sk-abc'\\''def'"));
+        assert!(script.contains("export AGY_LLM_GATEWAY_WIRE_PROTOCOL='openai'"));
+        assert!(script.ends_with("exec '/Users/test/.local/bin/agy'\n"));
+    }
+
+    #[test]
+    fn windows_cli_script_does_not_contain_api_key() {
+        let script = build_windows_cli_script(Path::new(r"C:\Users\100%\agy\bin\agy.exe"));
+        assert!(script.contains("chcp 65001 >nul"));
+        assert!(script.contains(r#""C:\Users\100%%\agy\bin\agy.exe""#));
+        assert!(!script.contains("AGY_LLM_GATEWAY_API_KEY"));
+    }
+}

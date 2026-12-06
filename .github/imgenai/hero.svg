@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" fill="none">
   <title>imgenai Code</title>
-  <desc>imgenai 的桌面客户端：登录 imgenai 账户，Codex 直接开用。</desc>
+  <desc>imgenai 的桌面客户端：登录账户，Codex 与 Antigravity 一键接入。</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
       <stop stop-color="#120F2E"/><stop offset="1" stop-color="#261C5E"/>
@@ -21,8 +21,8 @@
   <rect x="56" y="48" width="4" height="20" rx="2" fill="#9B8CFF"/>
   <text x="73" y="63" fill="#B4ACD8" font-family="system-ui, -apple-system, sans-serif" font-size="13" letter-spacing="3">IMGENAI DESKTOP</text>
   <text x="54" y="146" fill="#F5F3FF" font-family="system-ui, -apple-system, sans-serif" font-size="66" font-weight="750" letter-spacing="-2">imgenai <tspan fill="#A99BFF">Code</tspan></text>
-  <text x="56" y="206" fill="#ECE9FA" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="34" font-weight="600">登录 imgenai 账户，Codex 直接开用。</text>
-  <text x="56" y="260" fill="#A49DC4" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16">免填密钥 · 额度与充值在客户端里 · 用量和官网一致</text>
+  <text x="56" y="206" fill="#ECE9FA" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="34" font-weight="600">登录账户，Codex 与 Antigravity 一键接入。</text>
+  <text x="56" y="260" fill="#A49DC4" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16">免填密钥 · 免改环境变量 · 额度与用量在客户端里 · macOS / Windows</text>
   <polygon points="960,50 1055.3,105 1055.3,215 960,270 864.7,215 864.7,105" fill="url(#hex)"/>
   <circle cx="926" cy="125" r="18" fill="#D4CCFF" fill-opacity=".85"/>
   <circle cx="994" cy="125" r="18" fill="#D4CCFF" fill-opacity=".85"/>

@@ -17,7 +17,7 @@ const L = (zh: string, en: string) => (getLanguage() === "en" ? en : zh);
 export const antigravityLabel = () => L("Antigravity 接入", "Antigravity");
 export const antigravitySubtitle = () =>
   L(
-    "按 Google 官方企业网关模式启动 Antigravity 桌面版、VS Code（Antigravity 插件）或命令行 agy，免登录 Google、免翻墙使用 Gemini 4 全系模型",
+    "按 Google 官方企业网关模式启动 Antigravity 桌面版、VS Code（Antigravity 插件）或命令行 agy，不用登录 Google 账号，直接使用 Gemini 4 全系模型",
     "Launch Antigravity Desktop, VS Code (Antigravity extension), or agy CLI via the official enterprise gateway mode using your imgenai Gemini key",
   );
 

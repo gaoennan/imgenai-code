@@ -17,15 +17,40 @@ pub const GATEWAY_WIRE_PROTOCOL: &str = "genai";
 pub const MIN_DESKTOP_VERSION: (u64, u64, u64) = (2, 15, 0);
 /// VS Code 官方 Google Antigravity 插件 ID（扩展目录为 `<id>-<version>`）。
 pub const VSCODE_EXTENSION_ID: &str = "google.google-antigravity";
-/// 当前 imgenai Gemini 分组支持的模型列表（与 new-api 渠道 2 一致）。
+/// 当前 imgenai Gemini 分组支持的规范模型列表（用于界面展示，与 new-api 渠道 2 一致）。
 pub const GATEWAY_MODELS: &[&str] = &[
-    "gemini-3.8-flash",
     "gemini-4-carbon",
     "gemini-4-neon",
     "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+];
+/// 传给 `AGY_LLM_GATEWAY_MODELS` 的完整变体列表。
+///
+/// Antigravity 企业网关模式下，裸模型 ID（如 `gemini-4-carbon`）只会被解析为单一默认思考档位
+/// 且不可调节；显式列出内置的 `-low` / `-medium` / `-high` / `-xhigh` 变体后，桌面版、VS Code 插件
+/// 与 `agy` CLI 均可自由切换思考深度，发往中转站的 `genai` 请求仍会自动还原为规范模型名并携带
+/// `generationConfig.thinkingConfig.thinkingLevel`。
+pub const GATEWAY_MODEL_VARIANTS: &[&str] = &[
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-low",
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+    "gemini-3.8-flash-high",
+    "gemini-3.8-flash-medium",
+    "gemini-3.8-flash-low",
     "gemini-3-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
 ];
 
 /// 本机 Antigravity 桌面版、`agy` CLI 与 VS Code（Antigravity 插件）的安装与运行探测结果。
@@ -66,7 +91,7 @@ pub fn gateway_env(api_key: &str) -> Vec<(&'static str, String)> {
         ("AGY_LLM_GATEWAY_URL", GATEWAY_URL.to_string()),
         ("AGY_LLM_GATEWAY_API_KEY", api_key.trim().to_string()),
         ("AGY_LLM_GATEWAY_WIRE_PROTOCOL", GATEWAY_WIRE_PROTOCOL.to_string()),
-        ("AGY_LLM_GATEWAY_MODELS", GATEWAY_MODELS.join(",")),
+        ("AGY_LLM_GATEWAY_MODELS", GATEWAY_MODEL_VARIANTS.join(",")),
     ]
 }
 
@@ -707,13 +732,55 @@ mod tests {
                 ("AGY_LLM_GATEWAY_URL", "https://api.imgenai.net".to_string()),
                 ("AGY_LLM_GATEWAY_API_KEY", "sk-gemini-test".to_string()),
                 ("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai".to_string()),
-                ("AGY_LLM_GATEWAY_MODELS", GATEWAY_MODELS.join(",")),
+                ("AGY_LLM_GATEWAY_MODELS", GATEWAY_MODEL_VARIANTS.join(",")),
             ]
         );
         assert!(
             !GATEWAY_URL.ends_with("/v1") && !GATEWAY_URL.ends_with("/v1beta"),
             "Antigravity 会自动拼接 /v1beta/models/...，URL 不能带路径后缀"
         );
+    }
+
+    #[test]
+    fn gateway_model_variants_expose_thinking_tiers_without_cluttering_display_list() {
+        // 界面展示的规范模型列表保持干净，不带思考档位后缀。
+        assert_eq!(GATEWAY_MODELS.len(), 7);
+        for model in GATEWAY_MODELS {
+            assert!(
+                !model.ends_with("-low")
+                    && !model.ends_with("-medium")
+                    && !model.ends_with("-high")
+                    && !model.ends_with("-xhigh"),
+                "展示模型列表不应包含档位后缀: {model}"
+            );
+        }
+
+        // 注入给 Antigravity 的变体列表覆盖所有官方内置思考档位。
+        for expected in [
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-3.8-flash-low",
+            "gemini-3.8-flash-medium",
+            "gemini-3.8-flash-high",
+            "gemini-3-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+        ] {
+            assert!(
+                GATEWAY_MODEL_VARIANTS.contains(&expected),
+                "缺少预期网关变体: {expected}"
+            );
+        }
+        assert_eq!(GATEWAY_MODEL_VARIANTS.len(), 17);
     }
 
     #[test]

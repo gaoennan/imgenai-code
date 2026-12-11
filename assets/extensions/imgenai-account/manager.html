@@ -11,6 +11,8 @@
     --muted: #64748b;
     --accent: #2563eb;
     --accent-soft: rgba(37, 99, 235, 0.08);
+    --gem: #7c3aed;
+    --gem-soft: rgba(124, 58, 237, 0.10);
     --ok: #16a34a;
     --warn: #d97706;
     --danger: #dc2626;
@@ -23,6 +25,8 @@
     --muted: #9ca3af;
     --accent: #60a5fa;
     --accent-soft: rgba(96, 165, 250, 0.12);
+    --gem: #a78bfa;
+    --gem-soft: rgba(167, 139, 250, 0.14);
     --ok: #4ade80;
     --warn: #fbbf24;
     --danger: #f87171;
@@ -85,6 +89,10 @@
   .stat { font-size: 22px; font-weight: 600; }
   .bar { height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; margin: 8px 0 4px; }
   .bar > div { height: 100%; background: var(--accent); border-radius: 4px; }
+  .bar.gem > div { background: var(--gem); }
+  .pool-divider { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .pool-label { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+  .pool-label.gem { color: var(--gem); }
   .badge {
     display: inline-block;
     padding: 1px 8px;
@@ -94,7 +102,7 @@
     font-size: 12px;
   }
   .badge.off { background: var(--track); color: var(--muted); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; }
   .plan {
     text-align: left;
     padding: 12px;
@@ -102,6 +110,8 @@
     border: 1px solid var(--border);
   }
   .plan.selected { border: 2px solid var(--accent); padding: 11px; background: var(--accent-soft); }
+  .plan.gem.selected { border-color: var(--gem); background: var(--gem-soft); }
+  .plan.dim { opacity: 0.55; }
   .plan b { display: block; font-size: 14px; }
   .qr { text-align: center; }
   .qr img { width: 200px; height: 200px; background: #fff; padding: 8px; border-radius: 8px; border: 1px solid var(--border); }
@@ -169,14 +179,28 @@
 
     <div class="card" id="quota-card">
       <h3>今日额度</h3>
-      <div class="row spread">
-        <div><span class="stat" id="remaining-text">—</span> <span class="muted" id="cap-text"></span></div>
-        <button id="reset-card-btn" class="hidden">用重置卡</button>
+      <div id="gpt-quota-section">
+        <div class="pool-label hidden" id="gpt-pool-label">GPT / Codex 额度池</div>
+        <div class="row spread">
+          <div><span class="stat" id="remaining-text">—</span> <span class="muted" id="cap-text"></span></div>
+          <button id="reset-card-btn" class="hidden">用重置卡</button>
+        </div>
+        <div class="bar"><div id="quota-bar" style="width: 0%"></div></div>
+        <div class="muted" id="quota-note"></div>
+        <div class="muted" id="pack-note"></div>
+        <div class="muted" id="reset-card-note"></div>
       </div>
-      <div class="bar"><div id="quota-bar" style="width: 0%"></div></div>
-      <div class="muted" id="quota-note"></div>
-      <div class="muted" id="pack-note"></div>
-      <div class="muted" id="reset-card-note"></div>
+      <div id="gem-quota-section" class="hidden">
+        <div class="pool-label gem">Gemini 独立额度池</div>
+        <div class="row spread">
+          <div><span class="stat" id="gem-remaining-text">—</span> <span class="muted" id="gem-cap-text"></span></div>
+          <button id="gem-reset-card-btn" class="hidden">用 Gemini 重置卡</button>
+        </div>
+        <div class="bar gem"><div id="gem-quota-bar" style="width: 0%"></div></div>
+        <div class="muted" id="gem-quota-note"></div>
+        <div class="muted" id="gem-pack-note"></div>
+        <div class="muted" id="gem-reset-card-note"></div>
+      </div>
     </div>
 
     <div class="card" id="trial-card">
@@ -200,7 +224,10 @@
       <h3>积分加油包</h3>
       <div class="row spread">
         <div class="muted grow" id="pack-desc">当日额度用完后自动使用，0 点不清零。</div>
-        <button id="pack-btn">购买加油包</button>
+        <div class="row">
+          <button id="pack-btn">购买加油包</button>
+          <button id="gem-pack-btn" class="hidden">购买 Gemini 加油包</button>
+        </div>
       </div>
     </div>
 
@@ -295,10 +322,13 @@
 
   // 档位只用于展示与选择，实际金额由网站后端按档位与剩余天数计算。
   const PLANS = [
-    { key: "paid", name: "标准档", price: 68, cap: 35 },
-    { key: "pro", name: "专业档", price: 128, cap: 90 },
+    { key: "paid", name: "标准档", price: 68, cap: 35, gemCap: 0, desc: "GPT $35/天" },
+    { key: "pro", name: "专业档", price: 128, cap: 90, gemCap: 0, desc: "GPT $90/天" },
+    { key: "gemini", name: "Gemini 专享档", price: 128, cap: 0, gemCap: 50, desc: "独立 Gemini $50/天", gem: true },
+    { key: "max", name: "旗舰档", price: 228, cap: 90, gemCap: 50, desc: "GPT $90 + Gemini $50/天", gem: true },
   ];
-  let state = { sub: null, user: null, accounts: [], plan: "paid", order: null, poll: null, busy: false };
+  const TIER_PRICE = { trial: 0, paid: 68, pro: 128, gemini: 128, max: 228 };
+  let state = { sub: null, user: null, accounts: [], plan: "paid", planPicked: false, order: null, poll: null, busy: false };
   const accountLabel = (account) => {
     const phone = maskPhone(account?.phone || "");
     return account?.nickname ? `${phone}（${account.nickname}）` : phone;
@@ -443,10 +473,33 @@
     state.user = result.user;
     state.accounts = result.accounts || [];
     state.sub = result.sub || {};
+    if (!state.planPicked) {
+      const currentTier = state.sub?.active ? state.sub.tier : null;
+      if (currentTier && PLANS.some((item) => item.key === currentTier)) state.plan = currentTier;
+    }
     render();
     renderAccounts();
     show("account-view");
     await Promise.all([renderKeys(), renderAntigravity()]);
+  }
+
+  function planUpgradeOf(sub, key) {
+    if (!sub?.active) return null;
+    if (sub.upgrades && sub.upgrades[key]) return sub.upgrades[key];
+    if (sub.can_upgrade && sub.upgrade_to === key) return { price: sub.upgrade_price };
+    return null;
+  }
+
+  function planSwitchOf(sub, key) {
+    return sub?.active && sub.switches && sub.switches[key] ? sub.switches[key] : null;
+  }
+
+  function isDowngrade(sub, key) {
+    if (!sub?.active || !sub.tier || sub.tier === key) return false;
+    if (planUpgradeOf(sub, key) || planSwitchOf(sub, key)) return false;
+    const curPrice = TIER_PRICE[sub.tier];
+    const targetPrice = TIER_PRICE[key];
+    return curPrice != null && targetPrice != null && targetPrice < curPrice;
   }
 
   function render() {
@@ -457,73 +510,154 @@
     $("tier-badge").classList.toggle("off", !active);
     $("expire-text").textContent = active && sub.expire_at ? `到期 ${dateText(sub.expire_at)}` : "";
 
-    // 今日额度
+    // 今日额度（支持 GPT 与 Gemini 独立双池）
+    const gptCap = Number(sub.daily_cap_usd) || 0;
+    const packLeft = Number(sub.pack_remaining_usd) || 0;
+    const gptCards = Number(sub.reset_cards) || 0;
+    const showGpt = active && (gptCap > 0 || packLeft > 0 || gptCards > 0 || !sub.gemini_eligible);
+
+    const gemEligible = !!sub.gemini_eligible;
+    const gemCap = Number(sub.gemini_daily_cap_usd) || 0;
+    const gemPackLeft = Number(sub.gemini_pack_remaining_usd) || 0;
+    const gemCards = Number(sub.gemini_reset_cards) || 0;
+    const showGem = active && (gemEligible || gemCap > 0 || gemPackLeft > 0 || gemCards > 0);
+
     $("quota-card").classList.toggle("hidden", !active);
     if (active) {
-      const cap = Number(sub.daily_cap_usd) || 0;
-      const remaining = Number(sub.daily_remaining_usd);
-      const used = Number(sub.daily_used_usd);
-      $("remaining-text").textContent = money(remaining);
-      $("cap-text").textContent = cap ? `/ ${money(cap)}` : "";
-      const percent = cap > 0 && Number.isFinite(remaining) ? Math.max(0, Math.min(100, (remaining / cap) * 100)) : 0;
-      $("quota-bar").style.width = `${percent}%`;
-      $("quota-note").textContent = Number.isFinite(used) ? `今日已用 ${money(used)}，北京时间 0 点恢复` : "";
-      const packLeft = Number(sub.pack_remaining_usd);
-      $("pack-note").textContent = packLeft > 0 ? `加油包剩余 ${money(packLeft)}${sub.pack_frozen ? "（订阅到期已冻结，续费后恢复）" : ""}` : "";
-      const cards = Number(sub.reset_cards) || 0;
-      $("reset-card-btn").classList.toggle("hidden", cards <= 0);
-      $("reset-card-btn").textContent = `用重置卡（${cards}）`;
-      $("reset-card-btn").disabled = !sub.can_use_reset_card;
-      $("reset-card-note").textContent = cards > 0
-        ? (sub.reset_card_used_today ? "今天已用过重置卡，明天可再用" : sub.reset_card_next_expire_at ? `最近一张 ${dateText(sub.reset_card_next_expire_at)} 到期` : "")
-        : "";
+      $("gpt-quota-section").classList.toggle("hidden", !showGpt);
+      $("gpt-pool-label").classList.toggle("hidden", !(showGpt && showGem));
+      if (showGpt) {
+        const remaining = Number(sub.daily_remaining_usd);
+        const used = Number(sub.daily_used_usd);
+        $("remaining-text").textContent = money(remaining);
+        $("cap-text").textContent = gptCap ? `/ ${money(gptCap)}` : "";
+        const percent = gptCap > 0 && Number.isFinite(remaining) ? Math.max(0, Math.min(100, (remaining / gptCap) * 100)) : 0;
+        $("quota-bar").style.width = `${percent}%`;
+        $("quota-note").textContent = Number.isFinite(used) ? `今日已用 ${money(used)}，北京时间 0 点恢复` : "";
+        $("pack-note").textContent = packLeft > 0 ? `GPT 加油包剩余 ${money(packLeft)}${sub.pack_frozen ? "（已冻结，切回或续费 GPT 档位后自动恢复）" : ""}` : "";
+        $("reset-card-btn").classList.toggle("hidden", gptCards <= 0);
+        $("reset-card-btn").textContent = showGem ? `用 GPT 重置卡（${gptCards}）` : `用重置卡（${gptCards}）`;
+        $("reset-card-btn").disabled = !sub.can_use_reset_card;
+        $("reset-card-note").textContent = gptCards > 0
+          ? (sub.reset_card_used_today ? "今天已用过 GPT 重置卡，明天可再用" : sub.reset_card_next_expire_at ? `最近一张 ${dateText(sub.reset_card_next_expire_at)} 到期` : "")
+          : "";
+      }
+
+      $("gem-quota-section").classList.toggle("hidden", !showGem);
+      $("gem-quota-section").classList.toggle("pool-divider", showGpt && showGem);
+      if (showGem) {
+        const gemRem = Number(sub.gemini_daily_remaining_usd);
+        const gemUsed = Number(sub.gemini_daily_used_usd);
+        $("gem-remaining-text").textContent = money(gemRem);
+        $("gem-cap-text").textContent = gemCap ? `/ ${money(gemCap)}` : "";
+        const gemPercent = gemCap > 0 && Number.isFinite(gemRem) ? Math.max(0, Math.min(100, (gemRem / gemCap) * 100)) : 0;
+        $("gem-quota-bar").style.width = `${gemPercent}%`;
+        $("gem-quota-note").textContent = Number.isFinite(gemUsed) ? `今日已用 ${money(gemUsed)}，北京时间 0 点恢复` : "";
+        $("gem-pack-note").textContent = gemPackLeft > 0 ? `Gemini 加油包剩余 ${money(gemPackLeft)}${sub.gemini_pack_frozen ? "（已冻结，切回或续费 Gemini 档位后自动恢复）" : ""}` : "";
+        $("gem-reset-card-btn").classList.toggle("hidden", gemCards <= 0);
+        $("gem-reset-card-btn").textContent = `用 Gemini 重置卡（${gemCards}）`;
+        $("gem-reset-card-btn").disabled = !sub.can_use_gemini_reset_card;
+        $("gem-reset-card-note").textContent = gemCards > 0
+          ? (sub.gemini_reset_card_used_today ? "今天已用过 Gemini 重置卡，明天可再用" : sub.gemini_reset_card_next_expire_at ? `最近一张 ${dateText(sub.gemini_reset_card_next_expire_at)} 到期` : "")
+          : "";
+      }
     }
 
     // 免费试用：没订阅过且没用过试用时显示
     $("trial-card").classList.toggle("hidden", active || !!sub.free_trial_used);
 
-    // 订阅 / 续费 / 升级
-    $("buy-title").textContent = active ? "续费或升级" : "开通订阅";
+    // 订阅 / 续费 / 升级 / 互切
+    $("buy-title").textContent = active ? "续费、升级或切换档位" : "开通订阅";
     renderPlans();
 
-    // 加油包
+    // 加油包（按当前档位包含的额度池显示对应购买按钮）
     const canPack = !!sub.can_buy_pack;
-    $("pack-card").classList.toggle("hidden", !active || (!canPack && !sub.pack_eligible));
+    const hasGptPack = active && (sub.gpt_included !== false && gptCap > 0);
+    const hasGemPack = active && gemEligible;
+    $("pack-card").classList.toggle("hidden", !active || (!canPack && !sub.pack_eligible) || (!hasGptPack && !hasGemPack));
+    $("pack-btn").classList.toggle("hidden", !hasGptPack);
+    $("gem-pack-btn").classList.toggle("hidden", !hasGemPack);
     $("pack-btn").disabled = !canPack;
+    $("gem-pack-btn").disabled = !canPack;
+    $("pack-btn").textContent = hasGptPack && hasGemPack ? "购买 GPT 加油包" : "购买加油包";
     const packPrice = sub.pack_price != null ? `¥${sub.pack_price}` : "";
     const packUsd = sub.pack_usd != null ? money(sub.pack_usd) : "";
-    const weekly = sub.pack_week_limit ? `，近 7 天已买 ${Number(sub.pack_week_bought) || 0}/${sub.pack_week_limit} 次` : "";
+    const weekly = sub.pack_week_limit && sub.pack_week_limit < 100 ? `，近 7 天已买 ${Number(sub.pack_week_bought) || 0}/${sub.pack_week_limit} 次` : "";
     $("pack-desc").textContent = `${packPrice ? `${packPrice} 得 ${packUsd}` : "加油包"}，当日额度用完后自动使用，0 点不清零${weekly}。`
       + (!canPack && sub.pack_next_available_at ? ` 下次可买：${dateText(sub.pack_next_available_at)}` : "");
   }
 
+  let switchArmed = null;
+  function clearSwitchArm() {
+    if (switchArmed) clearTimeout(switchArmed);
+    switchArmed = null;
+  }
+
   function renderPlans() {
+    clearSwitchArm();
     const sub = state.sub || {};
     const container = $("plans");
     container.textContent = "";
     for (const plan of PLANS) {
       const button = document.createElement("button");
       button.type = "button";
-      button.className = `plan${state.plan === plan.key ? " selected" : ""}`;
-      const upgrade = sub.active && sub.can_upgrade && sub.upgrade_to === plan.key;
+      const upgrade = planUpgradeOf(sub, plan.key);
+      const sw = planSwitchOf(sub, plan.key);
+      const down = isDowngrade(sub, plan.key);
+      const sameTier = sub.active && sub.tier === plan.key;
+      button.className = `plan${plan.gem ? " gem" : ""}${state.plan === plan.key ? " selected" : ""}${down ? " dim" : ""}`;
       const title = document.createElement("b");
       title.textContent = `${plan.name} ¥${plan.price}/30 天`;
       const detail = document.createElement("span");
       detail.className = "muted";
-      detail.textContent = upgrade ? `补差价 ¥${sub.upgrade_price} 升级，到期日不变` : `每日 $${plan.cap} 额度`;
+      if (upgrade) {
+        detail.textContent = `补差价 ¥${upgrade.price} 升级${upgrade.is_cross_line ? "（跨线）" : ""}，到期日不变`;
+      } else if (sw) {
+        detail.textContent = sw.allowed ? `免费互切（每 ${sw.cooldown_days || 30} 天限 1 次）` : `互切冷却中（约 ${sw.cooldown_days_left || 1} 天后可切）`;
+      } else if (down) {
+        detail.textContent = "有效期内不支持降档";
+      } else if (sameTier) {
+        detail.textContent = `当前档位 · ${plan.desc}`;
+      } else {
+        detail.textContent = plan.desc;
+      }
       button.append(title, detail);
       button.addEventListener("click", () => {
         state.plan = plan.key;
+        state.planPicked = true;
         renderPlans();
       });
       container.append(button);
     }
     const chosen = PLANS.find((plan) => plan.key === state.plan) || PLANS[0];
-    const upgrade = sub.active && sub.can_upgrade && sub.upgrade_to === chosen.key;
+    const upgrade = planUpgradeOf(sub, chosen.key);
+    const sw = planSwitchOf(sub, chosen.key);
+    const down = isDowngrade(sub, chosen.key);
     const sameTier = sub.active && sub.tier === chosen.key;
-    $("buy-note").textContent = upgrade
-      ? `应付 ¥${sub.upgrade_price}`
-      : sameTier ? `续费 ¥${chosen.price}，在当前到期日上顺延 30 天` : `应付 ¥${chosen.price}`;
+    const buyBtn = $("buy-btn");
+    buyBtn.disabled = false;
+    if (sw) {
+      buyBtn.disabled = !sw.allowed;
+      buyBtn.textContent = sw.allowed ? `免费切换为${chosen.name}` : "互切冷却中";
+      $("buy-note").textContent = sw.allowed
+        ? `到期日不变，当日额度按剩余比例折算，原有加油包自动冻结保留（每 ${sw.cooldown_days || 30} 天限 1 次）`
+        : `30 天内已切换过套餐，约 ${sw.cooldown_days_left || 1} 天后可再次免费切换`;
+    } else if (down) {
+      buyBtn.disabled = true;
+      buyBtn.textContent = "暂不支持降档";
+      $("buy-note").textContent = "当前订阅有效期内不支持降档，到期后可重新选择任意档位";
+    } else if (upgrade) {
+      buyBtn.textContent = `补差价 ¥${upgrade.price} 升级`;
+      $("buy-note").textContent = upgrade.is_cross_line
+        ? `应付 ¥${upgrade.price}（补差价跨线升级，到期日不变）`
+        : `应付 ¥${upgrade.price}（补差价立即升级，到期日不变）`;
+    } else if (sameTier) {
+      buyBtn.textContent = `续费 ¥${chosen.price}`;
+      $("buy-note").textContent = `续费 ¥${chosen.price}，在当前到期日上顺延 30 天`;
+    } else {
+      buyBtn.textContent = `去支付 ¥${chosen.price}`;
+      $("buy-note").textContent = `应付 ¥${chosen.price} · ${chosen.desc}`;
+    }
   }
 
   // ---------- 操作 ----------
@@ -542,28 +676,32 @@
   }
 
   // 面板在沙箱 iframe 里，浏览器的确认框弹不出来：改成「再点一次确认」，5 秒内不点就还原。
-  let resetArmed = null;
-  $("reset-card-btn").addEventListener("click", async () => {
-    const sub = state.sub || {};
-    const button = $("reset-card-btn");
-    if (!resetArmed) {
-      button.textContent = `再点一次：恢复到 ${money(sub.daily_cap_usd)}`;
-      button.classList.add("primary");
-      resetArmed = setTimeout(() => {
-        resetArmed = null;
-        render();
-      }, 5000);
-      return;
-    }
-    clearTimeout(resetArmed);
-    resetArmed = null;
-    button.classList.remove("primary");
-    const result = await runAction(button, "useResetCard");
-    if (result?.ok) {
-      api.toast?.(result.message || "已使用重置卡");
-      await refresh();
-    }
-  });
+  function bindResetCardButton(btnId, channel, capField) {
+    let armed = null;
+    $(btnId).addEventListener("click", async () => {
+      const sub = state.sub || {};
+      const button = $(btnId);
+      if (!armed) {
+        button.textContent = `再点一次：恢复到 ${money(sub[capField])}`;
+        button.classList.add("primary");
+        armed = setTimeout(() => {
+          armed = null;
+          render();
+        }, 5000);
+        return;
+      }
+      clearTimeout(armed);
+      armed = null;
+      button.classList.remove("primary");
+      const result = await runAction(button, "useResetCard", { channel });
+      if (result?.ok) {
+        api.toast?.(result.message || "已使用重置卡");
+        await refresh();
+      }
+    });
+  }
+  bindResetCardButton("reset-card-btn", "gpt", "daily_cap_usd");
+  bindResetCardButton("gem-reset-card-btn", "gemini", "gemini_daily_cap_usd");
 
   $("trial-btn").addEventListener("click", async () => {
     const result = await runAction($("trial-btn"), "freeTrial");
@@ -574,22 +712,55 @@
     }
   });
 
-  $("buy-btn").addEventListener("click", () => startPayment({ kind: "subscription", plan: state.plan }));
-  $("pack-btn").addEventListener("click", () => startPayment({ kind: "pack" }));
+  $("buy-btn").addEventListener("click", async () => {
+    const sub = state.sub || {};
+    const sw = planSwitchOf(sub, state.plan);
+    if (sw) {
+      if (!sw.allowed) return;
+      const chosen = PLANS.find((plan) => plan.key === state.plan) || PLANS[0];
+      const button = $("buy-btn");
+      if (!switchArmed) {
+        button.textContent = `再点一次：确认免费切为${chosen.name}`;
+        switchArmed = setTimeout(() => {
+          switchArmed = null;
+          renderPlans();
+        }, 5000);
+        return;
+      }
+      clearSwitchArm();
+      const result = await runAction(button, "switchPlan", { targetPlan: state.plan });
+      if (result?.ok) {
+        api.toast?.(result.message || `已切换为${chosen.name}`);
+        state.planPicked = false;
+        await refresh();
+        await syncKey({ quiet: true, clearOnFail: true });
+      }
+      return;
+    }
+    if (isDowngrade(sub, state.plan)) return;
+    await startPayment({ kind: "subscription", plan: state.plan });
+  });
+  $("pack-btn").addEventListener("click", () => startPayment({ kind: "pack", packTarget: "gpt" }));
+  $("gem-pack-btn").addEventListener("click", () => startPayment({ kind: "pack", packTarget: "gemini" }));
 
   // ---------- 支付 ----------
   async function startPayment(params) {
-    const button = params.kind === "pack" ? $("pack-btn") : $("buy-btn");
+    const button = params.kind === "pack"
+      ? (params.packTarget === "gemini" ? $("gem-pack-btn") : $("pack-btn"))
+      : $("buy-btn");
     const result = await runAction(button, "createOrder", params);
     if (!result?.ok) return;
     state.order = { ...result, kind: params.kind };
     // 金额只用于展示，实际以网站后端下单金额为准（与官网同一套计算）。
     const sub = state.sub || {};
     const chosen = PLANS.find((plan) => plan.key === params.plan) || PLANS[0];
+    const upgrade = planUpgradeOf(sub, chosen.key);
     const amount = params.kind === "pack"
       ? sub.pack_price
-      : sub.active && sub.can_upgrade && sub.upgrade_to === chosen.key ? sub.upgrade_price : chosen.price;
-    const label = params.kind === "pack" ? "购买加油包" : sub.active && sub.tier === chosen.key ? `续费${chosen.name}` : `开通${chosen.name}`;
+      : upgrade ? upgrade.price : chosen.price;
+    const label = params.kind === "pack"
+      ? (params.packTarget === "gemini" ? "购买 Gemini 加油包" : "购买 GPT 加油包")
+      : upgrade ? `升级为${chosen.name}` : sub.active && sub.tier === chosen.key ? `续费${chosen.name}` : `开通${chosen.name}`;
     $("pay-title").textContent = amount != null ? `${label} · 应付 ¥${amount}` : label;
     $("pay-qr").classList.toggle("hidden", !result.qrDataUrl);
     if (result.qrDataUrl) $("pay-qr").src = result.qrDataUrl;

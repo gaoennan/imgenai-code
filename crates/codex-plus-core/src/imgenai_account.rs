@@ -74,7 +74,8 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "createKey" => account.create_key(params).await,
         "deleteKey" => account.delete_key(params).await,
         "freeTrial" => account.post_message("/api/relay/free-trial", "已开通免费试用").await,
-        "useResetCard" => account.post_message("/api/relay/reset-card/use", "已使用重置卡").await,
+        "useResetCard" => account.use_reset_card(params).await,
+        "switchPlan" => account.switch_plan(params).await,
         "createOrder" => account.create_order(params).await,
         "orderStatus" => account.order_status(params).await,
         "antigravityStatus" => account.antigravity_status().await,
@@ -479,14 +480,48 @@ impl Account {
         Ok(json!({ "message": text_of(json.get("message")).unwrap_or_else(|| fallback.into()) }))
     }
 
-    /// kind = subscription（plan 为 paid / pro）或 pack（加油包）。金额由网站后端按档位计算，这里不传价格。
-    async fn create_order(&self, params: &Value) -> ApiResult<Value> {
-        let body = if params.get("kind").and_then(Value::as_str) == Some("pack") {
-            json!({ "type": "relay_pack" })
+    async fn use_reset_card(&self, params: &Value) -> ApiResult<Value> {
+        let channel = if params.get("channel").and_then(Value::as_str) == Some("gemini") {
+            "gemini"
         } else {
-            let plan = if params.get("plan").and_then(Value::as_str) == Some("pro") { "pro" } else { "paid" };
-            json!({ "type": "subscription", "plan": plan })
+            "gpt"
         };
+        let json = self
+            .api(
+                reqwest::Method::POST,
+                "/api/relay/reset-card/use",
+                Some(json!({ "channel": channel })),
+                true,
+            )
+            .await?;
+        Ok(json!({ "message": text_of(json.get("message")).unwrap_or_else(|| "已使用重置卡".into()) }))
+    }
+
+    /// 同价跨线免费互切（专业档 pro ↔ Gemini 专享档 gemini，30 天冷却期）。
+    async fn switch_plan(&self, params: &Value) -> ApiResult<Value> {
+        let target = match params.get("targetPlan").and_then(Value::as_str) {
+            Some("pro") => "pro",
+            Some("gemini") => "gemini",
+            _ => return Err(ApiError::code("不支持切换到该档位", "INVALID_INPUT")),
+        };
+        let json = self
+            .api(
+                reqwest::Method::POST,
+                "/api/relay/switch-plan",
+                Some(json!({ "target_plan": target })),
+                true,
+            )
+            .await?;
+        Ok(json!({
+            "message": text_of(json.get("message")).unwrap_or_else(|| "套餐切换成功".into()),
+            "data": json.get("data").cloned().unwrap_or(Value::Null),
+        }))
+    }
+
+    /// kind = subscription（plan 为 paid / pro / gemini / max）或 pack（加油包，packTarget 为 gpt / gemini）。
+    /// 金额由网站后端按档位计算，这里不传价格。
+    async fn create_order(&self, params: &Value) -> ApiResult<Value> {
+        let body = order_request_body(params);
         let order = unwrap(self.api(reqwest::Method::POST, "/api/payment/create", Some(body), true).await?);
         let Some(trade_order_id) = text_of(order.get("tradeOrderId")) else {
             return Err(ApiError::code("创建订单失败，请稍后重试", "ORDER_FAILED"));
@@ -952,6 +987,25 @@ fn normalize_site_messages(data: &Value) -> Vec<Value> {
         .collect()
 }
 
+fn order_request_body(params: &Value) -> Value {
+    if params.get("kind").and_then(Value::as_str) == Some("pack") {
+        let target = if params.get("packTarget").and_then(Value::as_str) == Some("gemini") {
+            "gemini"
+        } else {
+            "gpt"
+        };
+        json!({ "type": "relay_pack", "packTarget": target })
+    } else {
+        let plan = match params.get("plan").and_then(Value::as_str) {
+            Some("pro") => "pro",
+            Some("gemini") => "gemini",
+            Some("max") => "max",
+            _ => "paid",
+        };
+        json!({ "type": "subscription", "plan": plan })
+    }
+}
+
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1081,5 +1135,16 @@ mod tests {
             "isRead": true,
             "createdAt": "2026-12-04T10:00:00Z",
         }));
+    }
+
+    #[test]
+    fn order_request_body_supports_all_four_tiers_and_dual_packs() {
+        assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "paid" })), json!({ "type": "subscription", "plan": "paid" }));
+        assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "pro" })), json!({ "type": "subscription", "plan": "pro" }));
+        assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "gemini" })), json!({ "type": "subscription", "plan": "gemini" }));
+        assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "max" })), json!({ "type": "subscription", "plan": "max" }));
+        assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "unknown" })), json!({ "type": "subscription", "plan": "paid" }));
+        assert_eq!(order_request_body(&json!({ "kind": "pack" })), json!({ "type": "relay_pack", "packTarget": "gpt" }));
+        assert_eq!(order_request_body(&json!({ "kind": "pack", "packTarget": "gemini" })), json!({ "type": "relay_pack", "packTarget": "gemini" }));
     }
 }

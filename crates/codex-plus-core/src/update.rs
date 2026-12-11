@@ -174,12 +174,21 @@ pub fn release_from_latest_json_payload(payload: &Value) -> anyhow::Result<Relea
 }
 
 pub fn select_update_asset(assets: &[(String, String)]) -> Option<ReleaseAsset> {
+    select_update_asset_by(assets, platform_asset_rank)
+}
+
+/// 按给定的打分函数挑附件：分数越小越好，2 及以上视为不可用，同分时先出现者胜。
+/// 打分函数单独传入，测试可以不依赖编译机的系统和架构。
+fn select_update_asset_by(
+    assets: &[(String, String)],
+    rank_of: impl Fn(&str) -> u8,
+) -> Option<ReleaseAsset> {
     let named = assets
         .iter()
         .filter(|(name, url)| !name.trim().is_empty() && !url.trim().is_empty());
     let mut best: Option<(u8, &str, &str)> = None;
     for (name, url) in named {
-        let rank = platform_asset_rank(&name.to_ascii_lowercase());
+        let rank = rank_of(&name.to_ascii_lowercase());
         if rank >= 2 {
             continue;
         }
@@ -455,44 +464,85 @@ where
         percent: total_bytes.filter(|total| *total > 0).map(|_| 0.0),
         elapsed_ms: 0,
     });
+    let client = update_http_client()?;
+    let mut response = response;
     let mut bytes = Vec::new();
     let mut downloaded_bytes = 0_u64;
     let mut last_percent_bucket = -1_i32;
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "update.download.body_failed",
-                    json!({
-                        "version": release.version,
-                        "assetName": release.asset_name,
-                        "downloadedBytes": downloaded_bytes,
-                        "elapsedMs": download_started.elapsed().as_millis() as u64,
-                        "error": error.to_string()
-                    }),
-                );
-                return Err(anyhow::anyhow!("读取安装包失败：{error}"));
+    let mut resumes = 0_u32;
+    loop {
+        let mut stream = response.bytes_stream();
+        let mut failure = None;
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    break;
+                }
+            };
+            downloaded_bytes += chunk.len() as u64;
+            bytes.extend_from_slice(&chunk);
+            let percent = total_bytes
+                .filter(|total| *total > 0)
+                .map(|total| (downloaded_bytes as f64 / total as f64 * 100.0).clamp(0.0, 100.0));
+            let percent_bucket = percent.map(|value| value.floor() as i32).unwrap_or(-1);
+            let finished_known_total = total_bytes.is_some_and(|total| downloaded_bytes >= total);
+            if percent.is_none() || percent_bucket > last_percent_bucket || finished_known_total {
+                last_percent_bucket = percent_bucket;
+                on_progress(UpdateProgress {
+                    stage: UpdateStage::Downloading,
+                    downloaded_bytes,
+                    total_bytes,
+                    percent,
+                    elapsed_ms: download_started.elapsed().as_millis() as u64,
+                });
             }
-        };
-        downloaded_bytes += chunk.len() as u64;
-        bytes.extend_from_slice(&chunk);
-        let percent = total_bytes
-            .filter(|total| *total > 0)
-            .map(|total| (downloaded_bytes as f64 / total as f64 * 100.0).clamp(0.0, 100.0));
-        let percent_bucket = percent.map(|value| value.floor() as i32).unwrap_or(-1);
-        let finished_known_total = total_bytes.is_some_and(|total| downloaded_bytes >= total);
-        if percent.is_none() || percent_bucket > last_percent_bucket || finished_known_total {
-            last_percent_bucket = percent_bucket;
-            on_progress(UpdateProgress {
-                stage: UpdateStage::Downloading,
-                downloaded_bytes,
-                total_bytes,
-                percent,
-                elapsed_ms: download_started.elapsed().as_millis() as u64,
-            });
         }
+        let Some(error) = failure else {
+            break;
+        };
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "update.download.body_failed",
+            json!({
+                "version": release.version,
+                "assetName": release.asset_name,
+                "downloadedBytes": downloaded_bytes,
+                "resumes": resumes,
+                "elapsedMs": download_started.elapsed().as_millis() as u64,
+                "error": error
+            }),
+        );
+        // 网络慢或不稳时下载会在半途断开（或撞上单次请求的总超时），报
+        // 「error decoding response body」（#3567）。从已下载的位置断点续传，不从头再来。
+        let mut reopened = None;
+        while reopened.is_none() && resumes < UPDATE_DOWNLOAD_RESUMES {
+            resumes += 1;
+            tokio::time::sleep(Duration::from_secs(u64::from(resumes).min(5))).await;
+            reopened = resume_download(&client, url, downloaded_bytes).await;
+        }
+        let Some((next, restarted)) = reopened else {
+            return Err(anyhow::anyhow!(
+                "读取安装包失败：{error}（已断点续传 {resumes} 次仍未完成，请检查网络或代理后重试）"
+            ));
+        };
+        if restarted {
+            // 服务器不支持续传、整包重新发：丢掉已下载的部分。
+            bytes.clear();
+            downloaded_bytes = 0;
+            last_percent_bucket = -1;
+        }
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "update.download.resumed",
+            json!({
+                "version": release.version,
+                "assetName": release.asset_name,
+                "fromBytes": downloaded_bytes,
+                "restarted": restarted,
+                "resumes": resumes
+            }),
+        );
+        response = next;
     }
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "update.download.completed",
@@ -541,6 +591,27 @@ where
         }),
     );
     Ok((installer_path, downloaded_bytes, total_bytes))
+}
+
+/// 安装包下载半途断开时最多断点续传几次。
+const UPDATE_DOWNLOAD_RESUMES: u32 = 5;
+
+/// 从 `offset` 字节处续传。返回新的响应，以及服务器是否忽略了 Range、整包重新发送。
+async fn resume_download(
+    client: &reqwest::Client,
+    url: &str,
+    offset: u64,
+) -> Option<(reqwest::Response, bool)> {
+    let mut request = client.get(url);
+    if offset > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+    }
+    let response = request.send().await.ok()?.error_for_status().ok()?;
+    match response.status() {
+        reqwest::StatusCode::PARTIAL_CONTENT if offset > 0 => Some((response, false)),
+        status if status.is_success() => Some((response, offset > 0)),
+        _ => None,
+    }
 }
 
 fn update_http_client() -> anyhow::Result<reqwest::Client> {
@@ -667,6 +738,15 @@ fn installer_file_version(name: &str) -> Option<Vec<u64>> {
 }
 
 fn is_installer_asset_path(path: &Path) -> bool {
+    if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
+        let lower = file_name.to_ascii_lowercase();
+        if lower.ends_with(".pkg.tar.zst")
+            || lower.ends_with(".pkg.tar.xz")
+            || lower.ends_with(".tar.gz")
+        {
+            return true;
+        }
+    }
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
@@ -708,19 +788,106 @@ fn platform_asset_rank(name: &str) -> u8 {
         }
         return 1;
     }
-    if cfg!(windows) && is_windows_installer_asset(name) {
-        return 0;
+    if cfg!(windows) {
+        return windows_asset_rank(name, std::env::consts::ARCH);
     }
     if cfg!(target_os = "linux") {
-        if !is_linux_installer_asset(name) {
-            return 2;
-        }
-        if is_linux_native_arch_asset(name) {
-            return 0;
-        }
-        return 1;
+        return linux_asset_rank(name, std::env::consts::ARCH, detect_linux_package_manager());
     }
     2
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxPackageManager {
+    Dpkg,
+    Pacman,
+    Rpm,
+    Other,
+}
+
+fn linux_package_manager_from_os_release(contents: &str) -> Option<LinuxPackageManager> {
+    let mut id = None;
+    let mut id_like = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if let Some(value) = line.strip_prefix("ID=") {
+            id = Some(value.trim_matches('"').trim_matches('\'').to_ascii_lowercase());
+        } else if let Some(value) = line.strip_prefix("ID_LIKE=") {
+            id_like = Some(value.trim_matches('"').trim_matches('\'').to_ascii_lowercase());
+        }
+    }
+    let classify = |tokens: &str| -> Option<LinuxPackageManager> {
+        for token in tokens.split_whitespace() {
+            match token {
+                "arch" | "manjaro" | "endeavouros" | "cachyos" | "garuda" | "artix"
+                | "steamos" => return Some(LinuxPackageManager::Pacman),
+                "debian" | "ubuntu" | "linuxmint" | "pop" | "kali" | "raspbian" | "deepin"
+                | "uos" => return Some(LinuxPackageManager::Dpkg),
+                "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "opensuse"
+                | "opensuse-tumbleweed" | "opensuse-leap" | "suse" | "nobara" | "bazzite" => {
+                    return Some(LinuxPackageManager::Rpm);
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    id.as_deref()
+        .and_then(classify)
+        .or_else(|| id_like.as_deref().and_then(classify))
+}
+
+fn detect_linux_package_manager() -> LinuxPackageManager {
+    if let Ok(contents) = std::fs::read_to_string("/etc/os-release") {
+        if let Some(pm) = linux_package_manager_from_os_release(&contents) {
+            return pm;
+        }
+    }
+    if Path::new("/var/lib/pacman").is_dir() && Path::new("/usr/bin/pacman").is_file() {
+        return LinuxPackageManager::Pacman;
+    }
+    if Path::new("/var/lib/dpkg/status").is_file() && Path::new("/usr/bin/dpkg").is_file() {
+        return LinuxPackageManager::Dpkg;
+    }
+    if Path::new("/usr/bin/rpm").is_file() {
+        return LinuxPackageManager::Rpm;
+    }
+    LinuxPackageManager::Other
+}
+
+fn linux_asset_arch_compatible(lower: &str, arch: &str) -> bool {
+    let has_x64 = lower.contains("amd64") || lower.contains("x86_64") || lower.contains("x64");
+    let has_arm64 = lower.contains("arm64") || lower.contains("aarch64");
+    match arch {
+        "x86_64" => !has_arm64 || has_x64,
+        "aarch64" => !has_x64 || has_arm64,
+        _ => true,
+    }
+}
+
+/// Linux 安装包打分：按发行版包管理器只匹配兼容格式（避免非 dpkg 系统下载 .deb，#3449）。
+/// - 0 = 当前包管理器原生格式 + 架构匹配
+/// - 1 = 通用包（AppImage / tar.gz）+ 架构匹配
+/// - 2 = 不兼容（其他包管理器格式或架构不匹配）
+fn linux_asset_rank(name: &str, arch: &str, pm: LinuxPackageManager) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if !(lower.contains("codex") && lower.contains("plus")) {
+        return 2;
+    }
+    if !linux_asset_arch_compatible(&lower, arch) {
+        return 2;
+    }
+    let is_deb = lower.ends_with(".deb");
+    let is_pacman = lower.ends_with(".pkg.tar.zst") || lower.ends_with(".pkg.tar.xz");
+    let is_rpm = lower.ends_with(".rpm");
+    let is_generic = lower.ends_with(".appimage") || lower.ends_with(".tar.gz");
+    match pm {
+        LinuxPackageManager::Dpkg if is_deb => 0,
+        LinuxPackageManager::Pacman if is_pacman => 0,
+        LinuxPackageManager::Rpm if is_rpm => 0,
+        _ if is_generic => 1,
+        _ => 2,
+    }
 }
 
 fn is_macos_native_arch_asset(name: &str) -> bool {
@@ -751,23 +918,26 @@ fn is_macos_native_arch_asset(name: &str) -> bool {
     true
 }
 
-fn is_linux_installer_asset(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("codex")
-        && lower.contains("plus")
-        && (lower.ends_with(".deb")
-            || lower.ends_with(".appimage")
-            || lower.ends_with(".tar.gz"))
+/// Windows 安装包打分，架构作为参数传入以便测试覆盖 x64 / arm64 两种机器。
+/// - x86_64：只要 x64 包或不带架构标记的旧包，arm64 包装不上，直接排除。
+/// - aarch64：优先 arm64 包；没有时退回 x64 / 无标记包（Win11 ARM 可模拟运行 x64）。
+/// - 其他架构：不认识，都接受，但不优先 arm64。
+fn windows_asset_rank(name: &str, arch: &str) -> u8 {
+    if !is_windows_installer_asset(name) {
+        return 2;
+    }
+    match (arch, is_windows_arm64_asset(name)) {
+        ("x86_64", true) => 2,
+        ("aarch64", true) => 0,
+        ("aarch64", false) => 1,
+        (_, true) => 1,
+        (_, false) => 0,
+    }
 }
 
-fn is_linux_native_arch_asset(name: &str) -> bool {
+fn is_windows_arm64_asset(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let native_tokens: &[&str] = match std::env::consts::ARCH {
-        "x86_64" => &["amd64", "x86_64", "x64"],
-        "aarch64" => &["arm64", "aarch64"],
-        _ => return true,
-    };
-    native_tokens.iter().any(|token| lower.contains(token))
+    lower.contains("arm64") || lower.contains("aarch64")
 }
 
 fn is_windows_installer_asset(name: &str) -> bool {
@@ -1138,5 +1308,232 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"installer-from-mirror");
+    }
+
+    /// #3567：下载半途断开时按 Range 从断点续传，拼出完整安装包。
+    #[tokio::test]
+    async fn interrupted_download_resumes_from_the_received_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = b"fake-installer-payload-that-gets-cut-in-half".to_vec();
+        let body_for_server = body.clone();
+        let split = body.len() / 2;
+        let server = std::thread::spawn(move || {
+            // 第一次：声明完整长度，只发一半就断开。
+            let (mut first, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = first.read(&mut request);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_for_server.len()
+            );
+            first.write_all(header.as_bytes()).unwrap();
+            first.write_all(&body_for_server[..split]).unwrap();
+            first.flush().unwrap();
+            drop(first);
+            // 第二次：必须带 Range，从断点发剩下的部分。
+            let (mut second, _) = listener.accept().unwrap();
+            let read = second.read(&mut request).unwrap();
+            let text = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+            assert!(text.contains(&format!("range: bytes={split}-")), "{text}");
+            let rest = &body_for_server[split..];
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {split}-{}/{}\r\nConnection: close\r\n\r\n",
+                rest.len(),
+                body_for_server.len() - 1,
+                body_for_server.len()
+            );
+            second.write_all(header.as_bytes()).unwrap();
+            second.write_all(rest).unwrap();
+        });
+
+        let release = Release {
+            version: "v9.9.9".to_string(),
+            url: String::new(),
+            body: String::new(),
+            asset_name: Some("CodexPlusPlus-9.9.9-windows-x64-setup.exe".to_string()),
+            asset_url: Some(format!("http://{address}/installer.exe")),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let (written_path, downloaded, total) =
+            download_release_asset_with_progress(&release, directory.path(), &mut |_| {})
+                .await
+                .unwrap();
+        server.join().unwrap();
+        assert_eq!(downloaded, body.len() as u64);
+        assert_eq!(total, Some(body.len() as u64));
+        assert_eq!(std::fs::read(&written_path).unwrap(), body);
+    }
+
+    fn assets_from_names(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), format!("https://example.test/{name}")))
+            .collect()
+    }
+
+    fn select_windows_asset(names: &[&str], arch: &str) -> Option<String> {
+        select_update_asset_by(&assets_from_names(names), |name| windows_asset_rank(name, arch))
+            .map(|asset| asset.name)
+    }
+
+    // latest.json 按文件名字母序列出附件，arm64 排在 x64 前面。
+    const WINDOWS_X64_AND_ARM64_ASSETS: &[&str] = &[
+        "CodexPlusPlus-3.0.0-macos-arm64.dmg",
+        "CodexPlusPlus-3.0.0-windows-arm64-setup.exe",
+        "CodexPlusPlus-3.0.0-windows-arm64.zip",
+        "CodexPlusPlus-3.0.0-windows-x64-setup.exe",
+        "CodexPlusPlus-3.0.0-windows-x64.zip",
+    ];
+
+    #[test]
+    fn windows_x64_selects_x64_installer_when_arm64_is_listed_first() {
+        assert_eq!(
+            select_windows_asset(WINDOWS_X64_AND_ARM64_ASSETS, "x86_64").as_deref(),
+            Some("CodexPlusPlus-3.0.0-windows-x64-setup.exe")
+        );
+    }
+
+    #[test]
+    fn windows_arm64_selects_arm64_installer_when_both_exist() {
+        assert_eq!(
+            select_windows_asset(WINDOWS_X64_AND_ARM64_ASSETS, "aarch64").as_deref(),
+            Some("CodexPlusPlus-3.0.0-windows-arm64-setup.exe")
+        );
+        // 顺序反过来也一样，不靠先出现者胜。
+        let mut reversed = WINDOWS_X64_AND_ARM64_ASSETS.to_vec();
+        reversed.reverse();
+        assert_eq!(
+            select_windows_asset(&reversed, "aarch64").as_deref(),
+            Some("CodexPlusPlus-3.0.0-windows-arm64-setup.exe")
+        );
+    }
+
+    #[test]
+    fn windows_arm64_falls_back_to_x64_installer() {
+        let assets = [
+            "CodexPlusPlus-2.9.0-macos-arm64.dmg",
+            "CodexPlusPlus-2.9.0-windows-x64-setup.exe",
+            "CodexPlusPlus-2.9.0-windows-x64.zip",
+        ];
+        assert_eq!(
+            select_windows_asset(&assets, "aarch64").as_deref(),
+            Some("CodexPlusPlus-2.9.0-windows-x64-setup.exe")
+        );
+    }
+
+    #[test]
+    fn windows_x64_never_selects_arm64_only_release() {
+        let assets = [
+            "CodexPlusPlus-3.0.0-windows-arm64-setup.exe",
+            "CodexPlusPlus-3.0.0-windows-arm64.zip",
+        ];
+        assert_eq!(select_windows_asset(&assets, "x86_64"), None);
+    }
+
+    #[test]
+    fn windows_accepts_installers_without_arch_token_on_both_arches() {
+        // 旧版本的安装包名不带架构标记，保持向后兼容。
+        let assets = ["codex-plus-plus-manager.exe", "CodexPlusPlus_1.0.9-setup.exe"];
+        for arch in ["x86_64", "aarch64"] {
+            assert_eq!(
+                select_windows_asset(&assets, arch).as_deref(),
+                Some("CodexPlusPlus_1.0.9-setup.exe"),
+                "arch {arch}"
+            );
+        }
+    }
+
+    fn select_linux_asset(names: &[&str], arch: &str, pm: LinuxPackageManager) -> Option<String> {
+        select_update_asset_by(&assets_from_names(names), |name| {
+            linux_asset_rank(name, arch, pm)
+        })
+        .map(|asset| asset.name)
+    }
+
+    #[test]
+    fn linux_non_dpkg_never_selects_deb_installer() {
+        let deb_only = [
+            "CodexPlusPlus-2.9.3-linux-amd64.deb",
+            "CodexPlusPlus-2.9.3-macos-arm64.dmg",
+        ];
+        assert_eq!(
+            select_linux_asset(&deb_only, "x86_64", LinuxPackageManager::Dpkg).as_deref(),
+            Some("CodexPlusPlus-2.9.3-linux-amd64.deb")
+        );
+        assert_eq!(
+            select_linux_asset(&deb_only, "x86_64", LinuxPackageManager::Pacman),
+            None
+        );
+        assert_eq!(
+            select_linux_asset(&deb_only, "x86_64", LinuxPackageManager::Rpm),
+            None
+        );
+        assert_eq!(
+            select_linux_asset(&deb_only, "x86_64", LinuxPackageManager::Other),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_selects_native_package_or_generic_fallback() {
+        let mixed = [
+            "CodexPlusPlus-2.9.3-linux-amd64.deb",
+            "codex-plus-plus-2.9.3-1-x86_64.pkg.tar.zst",
+            "CodexPlusPlus-2.9.3-x86_64.rpm",
+            "CodexPlusPlus-2.9.3-x86_64.AppImage",
+        ];
+        assert_eq!(
+            select_linux_asset(&mixed, "x86_64", LinuxPackageManager::Pacman).as_deref(),
+            Some("codex-plus-plus-2.9.3-1-x86_64.pkg.tar.zst")
+        );
+        assert_eq!(
+            select_linux_asset(&mixed, "x86_64", LinuxPackageManager::Rpm).as_deref(),
+            Some("CodexPlusPlus-2.9.3-x86_64.rpm")
+        );
+        assert_eq!(
+            select_linux_asset(&mixed, "x86_64", LinuxPackageManager::Other).as_deref(),
+            Some("CodexPlusPlus-2.9.3-x86_64.AppImage")
+        );
+        assert_eq!(
+            select_linux_asset(&mixed, "aarch64", LinuxPackageManager::Pacman),
+            None
+        );
+        assert!(is_installer_asset_path(Path::new(
+            "codex-plus-plus-2.9.3-1-x86_64.pkg.tar.zst"
+        )));
+        assert_eq!(
+            linux_package_manager_from_os_release("ID=cachyos\nID_LIKE=arch\n"),
+            Some(LinuxPackageManager::Pacman)
+        );
+        assert_eq!(
+            linux_package_manager_from_os_release("ID=ubuntu\nID_LIKE=debian\n"),
+            Some(LinuxPackageManager::Dpkg)
+        );
+        assert_eq!(
+            linux_package_manager_from_os_release("ID=fedora\n"),
+            Some(LinuxPackageManager::Rpm)
+        );
+    }
+
+    #[test]
+    fn linux_arm64_dpkg_selects_arm64_deb() {
+        let debs = [
+            "CodexPlusPlus-2.9.9-linux-amd64.deb",
+            "CodexPlusPlus-2.9.9-linux-arm64.deb",
+            "CodexPlusPlus-2.9.9-macos-arm64.dmg",
+        ];
+        assert_eq!(
+            select_linux_asset(&debs, "aarch64", LinuxPackageManager::Dpkg).as_deref(),
+            Some("CodexPlusPlus-2.9.9-linux-arm64.deb")
+        );
+        assert_eq!(
+            select_linux_asset(&debs, "x86_64", LinuxPackageManager::Dpkg).as_deref(),
+            Some("CodexPlusPlus-2.9.9-linux-amd64.deb")
+        );
+        assert_eq!(
+            select_linux_asset(&debs, "aarch64", LinuxPackageManager::Pacman),
+            None
+        );
     }
 }

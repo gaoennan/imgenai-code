@@ -117,6 +117,6 @@ it("设置项、内置拓展、分片清单和页面设置映射登记一致，�
   const names = manifest.fragments.map((fragment) => fragment.name);
   assert.ok(names.indexOf("33-offline-auto-review.js") < names.indexOf("35-reasoning-effort-unlock.js"), "依赖 33 里的补数据函数");
   assert.ok(names.indexOf("35-reasoning-effort-unlock.js") < names.indexOf("96-builtin-extensions.js"));
-  const app = await read("./App.tsx");
-  assert.match(app, /codexAppReasoningEffortUnlock: true,/, "管理器默认开");
+  const shared = await read("./app-shared.tsx");
+  assert.match(shared, /codexAppReasoningEffortUnlock: true,/, "管理器默认开");
 });

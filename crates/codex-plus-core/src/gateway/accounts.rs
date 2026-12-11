@@ -239,6 +239,45 @@ pub fn account_from_tokens(tokens: &Value) -> anyhow::Result<ChatGptAccount> {
     })
 }
 
+/// 从粘贴的 `auth.json`（或直接包含 `access_token`/`refresh_token`/`id_token` 的 JSON）解析
+/// ChatGPT 订阅账号（#2757、#1478）。拒绝虚拟本地账号假 token。
+pub fn account_from_auth_json(raw: &str) -> anyhow::Result<ChatGptAccount> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("请粘贴 auth.json 的完整 JSON 内容");
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|error| anyhow::anyhow!("auth.json 不是合法的 JSON：{error}"))?;
+    let tokens = parsed
+        .get("tokens")
+        .filter(|value| value.is_object())
+        .unwrap_or(&parsed);
+    if crate::chatgpt_compat::is_local_login_tokens(tokens)
+        || tokens.get("refresh_token").and_then(Value::as_str) == Some("local-refresh")
+    {
+        bail!("这是 Codex++ 本地虚拟账号的占位凭据，不能导入为 ChatGPT 订阅账号");
+    }
+    let mut account = account_from_tokens(tokens)?;
+    if account.account_id.is_empty()
+        && let Some(id) = tokens
+            .get("account_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    {
+        account.account_id = id.to_string();
+        if let Ok(mut doc) = serde_json::from_str::<Value>(&account.auth_contents) {
+            if let Some(obj) = doc.get_mut("tokens").and_then(Value::as_object_mut) {
+                obj.insert("account_id".to_string(), json!(id));
+            }
+            if let Ok(updated) = serde_json::to_string_pretty(&doc) {
+                account.auth_contents = updated;
+            }
+        }
+    }
+    Ok(account)
+}
+
 /// 登录得到的账号做成网关供应商（官方通道，Responses 协议，没有地址和 Key）。
 pub fn chatgpt_relay(account: &ChatGptAccount, models: &[String]) -> RelayProfile {
     let plan = match account.plan.as_str() {
@@ -269,6 +308,18 @@ pub fn chatgpt_relay(account: &ChatGptAccount, models: &[String]) -> RelayProfil
 /// 身份不完整时只接受同一代完整 token；只有一边读得出身份时当作不同的人。
 pub fn same_chatgpt_login(left: &str, right: &str) -> bool {
     crate::native_auth::same_account(left, right)
+}
+
+/// 登录 ChatGPT 订阅时，这个共享供应商算不算「同一个账号已经登录过」（是就只换 token、不新建）。
+///
+/// 只认本地服务里自己登录的账号：引用 Codex 直连供应商的那条（2.9.0 起直连供应商自动出现在共享列表里）
+/// 每次读取都会从直连供应商重新拷一份凭据，「官方登录 + API」的直连供应商里正好带着同一个 ChatGPT 登录。
+/// 把它当成已登录，新账号就不会加进来、换的 token 也会被拷回去（#3323）。
+pub fn refreshes_chatgpt_login(provider: &crate::gateway::store::GatewayProvider, auth_contents: &str) -> bool {
+    provider.source != "native:external"
+        && provider.linked_codex_relay.is_none()
+        && !crate::official_login::is_native_owned_login(&provider.relay)
+        && same_chatgpt_login(&provider.relay.auth_contents, auth_contents)
 }
 
 /// 跑一次 ChatGPT 浏览器登录：在 1455 端口等回调，换 token。`open_browser` 负责打开登录页。
@@ -1194,8 +1245,8 @@ async fn prepare_grok(relay: &RelayProfile, value: &Value) -> anyhow::Result<Rel
         .ok()
         .and_then(|gateway| {
             gateway
-                .provider(&relay.id)
-                .and_then(|provider| account_kind(&provider.relay))
+                .credential(&relay.credential_ref())
+                .and_then(|latest| account_kind(&latest))
                 .map(|(_, value)| value)
         })
         .unwrap_or_else(|| value.clone());
@@ -1274,12 +1325,21 @@ fn persist_account_auth(
     apply: impl FnOnce(&mut RelayProfile),
 ) {
     let result = store.update(|gateway| {
-        if let Some(provider) = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == relay.id)
-        {
-            apply(&mut provider.relay);
+        if relay.account_id.is_empty() {
+            if let Some(provider) = gateway
+                .providers
+                .iter_mut()
+                .find(|provider| provider.relay.id == relay.id)
+            {
+                apply(&mut provider.relay);
+            }
+        } else {
+            // 一家里的其余账号：在它的视图上改，只把凭据写回那个账号（地址、Key 由凭据现推，不单独存）。
+            let reference = relay.credential_ref();
+            if let Some(mut view) = gateway.credential(&reference) {
+                apply(&mut view);
+                gateway.set_credential_auth(&reference, view.auth_contents);
+            }
         }
         Ok(())
     });
@@ -1774,8 +1834,8 @@ async fn prepare_chatgpt_api(relay: &RelayProfile, value: &Value) -> anyhow::Res
         .ok()
         .and_then(|gateway| {
             gateway
-                .provider(&relay.id)
-                .and_then(|provider| account_kind(&provider.relay))
+                .credential(&relay.credential_ref())
+                .and_then(|latest| account_kind(&latest))
                 .map(|(_, value)| value)
         })
         .unwrap_or_else(|| value.clone());
@@ -2117,9 +2177,7 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
     // 等锁期间别的请求可能已经换过了。
     let store = crate::gateway::store::GatewayStore::default();
     if let Some(latest) = store.load().ok().and_then(|gateway| {
-        gateway
-            .provider(&relay.id)
-            .map(|provider| provider.relay.clone())
+        gateway.credential(&relay.credential_ref())
     }) && let Some((_, latest_value)) = account_kind(&latest)
         && let Some(ready) = copilot_from_auth(relay, &latest_value)
     {
@@ -2265,6 +2323,8 @@ mod tests {
         gateway
             .providers
             .push(crate::gateway::store::GatewayProvider {
+                linked_codex_relay: None,
+                owner: String::new(),
                 enabled: true,
                 source: "login:chatgpt".to_string(),
                 price: None,
@@ -2280,9 +2340,11 @@ mod tests {
                 newapi_access: None,
             subscription_policy: None,
                 upstream_meta: Default::default(),
+                upstream_reasoning: None,
                 auto_compact: Default::default(),
                 relay,
                 extra: Default::default(),
+                credentials: Default::default(),
             });
         store.save(&gateway).unwrap();
         let saved = store.load().unwrap();
@@ -2650,6 +2712,8 @@ mod tests {
         gateway
             .providers
             .push(crate::gateway::store::GatewayProvider {
+                linked_codex_relay: None,
+                owner: String::new(),
                 enabled: true,
                 source: "login:test".to_string(),
                 price: None,
@@ -2665,9 +2729,11 @@ mod tests {
                 newapi_access: None,
             subscription_policy: None,
                 upstream_meta: Default::default(),
+                upstream_reasoning: None,
                 auto_compact: Default::default(),
                 relay,
                 extra: Default::default(),
+                credentials: Default::default(),
             });
         store.save(&gateway).unwrap();
         (temp, store)
@@ -2848,6 +2914,27 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn chatgpt_login_does_not_refresh_a_linked_direct_provider() {
+        let auth = account_from_tokens(&json!({
+            "access_token": "at",
+            "refresh_token": "rt",
+            "id_token": jwt(json!({ "sub": "user-a", "email": "a@x.com", "https://api.openai.com/auth": { "chatgpt_account_id": "acct-1" } })),
+        }))
+        .unwrap()
+        .auth_contents;
+        let own = crate::gateway::store::GatewayProvider::new(
+            RelayProfile { id: "chatgpt".into(), auth_contents: auth.clone(), ..RelayProfile::default() },
+            "login:chatgpt",
+        );
+        assert!(refreshes_chatgpt_login(&own, &auth), "本地服务里登录过的同一账号：只换 token");
+
+        // 引用「官方登录 + API」直连供应商的那条带着同一份登录，但不是订阅账号（#3323）。
+        let mut linked = crate::gateway::store::GatewayProvider::linked("mixed", "direct-mixed");
+        linked.relay.auth_contents = auth.clone();
+        assert!(!refreshes_chatgpt_login(&linked, &auth));
+    }
+
     #[tokio::test]
     async fn callback_listener_skips_idle_sockets_and_stale_login_tabs() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -2879,5 +2966,46 @@ mod tests {
         assert!(fresh.contains("登录成功"), "{fresh}");
         let params = waiting.await.unwrap().unwrap();
         assert_eq!(params["code"], "c1");
+    }
+
+    #[test]
+    fn account_from_auth_json_parses_standard_and_rejects_local_fake_tokens() {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            json!({
+                "email": "paste@example.com",
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "acct-paste-1",
+                    "chatgpt_plan_type": "plus"
+                }
+            })
+            .to_string(),
+        );
+        let id_token = format!("{header}.{payload}.sig");
+        let raw = json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "at-real",
+                "refresh_token": "rt-real",
+                "id_token": id_token,
+                "account_id": "acct-paste-1"
+            }
+        })
+        .to_string();
+        let account = account_from_auth_json(&raw).unwrap();
+        assert_eq!(account.email, "paste@example.com");
+        assert_eq!(account.plan, "plus");
+        assert_eq!(account.account_id, "acct-paste-1");
+        assert!(account.auth_contents.contains(GATEWAY_OWNED_MARKER));
+
+        let fake = json!({
+            "tokens": {
+                "access_token": "at-fake",
+                "refresh_token": "local-refresh",
+                "id_token": id_token
+            }
+        })
+        .to_string();
+        assert!(account_from_auth_json(&fake).is_err());
     }
 }

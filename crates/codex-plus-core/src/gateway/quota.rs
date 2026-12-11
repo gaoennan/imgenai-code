@@ -1,15 +1,17 @@
 //! 订阅账号的额度：ChatGPT 账号的 5 小时 / 每周用量百分比，Copilot 的本月高级请求，
-//! SuperGrok 的本周期额度。
+//! SuperGrok 的本周期额度；以及 API Key 型套餐 OpenCode Go、Command Code 的
+//! 5 小时 / 每周 / 每月窗口（#3084，见 [`crate::gateway::coding_plan`]）。
 //!
 //! 两个来源：ChatGPT 后端每次响应都带的 `x-codex-*` 响应头，以及后台定期查询额度接口
-//! （ChatGPT `wham/usage`、Copilot `copilot_internal/user`、SuperGrok `billing`）。
+//! （ChatGPT `wham/usage`、Copilot `copilot_internal/user`、SuperGrok `billing`、套餐用量接口）。
 //! 只存在内存，重启后重新查；同一官方账号的不同供应商别名按身份作用域共享。
-//! 模型组「额度优先」按剩余额度排先后，供应商池在账号行上显示。
+//! 模型组「额度优先」按剩余额度排先后，共享供应商在账号行上显示。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::{StreamExt, stream};
 use reqwest::header::HeaderMap;
 use serde::Serialize;
 use serde_json::Value;
@@ -121,39 +123,77 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
     if quota.windows.is_empty() && !quota.windows_complete {
         return;
     }
+    // 一家多个账号时按账号记（`<供应商 id>~<账号 id>`），第一个账号仍按供应商 id。
+    let credential = relay.credential_ref();
     if !crate::official_login::member_uses_official_login_transport(relay) {
-        record(&relay.id, quota);
+        record(&credential, quota);
         return;
     }
     let Some(scope) = crate::native_auth::account_scope(&relay.auth_contents) else {
         // An incomplete identity cannot safely inherit a previous occupant's reading.
-        forget(&relay.id);
+        forget_credential(&credential);
         return;
     };
     let key = format!("chatgpt:{scope}");
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.accounts.insert(relay.id.clone(), key.clone());
-    cache.readings.remove(&relay.id);
+    cache.accounts.insert(credential.clone(), key.clone());
+    cache.readings.remove(&credential);
     insert_reading(&mut cache, key, quota);
 }
 
 pub fn quota_for_relay(relay: &RelayProfile) -> Option<ProviderQuota> {
+    let credential = relay.credential_ref();
     if !crate::official_login::member_uses_official_login_transport(relay) {
-        return get(&relay.id);
+        return get(&credential);
     }
     let scope = crate::native_auth::account_scope(&relay.auth_contents)?;
     let key = format!("chatgpt:{scope}");
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.accounts.insert(relay.id.clone(), key.clone());
+    cache.accounts.insert(credential, key.clone());
     cache.readings.get(&key).cloned()
 }
 
+/// 这个账号（或供应商）最紧的一个额度窗口用了百分之多少；已过重置时间的窗口不算。查不到返回 None。
+pub fn used_percent_for_relay(relay: &RelayProfile) -> Option<f64> {
+    let quota = quota_for_relay(relay)?;
+    let now = now_ms();
+    quota
+        .windows
+        .iter()
+        .filter(|window| window.resets_at_ms.is_none_or(|reset| reset > now))
+        .map(|window| window.used_percent)
+        .filter(|used| used.is_finite())
+        .reduce(f64::max)
+}
+
+/// 这个账号（或供应商）剩余额度的比例（0–1），口径同 [`remaining`]。查不到返回 None。
+pub fn remaining_for_relay(relay: &RelayProfile) -> Option<f64> {
+    quota_for_relay(relay).map(|quota| remaining_at(&quota, now_ms()))
+}
+
+/// 一家供应商剩余最多的那个账号的剩余比例：多账号时任一账号还有额度，这家就还能用。
+pub fn best_remaining(relay: &RelayProfile) -> Option<f64> {
+    relay
+        .credential_views()
+        .iter()
+        .filter_map(remaining_for_relay)
+        .reduce(f64::max)
+}
+
 /// 忘掉一个供应商的额度（删除供应商时用：`login:chatgpt` 的 id 会被新登录的账号复用，
-/// 不清的话新账号会沿用旧账号的额度）。
+/// 不清的话新账号会沿用旧账号的额度）。它名下其余账号的额度一起清掉。
 pub fn forget(relay_id: &str) {
+    let prefix = format!("{relay_id}{}", crate::settings::ACCOUNT_REF_SEPARATOR);
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.accounts.remove(relay_id);
-    cache.readings.remove(relay_id);
+    cache.accounts.retain(|key, _| key != relay_id && !key.starts_with(&prefix));
+    cache.readings.retain(|key, _| key != relay_id && !key.starts_with(&prefix));
+}
+
+/// 只忘掉一个凭据（供应商本身或其中一个账号）的额度。
+pub fn forget_credential(credential: &str) {
+    let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.accounts.remove(credential);
+    cache.readings.remove(credential);
 }
 
 /// 秒（可能是小数、负数或很大的数）→ 毫秒，越界时取边界值，不溢出。
@@ -515,7 +555,7 @@ pub fn parse_grok_billing(value: &Value, now_ms: u64) -> Option<ProviderQuota> {
 }
 
 /// RFC 3339 时间（`2026-10-12T02:17:59.504011+00:00`、`…Z`）→ 毫秒时间戳。
-fn parse_rfc3339_ms(text: &str) -> Option<u64> {
+pub(crate) fn parse_rfc3339_ms(text: &str) -> Option<u64> {
     let day_ms = i64::try_from(parse_reset_date(text)?).ok()?;
     let time = text.get(10..)?.strip_prefix(['T', 't', ' '])?;
     let number = |range: std::ops::Range<usize>| -> Option<i64> {
@@ -580,13 +620,15 @@ fn parse_reset_date(text: &str) -> Option<u64> {
     u64::try_from(days * 86_400_000).ok()
 }
 
-/// 这个供应商有没有额度可查：ChatGPT 订阅账号、Copilot 账号或 SuperGrok 账号。
+/// 这个供应商有没有额度可查：ChatGPT 订阅账号、Copilot 账号、SuperGrok 账号，
+/// 或地址认得出的 API Key 型套餐（OpenCode Go、Command Code）。
 pub fn supports(relay: &RelayProfile) -> bool {
     crate::official_login::member_uses_official_login_transport(relay)
         || matches!(
             crate::gateway::accounts::relay_account_kind(relay).as_deref(),
             Some("copilot" | "grok")
         )
+        || crate::gateway::coding_plan::plan_for_relay(relay).is_some()
 }
 
 #[derive(Default)]
@@ -596,10 +638,10 @@ struct RefreshFlight {
 }
 
 fn refresh_key(relay: &RelayProfile) -> String {
-    if !relay.official_account_ref.trim().is_empty() {
+    if !relay.official_account_ref.trim().is_empty() && relay.account_id.is_empty() {
         return format!("credential:{}", relay.official_account_ref.trim());
     }
-    format!("credential:{}", relay.id)
+    format!("credential:{}", relay.credential_ref())
 }
 
 fn refresh_flight(relay: &RelayProfile) -> Arc<RefreshFlight> {
@@ -625,13 +667,23 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<ProviderQuota>>>,
 {
+    refresh_with_policy(relay, max_age_ms, true, fetch).await
+}
+
+async fn refresh_with_policy<F, Fut>(
+    relay: &RelayProfile, max_age_ms: Option<u64>, share_in_flight: bool, fetch: F,
+) -> anyhow::Result<Option<ProviderQuota>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<ProviderQuota>>>,
+{
     let started = Instant::now();
     let flight = refresh_flight(relay);
     // 取消查询时异步锁自动释放，下一次刷新不会永久等待。
     let _guard = flight.lock.lock().await;
     let previous = flight.outcome.lock().unwrap_or_else(|error| error.into_inner()).clone();
     if let Some((finished, result)) = previous {
-        if finished >= started || (max_age_ms.is_some() && result.is_err()
+        if (share_in_flight && finished >= started) || (max_age_ms.is_some() && result.is_err()
             && finished.elapsed().as_millis() < u128::from(RETRY_AFTER_MS))
             || (matches!(&result, Ok(None)) && max_age_ms.is_some_and(|age|
                 finished.elapsed().as_millis() < u128::from(age)))
@@ -649,6 +701,8 @@ where
     let result = fetch().await;
     if let Ok(Some(quota)) = &result {
         record_for_relay(relay, quota.clone());
+        #[cfg(not(test))]
+        super::quota_history::record_refresh(relay, quota).await;
     }
     *flight.outcome.lock().unwrap_or_else(|error| error.into_inner()) =
         Some((Instant::now(), result.as_ref().map(Clone::clone).map_err(|error| format!("{error:#}"))));
@@ -658,6 +712,11 @@ where
 /// 手动刷新可绕过缓存，与同一凭证的在途查询共享结果。
 pub async fn refresh(relay: &RelayProfile) -> anyhow::Result<Option<ProviderQuota>> {
     refresh_coordinated(relay, None, || fetch_reading(relay)).await
+}
+
+/// 重置成功后必须发起新查询，在途的旧查询可能读到了重置前的额度。
+pub async fn refresh_after_reset(relay: &RelayProfile) -> anyhow::Result<Option<ProviderQuota>> {
+    refresh_with_policy(relay, None, false, || fetch_reading(relay)).await
 }
 
 async fn fetch_reading(relay: &RelayProfile) -> anyhow::Result<Option<ProviderQuota>> {
@@ -690,41 +749,55 @@ async fn fetch_reading(relay: &RelayProfile) -> anyhow::Result<Option<ProviderQu
         let value = crate::gateway::accounts::grok_billing(&prepared).await?;
         parse_grok_billing(&value, now)
     } else {
-        return Ok(None);
+        // API Key 型套餐；地址认不出时不发请求。
+        return crate::gateway::coding_plan::fetch(relay, now).await;
     };
     Ok(quota)
 }
 
 /// 包含尚未启用的已导入账号，按凭证引用去重。有效缓存与失败退避限制轮询请求。
-fn prefetch_targets(gateway: &GatewaySettings) -> Vec<(&RelayProfile, u64)> {
-    let mut targets: Vec<(&RelayProfile, u64)> = Vec::new();
+/// 一家登录了多个账号时每个账号各查各的。
+fn prefetch_targets(gateway: &GatewaySettings) -> Vec<(RelayProfile, u64)> {
+    let mut targets: Vec<(RelayProfile, u64)> = Vec::new();
     let mut positions = HashMap::new();
     for provider in &gateway.providers {
-        let relay = &provider.relay;
-        if provider.source == "native:external"
-            || crate::official_login::is_native_owned_login(relay)
-            || !supports(relay)
-        {
-            continue;
-        }
-        let max_age_ms = provider.subscription_policy.as_ref()
-            .map(|policy| policy.max_age_seconds.saturating_mul(500))
-            .unwrap_or(300_000).clamp(1_000, 300_000);
-        let next_position = targets.len();
-        let position = *positions.entry(refresh_key(relay)).or_insert(next_position);
-        if position == next_position {
-            targets.push((relay, max_age_ms));
-        } else {
-            targets[position].1 = targets[position].1.min(max_age_ms);
+        for relay in provider.relay.credential_views() {
+            if !supports(&relay) {
+                continue;
+            }
+            // Disabled native backups are kept for account recovery. Enabled native
+            // subscriptions use the quota resolver's read-only credential path.
+            if !provider.enabled
+                && (provider.source == "native:external"
+                    || crate::official_login::is_native_owned_login(&relay))
+            {
+                continue;
+            }
+            // API Key 型套餐关着时不在后台轮询（手动刷新照常可查）。
+            if !provider.enabled && crate::gateway::coding_plan::plan_for_relay(&relay).is_some() {
+                continue;
+            }
+            let max_age_ms = provider.subscription_policy.as_ref()
+                .map(|policy| policy.max_age_seconds.saturating_mul(500))
+                .unwrap_or(300_000).clamp(1_000, 300_000);
+            let next_position = targets.len();
+            let position = *positions.entry(refresh_key(&relay)).or_insert(next_position);
+            if position == next_position {
+                targets.push((relay, max_age_ms));
+            } else {
+                targets[position].1 = targets[position].1.min(max_age_ms);
+            }
         }
     }
     targets
 }
 
 pub async fn prefetch(gateway: &GatewaySettings) {
-    for (relay, max_age_ms) in prefetch_targets(gateway) {
-        let _ = refresh_coordinated(relay, Some(max_age_ms), || fetch_reading(relay)).await;
-    }
+    stream::iter(prefetch_targets(gateway))
+        .for_each_concurrent(4, |(relay, max_age_ms)| async move {
+            let _ = refresh_coordinated(&relay, Some(max_age_ms), || fetch_reading(&relay)).await;
+        })
+        .await;
 }
 
 /// 启动立即预取；之后按缓存年龄和重置时间更新。
@@ -1319,6 +1392,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quota_reset_does_not_reuse_a_query_already_in_flight() {
+        let relay = subscription_relay("quota-after-reset", "quota-after-reset");
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (before, after, _) = tokio::join!(
+            biased;
+            refresh_coordinated(&relay, None, || async {
+                wait.await.unwrap();
+                Ok(Some(reading(100.0, 1_000, 60_000)))
+            }),
+            refresh_with_policy(&relay, None, false, || async {
+                Ok(Some(reading(0.0, 2_000, 60_000)))
+            }),
+            async { release.send(()).unwrap() },
+        );
+        assert_eq!(before.unwrap().unwrap().windows[0].used_percent, 100.0);
+        assert_eq!(after.unwrap().unwrap().windows[0].used_percent, 0.0);
+    }
+
+    #[tokio::test]
     async fn failed_refresh_backs_off_without_refreshing_old_data_and_manual_retry_works() {
         let relay = subscription_relay("quota-refresh-failed", "quota-refresh-failed");
         record_for_relay(&relay, weekly_usage("plus", 1000));
@@ -1345,18 +1437,24 @@ mod tests {
     }
 
     #[test]
-    fn preserved_native_backups_are_not_prefetch_or_lending_targets() {
+    fn native_subscriptions_are_polled_only_when_enabled() {
         let relay = subscription_relay("native-backup-prefetch", "native-backup-owner");
         let mut gateway = GatewaySettings::default();
         add_subscription(&mut gateway, &relay, None);
         gateway.providers[0].source = "native:external".into();
+        gateway.providers[0].enabled = false;
         assert!(prefetch_targets(&gateway).is_empty());
+        gateway.providers[0].enabled = true;
+        assert_eq!(prefetch_targets(&gateway).len(), 1);
         gateway.providers[0].source.clear();
         let mut auth: Value = serde_json::from_str(&gateway.providers[0].relay.auth_contents).unwrap();
         auth[crate::official_login::GATEWAY_OWNED_MARKER] = json!(true);
         auth[crate::official_login::NATIVE_OWNED_MARKER] = json!(true);
         gateway.providers[0].relay.auth_contents = auth.to_string();
+        gateway.providers[0].enabled = false;
         assert!(prefetch_targets(&gateway).is_empty());
+        gateway.providers[0].enabled = true;
+        assert_eq!(prefetch_targets(&gateway).len(), 1);
         assert!(!crate::official_login::is_gateway_owned_login(&gateway.providers[0].relay));
     }
 

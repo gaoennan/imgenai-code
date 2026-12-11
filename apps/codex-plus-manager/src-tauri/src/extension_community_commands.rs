@@ -15,6 +15,13 @@ pub async fn extension_community_request(action: String, payload: Option<Value>)
         .map_err(|error| format!("{error:#}"))
 }
 
+/// Codex 拓展页「社区」分栏经桥接调用（`/extension-market/community`，payload 为 `{ action, payload }`），
+/// 与管理器同一套实现。
+pub(crate) async fn bridge_request(request: Value) -> anyhow::Result<Value> {
+    let action = request.get("action").and_then(Value::as_str).unwrap_or_default().to_string();
+    handle(&action, request.get("payload").cloned().unwrap_or(Value::Null)).await
+}
+
 async fn handle(action: &str, payload: Value) -> anyhow::Result<Value> {
     let store = CommunityStore::new(default_user_scripts_config_dir());
     let manager = crate::commands::default_user_script_manager();
@@ -67,6 +74,27 @@ async fn handle(action: &str, payload: Value) -> anyhow::Result<Value> {
             let enabled = payload.get("enabled").and_then(Value::as_bool).context("缺少参数 enabled")?;
             store.set_enabled(enabled)?;
             Ok(store.list_filtered(&endpoints, &manager, false, &curated_filter().await).await)
+        }
+        "remix" => {
+            let repo = text(&payload, "repo")?;
+            if curated_filter().await.is_blocked(repo) {
+                anyhow::bail!("{repo} 已被 Codex++ 下架，不能二创");
+            }
+            let idea = payload.get("idea").and_then(Value::as_str);
+            store.remix_repo(&endpoints, &manager, repo, idea).await
+        }
+        "remixLocal" => {
+            let id = text(&payload, "id")?.to_string();
+            let idea = payload.get("idea").and_then(Value::as_str).map(str::to_string);
+            tauri::async_runtime::spawn_blocking(move || {
+                let manager = crate::commands::default_user_script_manager();
+                store.remix_local(&manager, &id, idea.as_deref())
+            })
+            .await?
+        }
+        "takePendingLink" => {
+            let pending = codex_plus_core::extension_install_link::take_pending_extension_install()?;
+            Ok(json!({ "pending": pending }))
         }
         other => anyhow::bail!("未知操作 {other}"),
     }

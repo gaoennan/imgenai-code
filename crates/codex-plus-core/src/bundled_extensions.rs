@@ -3,16 +3,18 @@
 //! 包的文件嵌在程序里，第一次用到用户脚本管理器时写到配置目录的 `bundled_extensions/` 下（内容没变不重写），
 //! 之后和别的拓展包一样被扫描、启停、热重载。用户不能删，可以停用。
 //!
-//! 目前有五个，都是原来的内置功能整体改成的拓展，页面逻辑只用公开拓展接口：
+//! 目前有四个，都是原来的内置功能整体改成的拓展，页面逻辑只用公开拓展接口：
 //! - 「Agent 桌宠」（`agent-pet`）：图片桌宠 + 大肥鱼；Codex++ 核心只留数据服务（图片 / 音效下载、大肥鱼的余额、用量与图库）。
 //! - 「打字特效」（`typing-effects`）：纯页面功能，不用任何后端路由。
 //! - 「背景图」（`image-overlay`）：核心只留读图路由 `/image-overlay/image`（只读本拓展配置里的那张本机图片）。
-//! - 「用量状态栏」（`usage-statusline`）：缓存/上下文走 `/thread-usage-live`，
-//!   解码速度走 `/request-log/recent`，完成消息角标在进入会话时读
-//!   `/thread-usage-history`；这些路由都走拓展白名单且只读。
 //! - 「请求状态条」（`proxy-request-status`）：取数走拓展白名单里的只读路由 `/proxy-status`。
 //! - 「imgenai 账户」（`imgenai-account`）：imgenai 分发版新增。管理器页面登录 imgenai 账号、看额度、用重置卡、
 //!   开通订阅与加油包；后台内置在客户端（`imgenai_account`，不依赖 Node）调 imgenai 网站接口；声明的 `imgenai` 供应商用登录后拿到的密钥并入网关。默认启用。
+//!
+//! 已下架的官方拓展包：
+//! - 「用量状态栏」（`usage-statusline`）：社区已有更完整的替代实现，已从随包清单下架；
+//!   底层只读路由（`/thread-usage-live`、`/thread-usage-history`、`/request-log/recent`）与
+//!   `replaces: ["usage-statusline"]` 兼容校验继续保留给社区拓展使用。
 use std::path::Path;
 
 use anyhow::Context;
@@ -165,20 +167,29 @@ pub fn imgenai_account_files() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// 已下架的官方拓展包目录名：`materialize` 时如在 `<配置目录>/bundled_extensions` 发现旧残留目录则自动清理。
+pub const RETIRED_BUNDLED_DIRS: &[&str] = &[USAGE_STATUSLINE_DIR];
+
 /// 全部官方拓展包：(目录名, 包内文件)。
 pub fn packages() -> Vec<(&'static str, Vec<(&'static str, Vec<u8>)>)> {
     vec![
         (AGENT_PET_DIR, agent_pet_files()),
         (TYPING_EFFECTS_DIR, typing_effects_files()),
         (IMAGE_OVERLAY_DIR, image_overlay_files()),
-        (USAGE_STATUSLINE_DIR, usage_statusline_files()),
         (PROXY_REQUEST_STATUS_DIR, proxy_request_status_files()),
         (IMGENAI_ACCOUNT_DIR, imgenai_account_files()),
     ]
 }
 
 /// 把官方拓展包写到 `directory`（`<配置目录>/bundled_extensions`）下；内容没变的文件不重写。
+/// 同时清理已下架官方拓展包的旧残留目录。
 pub fn materialize(directory: &Path) -> anyhow::Result<()> {
+    for retired in RETIRED_BUNDLED_DIRS {
+        let stale = directory.join(retired);
+        if stale.exists() {
+            let _ = std::fs::remove_dir_all(&stale);
+        }
+    }
     for (package, files) in packages() {
         let root = directory.join(package);
         for (relative, content) in files {

@@ -1,7 +1,7 @@
 //! Codex++ 的 Claude Desktop 完整功能模式。
 //!
 //! 核心（本地兼容服务、证书、profile 切换、启动 / 停止）在 claude-local（ClaudeMom 仓库，两边共用一份）；
-//! 这里是 Codex++ 的宿主实现：设置存在 settings.json 的 `claudeDesktopLocal`，上游走 Codex++ 网关的
+//! 这里是 Codex++ 的宿主实现：设置存在 settings.json 的 `claudeDesktopLocal`，上游走 Codex++ 本地服务的
 //! `claude-desktop-local` 绑定，听写走常驻 helper，关掉完整功能模式时经网关启动 3p 模式。
 //! 对外仍是原来的 `status` / `configure` / `perform` 等函数，调用方不用改。
 
@@ -21,7 +21,7 @@ use crate::tools::ToolId;
 
 pub const AGENT_ID: &str = "claude-desktop-local";
 
-fn ensure_host() {
+pub(crate) fn ensure_host() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         claude_local::install_host(Arc::new(CodexPlusHost));
@@ -58,6 +58,102 @@ pub fn reap_stale_proxy(root: &Path) {
     claude_local::reap_stale_proxy(root);
 }
 
+/// 完整功能模式现在起不起得来上游：`None` 表示可用，否则是给人看的原因。
+/// 自动接管退出用户的 Claude 之前先问这一句，免得退了却启动不了（只读，不起网关、不写绑定）。
+pub fn upstream_problem() -> Option<String> {
+    ensure_host();
+    let config = match CodexPlusHost.load_config() {
+        Ok(config) => config,
+        Err(error) => return Some(format!("{error:#}")),
+    };
+    match CodexPlusHost.preview_upstream(&config) {
+        Ok(upstream) if upstream.ready() => None,
+        Ok(_) => Some("还没有可用的上游：先配置上游并选一个默认模型".to_string()),
+        Err(error) => Some(format!("{error:#}")),
+    }
+}
+
+/// 页面扩展（注入 Claude 页面的 js / css 包，格式与 ClaudeMom 相同，装在 Codex++ 的状态目录里）。
+/// 完整功能模式由本地服务插进页面；补丁副本在启动时由主进程 hook 注入（见 claude_localization）。
+pub use claude_local::extensions::{ExtensionInfo as PageExtensionInfo, Imported as PageExtensionImported, PageAsset};
+
+pub fn page_extensions() -> Vec<PageExtensionInfo> {
+    ensure_host();
+    claude_local::extensions::list()
+}
+
+pub fn set_page_extension_enabled(id: &str, enabled: bool) -> Result<Vec<PageExtensionInfo>> {
+    ensure_host();
+    claude_local::extensions::set_enabled(id, enabled)
+}
+
+pub fn import_page_extension(source: &Path) -> Result<PageExtensionImported> {
+    ensure_host();
+    claude_local::extensions::import(source)
+}
+
+pub fn remove_page_extension(id: &str) -> Result<String> {
+    ensure_host();
+    claude_local::extensions::remove(id)
+}
+
+pub fn open_page_extension_folder() -> Result<()> {
+    ensure_host();
+    claude_local::extensions::open_folder()
+}
+
+pub fn page_extension_assets() -> Vec<PageAsset> {
+    ensure_host();
+    claude_local::extensions::enabled_assets()
+}
+
+/// 保存一个拓展包（装在 claude-local 目录里的 codexpp.json 包）的配置。
+pub fn set_page_extension_config(id: &str, values: &serde_json::Map<String, Value>) -> Result<Vec<PageExtensionInfo>> {
+    ensure_host();
+    claude_local::extensions::set_config(id, values)
+}
+
+/// 重新生成 Claude 页面的注入计划。「万物皆拓展」里对 Claude 的开关、拓展配置、拓展包的装卸变了之后调：
+/// 完整功能模式下刷新 Claude 页面就按新的来，不用重启。
+pub fn refresh_page_plan() {
+    ensure_host();
+    claude_local::extensions::refresh_page_plan();
+}
+
+/// 补丁副本用的注入计划：页面经主进程 hook 的 binding 调后台。
+pub fn page_injection_plan() -> claude_local::extensions::PagePlan {
+    ensure_host();
+    claude_local::extensions::page_plan(claude_local::extensions::PageTransport::Binding)
+}
+
+/// 页面回报的各拓展加载结果，按脚本 key（`user:<目录名>` 或 `local:<id>`）。
+pub fn page_status() -> serde_json::Map<String, Value> {
+    ensure_host();
+    claude_local::extensions::page_status()
+}
+
+/// 补丁副本里经环境变量生效的增强：Claude Code 的 Bash 时限，以及 Codex++ 的 Claude 拓展插件。
+/// Cowork 的 Bash 时限要改主进程代码，只有副本做得到，这里不管。
+fn enhancement_env(
+    settings: &crate::settings::BackendSettings,
+    plugin: impl FnOnce() -> Result<PathBuf>,
+) -> Result<Vec<(String, String)>> {
+    let mut env: Vec<(String, String)> = settings
+        .claude_app_bash_timeout
+        .environment()
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
+    if settings.claude_app_extensions {
+        let dirs = crate::claude_localization::merged_plugin_dirs(
+            std::env::var_os("CLAUDE_CODE_PLUGIN_DIRS").as_deref(),
+            &plugin()?,
+        )?;
+        env.push(("CLAUDE_CODE_PLUGIN_DIRS".to_string(), dirs.to_string_lossy().into_owned()));
+    }
+    Ok(env)
+}
+
 struct CodexPlusHost;
 
 impl Host for CodexPlusHost {
@@ -79,9 +175,9 @@ impl Host for CodexPlusHost {
 
     /// 只读：不写绑定、不起网关。状态里报的是「交给 Claude 的那份列表」，不是网关全量。
     fn preview_upstream(&self, config: &ClaudeLocalSettings) -> Result<Upstream> {
-        let gateway = GatewayStore::default().load()?.with_extension_providers();
+        let gateway = desktop_view(GatewayStore::default().load()?.with_extension_providers());
         if available_models(&gateway).is_empty() {
-            anyhow::bail!("供应商池中还没有可用的聊天模型");
+            anyhow::bail!("共享供应商中还没有可用的聊天模型");
         }
         let binding = local_binding(&gateway, config)?;
         let port = crate::protocol_proxy::protocol_proxy_port();
@@ -92,7 +188,12 @@ impl Host for CodexPlusHost {
         let port = crate::protocol_proxy::ensure_protocol_proxy_port_available();
         crate::resident_helper::ensure_resident_helper(port)?;
         let (gateway, binding) = bind_gateway(&GatewayStore::default(), config)?;
-        Ok(upstream_for(&gateway, &binding, config, port))
+        let mut upstream = upstream_for(&gateway, &binding, config, port);
+        // 补丁副本里靠环境变量生效的两项，完整功能模式启动时也带上。
+        upstream.extra_env.extend(enhancement_env(&SettingsStore::default().load()?, || {
+            crate::extension_claude::prepare_managed_plugin()
+        })?);
+        Ok(upstream)
     }
 
     /// 与拆分前一致：可用模型、交给 Claude 的窗口、选中的模型变了才要重启（令牌、端口不算）。
@@ -100,7 +201,7 @@ impl Host for CodexPlusHost {
         let Ok(gateway) = GatewayStore::default().load() else {
             return Value::Null;
         };
-        let gateway = gateway.with_extension_providers();
+        let gateway = desktop_view(gateway.with_extension_providers());
         let models = available_models(&gateway);
         let binding = local_binding(&gateway, config).ok();
         let windows = binding
@@ -134,6 +235,16 @@ impl Host for CodexPlusHost {
         launch_three_p(source, root, config)
     }
 
+    /// 「万物皆拓展」里对 Claude 启用、声明了页面部分（`claudeDesktop.renderer` / `styles`）的拓展包。
+    fn page_packages(&self) -> Vec<claude_local::extensions::HostPagePackage> {
+        crate::user_scripts::default_user_script_manager().enabled_claude_page_packages()
+    }
+
+    /// 拓展后台由常驻 helper 托管（见 claude_page_host）：页面、Code 会话的按钮和工具用同一个后台实例。
+    fn extension_host_receipt(&self) -> Option<PathBuf> {
+        Some(crate::claude_page_host::receipt_path())
+    }
+
     fn diagnostic(&self, event: &str, detail: Value) {
         let _ = crate::diagnostic_log::append_diagnostic_log(event, detail);
     }
@@ -161,6 +272,7 @@ fn upstream_for(
         // 与启动 Claude Code 时写进 CLAUDE_CODE_MAX_CONTEXT_TOKENS 的值同源。
         default_window: context_tokens(gateway, binding, &binding.model),
         root: wiring.root.clone(),
+        api_format: String::new(),
         token: wiring.token.clone(),
         default_model: wiring.default_model.clone(),
         small_model: wiring.small_model.clone(),
@@ -170,14 +282,40 @@ fn upstream_for(
     }
 }
 
+/// 「Agent 接入」页里 Claude Desktop 那一行的绑定 id（用户看得见、能「挑选」供应商的那份）。
+const DESKTOP_AGENT_ID: &str = "claude-desktop";
+
+/// 换成 Claude Desktop 的视角：路由组按 Agent 各自一份（#2972），完整功能模式和 3p 模式都用
+/// 用户在「Agent 接入」里看见的 `claude-desktop` 那份。只读。
+fn desktop_view(gateway: GatewaySettings) -> GatewaySettings {
+    gateway.into_agent_scope(&ToolId::Unknown(DESKTOP_AGENT_ID.into()))
+}
+
+/// 用户在「Agent 接入」的 Claude Desktop 行「挑选」里取消勾选的供应商（#3158）。
+///
+/// 完整功能模式用的是另一份 `claude-desktop-local` 绑定，3p 模式每次启动也会重写模型清单；
+/// 两边都要按这份排除项来，否则用户只勾了几家，Claude 里仍列出池里全部供应商的模型。
+fn desktop_pool_exclude(gateway: &GatewaySettings) -> Vec<String> {
+    gateway
+        .binding(&ToolId::Unknown(DESKTOP_AGENT_ID.into()))
+        .map(|binding| binding.pool_exclude.clone())
+        .unwrap_or_default()
+}
+
+/// 交给 Claude 的全部聊天模型：只取用户给 Claude Desktop 勾选的供应商，每家各列 `<供应商 id>/<模型>`，
+/// 再加上这些供应商能展开的模型组。
 fn available_models(gateway: &GatewaySettings) -> Vec<String> {
+    let scope = AgentBinding {
+        pool_exclude: desktop_pool_exclude(gateway),
+        ..AgentBinding::default()
+    };
     let mut models = Vec::new();
-    for provider in gateway.providers.iter().filter(|provider| provider.enabled) {
-        for model in crate::gateway::route::chat_models(&provider.relay) {
+    for relay in crate::gateway::route::binding_pool_relays(gateway, &scope) {
+        for model in crate::gateway::route::chat_models(relay) {
             if is_internal_review_model(&model) {
                 continue;
             }
-            let model = format!("{}/{model}", provider.relay.id);
+            let model = format!("{}/{model}", relay.id);
             if !models.contains(&model) {
                 models.push(model);
             }
@@ -186,7 +324,7 @@ fn available_models(gateway: &GatewaySettings) -> Vec<String> {
     for group in gateway
         .groups
         .iter()
-        .filter(|group| !group.members.is_empty())
+        .filter(|group| crate::gateway::route::group_listed_for_binding(gateway, &scope, group))
     {
         models.push(group.model_id());
     }
@@ -294,13 +432,13 @@ fn bind_gateway(
     config: &ClaudeLocalSettings,
 ) -> Result<(GatewaySettings, AgentBinding)> {
     let (_, binding) = store.update(|gateway| {
-        let view = gateway.clone().with_extension_providers();
+        let view = desktop_view(gateway.clone().with_extension_providers());
         let binding = local_binding(&view, config)?;
         gateway.bindings.insert(AGENT_ID.into(), binding.clone());
         Ok(binding)
     })?;
     // 不走 enable_binding：它会改 Desktop 的部署模式，原版本地服务只需要网关路由。
-    Ok((store.load()?.with_extension_providers(), binding))
+    Ok((desktop_view(store.load()?.with_extension_providers()), binding))
 }
 
 /// Claude 用哪个模型：`Agent 接入` 里那份绑定选过就用它；否则退回配置里的旧值；
@@ -317,7 +455,7 @@ fn chosen_model(
     // 「Agent 接入」页里 Claude Desktop 那一行写的是 `claude-desktop` 绑定；本地模式用的是
     // `claude-desktop-local`。用户只看得见前者，所以以它为准，本地绑定自己的值退到第二位。
     let sibling = gateway
-        .binding(&ToolId::Unknown("claude-desktop".into()))
+        .binding(&ToolId::Unknown(DESKTOP_AGENT_ID.into()))
         .map(|binding| binding.model.trim().to_string())
         .unwrap_or_default();
     let bound = binding.model.trim();
@@ -341,7 +479,8 @@ fn chosen_model(
 fn local_binding(gateway: &GatewaySettings, config: &ClaudeLocalSettings) -> Result<AgentBinding> {
     let agent = ToolId::Unknown(AGENT_ID.into());
     let mut binding = gateway.binding(&agent).cloned().unwrap_or_default();
-    binding.pool_exclude.clear();
+    // 供应商范围跟「Agent 接入」的 Claude Desktop 行走，不再清空成整个池（#3158）。
+    binding.pool_exclude = desktop_pool_exclude(gateway);
     binding.extra_models = available_models(gateway);
     // 模型以「Agent 接入」里这份绑定的选择为准：那边一处选好，Codex / Claude / Grok 都按它走。
     // 配置里的 `model` 只是老版本的遗留值，绑定还没选过模型时才拿来兜底。
@@ -349,7 +488,7 @@ fn local_binding(gateway: &GatewaySettings, config: &ClaudeLocalSettings) -> Res
     let model = crate::gateway::route::binding_default_model(gateway, &binding);
     ensure!(
         !model.is_empty() && crate::gateway::route::model_is_routable(gateway, &binding, &model),
-        "请先在供应商池中添加可用模型，并为 Claude 本地模式选择模型"
+        "请先在共享供应商中添加可用模型，并为 Claude 本地模式选择模型"
     );
     binding.model = model;
     binding.enabled = true;
@@ -377,10 +516,11 @@ fn launch_three_p(source: &Path, root: &Path, config: &ClaudeLocalSettings) -> R
     let port = crate::protocol_proxy::ensure_protocol_proxy_port_available();
     crate::resident_helper::ensure_resident_helper(port)?;
     let context = crate::gateway::apply::ApplyContext::default_paths(port);
-    let agent = ToolId::Unknown("claude-desktop".into());
-    let gateway = context.gateway.load()?.with_extension_providers();
+    let agent = ToolId::Unknown(DESKTOP_AGENT_ID.into());
+    let gateway = desktop_view(context.gateway.load()?.with_extension_providers());
     let mut binding = gateway.binding(&agent).cloned().unwrap_or_default();
-    binding.pool_exclude.clear();
+    // 这就是用户在「Agent 接入」里配的那份绑定：保留它「挑选」的供应商（#3158）。
+    // 以前在这里清空 pool_exclude 再经 enable_binding 存回去，用户的勾选每启动一次就被抹掉一次。
     binding.extra_models = available_models(&gateway);
     // 与完整功能模式同一条规则：绑定里选过就用它，配置里的旧值只作兜底。
     binding.model = chosen_model(&gateway, &binding, config);
@@ -388,13 +528,13 @@ fn launch_three_p(source: &Path, root: &Path, config: &ClaudeLocalSettings) -> R
     ensure!(
         !default_model.is_empty()
             && crate::gateway::route::model_is_routable(&gateway, &binding, &default_model),
-        "请先在供应商池中添加可用模型，并为 Claude 选择模型"
+        "请先在共享供应商中添加可用模型，并为 Claude 选择模型"
     );
     binding.model = default_model;
-    let gateway = crate::gateway::apply::enable_binding(&context, &agent, binding)?;
+    let gateway = desktop_view(crate::gateway::apply::enable_binding(&context, &agent, binding)?);
     let binding = gateway
         .binding(&agent)
-        .context("Claude Desktop 网关配置缺失")?;
+        .context("Claude Desktop 本地服务配置缺失")?;
     let wiring = wiring(&gateway, binding, "claude-desktop", port);
     claude_local::private_dir(root)?;
     claude_local::private_dir(&root.join("claude-code-3p"))?;
@@ -481,6 +621,59 @@ mod tests {
         let mut gateway = GatewaySettings::default();
         gateway.providers = vec![provider("openai", "gpt-6\ncodex-auto-review")];
         assert_eq!(available_models(&gateway), vec!["openai/gpt-6"]);
+    }
+
+    #[test]
+    fn claude_models_follow_the_desktop_binding_provider_selection() {
+        // #3158：用户在「Agent 接入」的 Claude Desktop 行只勾了 relay，Claude 里不能再列出其它供应商的模型。
+        let mut gateway = GatewaySettings::default();
+        gateway.providers = vec![
+            provider("anthropic", "claude-sonnet-4-6"),
+            provider("relay", "gpt-6-astra\ngpt-6.1-sol"),
+        ];
+        gateway.groups = vec![
+            serde_json::from_value(json!({
+                "id": "only-anthropic",
+                "name": "only-anthropic",
+                "members": [{"model": "claude-sonnet-4-6"}],
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "id": "mixed",
+                "name": "mixed",
+                "members": [{"model": "gpt-6-astra"}],
+            }))
+            .unwrap(),
+        ];
+        gateway.bindings.insert(
+            "claude-desktop".into(),
+            AgentBinding {
+                model: "relay/gpt-6.1-sol".into(),
+                pool_exclude: vec!["anthropic".into()],
+                ..AgentBinding::default()
+            },
+        );
+        assert_eq!(
+            available_models(&gateway),
+            vec!["relay/gpt-6-astra", "relay/gpt-6.1-sol", "group/mixed"],
+            "排除的供应商及只靠它展开的模型组都不交给 Claude"
+        );
+
+        // 完整功能模式的合成绑定也按同一份排除项路由，排除的供应商的模型选不到。
+        let binding = local_binding(&gateway, &ClaudeLocalSettings::default()).unwrap();
+        assert_eq!(binding.pool_exclude, vec!["anthropic".to_string()]);
+        assert_eq!(binding.model, "relay/gpt-6.1-sol");
+        let (visible, _) = exposed_models(&gateway, &binding, true);
+        assert!(visible.iter().all(|model| !model.starts_with("anthropic/")));
+        assert!(!crate::gateway::route::model_is_routable(
+            &gateway,
+            &binding,
+            "anthropic/claude-sonnet-4-6"
+        ));
+
+        // 没有排除项时保持原样：池里所有打开的供应商都列出。
+        gateway.bindings.remove("claude-desktop");
+        assert_eq!(available_models(&gateway).len(), 5);
     }
 
     #[test]
@@ -741,5 +934,24 @@ mod tests {
             &Some("openai/small-model".to_string()),
         );
         assert_ne!(initial, changed_model, "「Agent 接入」换了模型也要重启代理");
+    }
+
+    /// 完整功能模式补上副本里经环境变量生效的两项：开关关着时什么都不加，也不生成插件。
+    #[test]
+    fn full_mode_carries_bash_timeout_and_claude_extensions_env() {
+        let mut settings = crate::settings::BackendSettings::default();
+        let untouched = enhancement_env(&settings, || panic!("拓展关着时不该生成插件")).unwrap();
+        assert!(untouched.is_empty());
+
+        let plugin = tempfile::tempdir().unwrap();
+        settings.claude_app_bash_timeout.enabled = true;
+        settings.claude_app_bash_timeout.default_seconds = 300;
+        settings.claude_app_bash_timeout.max_enabled = false;
+        settings.claude_app_extensions = true;
+        let env = enhancement_env(&settings, || Ok(plugin.path().to_path_buf())).unwrap();
+        assert_eq!(env[0], ("BASH_DEFAULT_TIMEOUT_MS".to_string(), "300000".to_string()));
+        assert!(!env.iter().any(|(name, _)| name == "BASH_MAX_TIMEOUT_MS"));
+        let dirs = &env.iter().find(|(name, _)| name == "CLAUDE_CODE_PLUGIN_DIRS").unwrap().1;
+        assert!(std::env::split_paths(dirs).any(|path| path == plugin.path()));
     }
 }

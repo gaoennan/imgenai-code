@@ -73,16 +73,29 @@ struct Fixture {
 }
 impl Fixture {
     fn new(profile: Value) -> Self {
+        Self::with_profiles(vec![profile])
+    }
+    fn with_profiles(profiles: Vec<Value>) -> Self {
         let guard = crate::paths::settings_path_test_guard();
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("settings.json");
         let previous = crate::paths::set_settings_path_for_tests(Some(path.clone()));
         let gateway = GatewayPathTestScope::new(temp.path());
+        let active = profiles
+            .first()
+            .and_then(|profile| profile.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("ws-test")
+            .to_string();
         std::fs::write(
             path,
-            json!({"relayProfiles":[profile],"activeRelayId":"ws-test"}).to_string(),
+            json!({"relayProfiles":profiles,"activeRelayId":active}).to_string(),
         )
         .unwrap();
+        // WS 默认关（`responsesWebsocket`）；这些用例测的是打开之后的行为。
+        let enabled: GatewaySettings =
+            serde_json::from_value(json!({"version":3,"responsesWebsocket":true,"autoModels":false})).unwrap();
+        GatewayStore::default().save(&enabled).unwrap();
         Self {
             previous,
             _gateway: gateway,
@@ -91,10 +104,15 @@ impl Fixture {
         }
     }
     fn gateway(&self, relay: Value) {
+        self.gateway_profiles(vec![relay]);
+    }
+    fn gateway_profiles(&self, relays: Vec<Value>) {
         let settings: GatewaySettings = serde_json::from_value(json!({
-            "version":3,"bindings":{"codex":{"enabled":true,"model":"ws-model","token":"local-test",
+            "version":3,"responsesWebsocket":true,"bindings":{"codex":{"enabled":true,"model":"ws-model","token":"local-test",
                 "autoReviewModel":"review-model","extraModels":["review-model"]}},
-            "providers":[{"relay":relay,"keyConcurrency":1}],"autoModels":false
+            "providers":relays.into_iter().map(|relay| json!({
+                "relay":relay,"keyConcurrency":1
+            })).collect::<Vec<_>>(),"autoModels":false
         }))
         .unwrap();
         GatewayStore::default().save(&settings).unwrap();
@@ -320,7 +338,11 @@ async fn helper_ws_dead_connection_rejects_cached_continuation_without_replay() 
     let mut continuation = create("");
     continuation["previous_response_id"] = json!("cached");
     send(&mut ws, continuation).await;
-    assert_eq!(next(&mut ws).await["status"], 400);
+    let error = next(&mut ws).await;
+    assert_eq!(error["status"], 400);
+    // 标准错误码：Codex 收到后重连并发完整上下文，不把它当失败显示（#3169）。
+    assert_eq!(error["error"]["code"], "previous_response_not_found", "{error}");
+    assert_eq!(error["error"]["param"], "previous_response_id");
     send(&mut ws, create("")).await;
     assert_eq!(next(&mut ws).await["response"]["id"], "fresh");
     ws.close(None).await.unwrap();
@@ -354,19 +376,136 @@ async fn helper_ws_http_200_is_rejected_and_never_posts_a_generation() {
                 .is_err()
         );
     });
-    let (url, task) = helper(1).await;
+    let (url, task) = helper(2).await;
     let mut ws = client(&format!("{url}/v1/responses"), &[]).await;
     send(&mut ws, create("")).await;
-    assert_eq!(next(&mut ws).await["status"], 502);
-    ws.close(None).await.unwrap();
+    // 上游不接受 WS：不让客户端按 WS 错误重试到预算耗尽（#3154），直接关连接……
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("上游拒绝 WS 后下游连接应被关闭");
+    assert!(
+        matches!(frame, Some(Ok(Message::Close(_))) | None | Some(Err(_))),
+        "{frame:?}"
+    );
     drop(ws);
+    // ……客户端重连时在握手阶段拿到 426，立即改走 HTTP。
+    assert_eq!(
+        upgrade_status(&format!("{url}/v1/responses")).await,
+        "HTTP/1.1 426 Upgrade Required"
+    );
     finish(task).await;
     finish(upstream).await;
 }
 
 #[tokio::test]
-async fn helper_ws_chat_compatibility_route_is_explicitly_rejected() {
-    if isolated("helper_ws_chat_compatibility_route_is_explicitly_rejected").await {
+async fn gateway_ws_http_fallback_waits_for_other_active_lanes_before_closing() {
+    if isolated("gateway_ws_http_fallback_waits_for_other_active_lanes_before_closing").await {
+        return;
+    }
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let native = profile(listener.local_addr().unwrap());
+    // 第二个供应商不接受 WS（握手回 404），按「供应商/模型」路由到它。
+    let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut http_only = profile(plain.local_addr().unwrap());
+    http_only["id"] = json!("ws-http-only");
+    http_only["name"] = json!("HTTP only");
+    let fixture = Fixture::new(native.clone());
+    fixture.gateway_profiles(vec![native, http_only]);
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let event = next(&mut ws).await;
+        assert_eq!(event["stream_id"], "a");
+        release_rx.await.unwrap();
+        send(&mut ws, completed("a1", "a")).await;
+        let _ = ws.next().await;
+    });
+    let plain_upstream = tokio::spawn(async move {
+        let (mut socket, _) = plain.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            bytes.push(socket.read_u8().await.unwrap());
+        }
+        socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+    });
+    let (url, task) = helper(1).await;
+    let mut ws = client(
+        &format!("{url}/gw/codex/v1/responses"),
+        &[("authorization", "Bearer local-test".into())],
+    )
+    .await;
+    let mut first = create("a");
+    first["model"] = json!("ws-test/ws-model");
+    send(&mut ws, first).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut other = create("b");
+    other["model"] = json!("ws-http-only/ws-model");
+    send(&mut ws, other).await;
+    // 还有进行中的响应：失败的流先收到错误，连接不立即关闭。
+    let error = next(&mut ws).await;
+    assert_eq!(error["stream_id"], "b", "{error}");
+    assert_eq!(error["type"], "error");
+    // 排空期间新的请求直接拒绝，不再发往上游。
+    send(&mut ws, create("c")).await;
+    let rejected = next(&mut ws).await;
+    assert_eq!(rejected["stream_id"], "c", "{rejected}");
+    assert_eq!(rejected["status"], 503);
+    release_tx.send(()).unwrap();
+    assert_eq!(next(&mut ws).await["response"]["id"], "a1");
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("进行中的响应结束后应关闭连接");
+    assert!(
+        matches!(frame, Some(Ok(Message::Close(_))) | None | Some(Err(_))),
+        "{frame:?}"
+    );
+    drop(ws);
+    finish(task).await;
+    finish(upstream).await;
+    finish(plain_upstream).await;
+}
+
+/// 升级请求直接打在本地 WS 入口上，只看握手状态行：拒绝必须发生在 101 之前。
+async fn upgrade_status(url: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // connect 只接受 host:port，URL 里的 /v1/responses 必须先去掉。
+    let authority = url
+        .trim_start_matches("ws://")
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /v1/responses HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut buffer = [0_u8; 1024];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer))
+        .await
+        .expect("升级拒绝没有在 5 秒内返回")
+        .unwrap();
+    String::from_utf8_lossy(&buffer[..read])
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test]
+async fn helper_ws_chat_only_pool_is_rejected_before_upgrade() {
+    if isolated("helper_ws_chat_only_pool_is_rejected_before_upgrade").await {
         return;
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -374,16 +513,63 @@ async fn helper_ws_chat_compatibility_route_is_explicitly_rejected() {
     relay["protocol"] = json!("chatCompletions");
     let _fixture = Fixture::new(relay);
     let (url, task) = helper(1).await;
-    let mut ws = client(&format!("{url}/v1/responses"), &[]).await;
-    send(&mut ws, create("")).await;
-    assert_eq!(next(&mut ws).await["status"], 400);
+    assert_eq!(
+        upgrade_status(&format!("{url}/v1/responses")).await,
+        "HTTP/1.1 426 Upgrade Required"
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await
             .is_err()
     );
-    ws.close(None).await.unwrap();
-    drop(ws);
+    finish(task).await;
+}
+
+#[tokio::test]
+async fn mixed_protocol_pool_is_rejected_before_upgrade() {
+    if isolated("mixed_protocol_pool_is_rejected_before_upgrade").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut chat = profile(listener.local_addr().unwrap());
+    chat["id"] = json!("ws-chat");
+    chat["protocol"] = json!("chatCompletions");
+    let _fixture = Fixture::with_profiles(vec![profile(listener.local_addr().unwrap()), chat]);
+    let (url, task) = helper(1).await;
+    assert_eq!(
+        upgrade_status(&format!("{url}/v1/responses")).await,
+        "HTTP/1.1 426 Upgrade Required"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    finish(task).await;
+}
+
+#[tokio::test]
+async fn mixed_gateway_protocol_pool_is_rejected_before_upgrade() {
+    if isolated("mixed_gateway_protocol_pool_is_rejected_before_upgrade").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let native = profile(listener.local_addr().unwrap());
+    let mut chat = profile(listener.local_addr().unwrap());
+    chat["id"] = json!("ws-gateway-chat");
+    chat["protocol"] = json!("chatCompletions");
+    let fixture = Fixture::new(native.clone());
+    fixture.gateway_profiles(vec![native, chat]);
+    let (url, task) = helper(1).await;
+    assert_eq!(
+        upgrade_status(&format!("{url}/v1/responses")).await,
+        "HTTP/1.1 426 Upgrade Required"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
     finish(task).await;
 }
 
@@ -550,20 +736,19 @@ async fn gateway_ws_cached_response_keeps_its_key_when_another_key_is_available(
         None,
     )
     .unwrap();
-    let key = plan
+    let candidate = plan
         .candidates
         .iter()
         .find(|candidate| candidate.key.key_id == "ws-affinity-a")
-        .unwrap()
-        .key
-        .clone();
+        .unwrap();
+    let (key, upstream_model) = (candidate.key.clone(), candidate.upstream_model.clone());
     let mut response = create("");
     response["previous_response_id"] = json!("pinned");
     // 路由提前保留冷却中的原 Key，不把可用的 B 当成续接候选。
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("retry-after", "1".parse().unwrap());
     let class = crate::gateway::key_pool::classify_failure(429, &headers, b"rate limited");
-    crate::gateway::key_pool::record_failure(&key, &class, std::time::Instant::now());
+    crate::gateway::key_pool::record_failure(&key, &upstream_model, &class, std::time::Instant::now());
     send(&mut ws, response).await;
     assert_eq!(next(&mut ws).await["response"]["id"], "pinned-next");
     ws.close(None).await.unwrap();
@@ -899,6 +1084,58 @@ fn websocket_error_without_http_status_preserves_failure_classification() {
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn helper_ws_is_off_by_default_and_upgrade_gets_426() {
+    if isolated("helper_ws_is_off_by_default_and_upgrade_gets_426").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    // 没打开 `responsesWebsocket`（旧配置、新装）：握手阶段回 426，Codex 走 HTTP，与 2.6 一致。
+    let gateway: GatewaySettings =
+        serde_json::from_value(json!({"version":3,"autoModels":false})).unwrap();
+    assert!(!gateway.responses_websocket);
+    GatewayStore::default().save(&gateway).unwrap();
+    let (url, task) = helper(1).await;
+    assert_eq!(
+        upgrade_status(&format!("{url}/v1/responses")).await,
+        "HTTP/1.1 426 Upgrade Required"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "关着时不应连上游"
+    );
+    finish(task).await;
+}
+
+#[tokio::test]
+async fn helper_ws_unknown_previous_response_asks_for_full_context_without_upstream() {
+    if isolated("helper_ws_unknown_previous_response_asks_for_full_context_without_upstream").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let (url, task) = helper(1).await;
+    let mut ws = client(&format!("{url}/v1/responses"), &[]).await;
+    let mut continuation = create("");
+    continuation["previous_response_id"] = json!("resp_from_another_connection");
+    continuation["input"] = json!([{"type":"function_call_output","call_id":"call_1","output":"ok"}]);
+    send(&mut ws, continuation).await;
+    let error = next(&mut ws).await;
+    assert_eq!(error["error"]["code"], "previous_response_not_found", "{error}");
+    // 没见过的续接不发给任何上游：那边没有前文，只带增量会丢上下文。
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
 }
 
 mod lifecycle;

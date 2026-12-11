@@ -110,7 +110,7 @@ fn collect_stderr_tail(sink: &Arc<Mutex<VecDeque<String>>>) -> String {
 }
 
 /// 留空或托管路径失效时，Windows 选用桌面版维护的标准 CLI，
-/// 其余平台沿用 PATH 里的 codex（macOS 桌面版内置路径本来就可执行）。
+/// macOS 优先复用桌面版的 CLI，找不到时再使用 PATH。
 fn resolve_startup_executable(configured: &str) -> String {
     #[cfg(windows)]
     {
@@ -124,25 +124,27 @@ fn resolve_startup_executable(configured: &str) -> String {
         if !configured.is_empty() {
             return configured.to_string();
         }
-        // macOS 没填路径时先用桌面版自带的 CLI（与桌面版同一版本、同一签名），再退回 PATH 里的 `codex`。
-        // PATH 里常是很久以前 npm 装的旧版：版本落后 app-server 协议，还可能被系统直接杀掉（启动即 SIGKILL，
-        // 包装脚本一直等，表现为「初始化 Codex app-server 失败」）。
         #[cfg(target_os = "macos")]
-        if let Some(bundled) = macos_desktop_codex_cli(Path::new("/Applications")) {
-            return bundled;
+        {
+            let settings = crate::settings::SettingsStore::default().load().ok();
+            let app_dir = crate::app_paths::resolve_codex_app_dir_with_saved(
+                None,
+                settings.as_ref().map(|settings| settings.codex_app_path.as_str()),
+            );
+            return macos_startup_executable(app_dir.as_deref());
         }
+        #[cfg(not(target_os = "macos"))]
         "codex".to_string()
     }
 }
 
-/// 桌面版（ChatGPT.app / Codex.app）自带的 Codex CLI，找不到返回 None。`applications` 便于测试替换。
 #[cfg(target_os = "macos")]
-fn macos_desktop_codex_cli(applications: &Path) -> Option<String> {
-    ["ChatGPT.app", "Codex.app"]
-        .iter()
-        .map(|app| applications.join(app).join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"))
-        .find(|candidate| candidate.is_file())
-        .map(|candidate| candidate.to_string_lossy().into_owned())
+fn macos_startup_executable(app_dir: Option<&Path>) -> String {
+    app_dir
+        .and_then(crate::app_paths::find_bundled_codex_cli)
+        .filter(|path| validate_codex_executable(&path.to_string_lossy()).is_ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "codex".to_string())
 }
 
 #[cfg(windows)]
@@ -2370,7 +2372,10 @@ mod tests {
             resolve_startup_executable("C:/x/codex.exe"),
             "C:/x/codex.exe"
         );
+        #[cfg(not(target_os = "macos"))]
         let fallback = resolve_startup_executable("");
+        #[cfg(target_os = "macos")]
+        let fallback = macos_startup_executable(None);
         assert!(
             fallback == "codex"
                 || fallback.to_ascii_lowercase().ends_with("codex.exe")
@@ -2379,19 +2384,20 @@ mod tests {
         );
     }
 
-    /// macOS 留空时先用桌面版自带的 CLI（ChatGPT.app 优先，其次 Codex.app），都没有才退回 PATH。
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_prefers_desktop_bundled_cli() {
+    fn macos_weixin_uses_an_executable_bundled_cli() {
+        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
-        assert_eq!(macos_desktop_codex_cli(temp.path()), None, "没装桌面版");
-        let cli = |app: &str| temp.path().join(app).join("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
-        std::fs::create_dir_all(cli("Codex.app").parent().unwrap()).unwrap();
-        std::fs::write(cli("Codex.app"), b"").unwrap();
-        assert_eq!(macos_desktop_codex_cli(temp.path()).as_deref(), Some(cli("Codex.app").to_str().unwrap()));
-        std::fs::create_dir_all(cli("ChatGPT.app").parent().unwrap()).unwrap();
-        std::fs::write(cli("ChatGPT.app"), b"").unwrap();
-        assert_eq!(macos_desktop_codex_cli(temp.path()).as_deref(), Some(cli("ChatGPT.app").to_str().unwrap()), "ChatGPT.app 优先");
+        let app = temp.path().join("ChatGPT.app");
+        for suffix in ["codex", "codex-cli/bin/codex"] {
+            let cli = app.join("Contents/Resources").join(suffix);
+            std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            std::fs::write(&cli, "fixture").unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(macos_startup_executable(Some(&app)), cli.to_string_lossy());
+        }
+        assert_eq!(resolve_startup_executable("my-cli"), "my-cli");
     }
 
     #[test]

@@ -383,6 +383,16 @@ pub fn delete_current_user_key(subkey: &str) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn enumerate_processes() -> Vec<WindowsProcessInfo> {
+    enumerate_processes_matching(|_| true)
+}
+
+/// 枚举 Windows 进程，但只对进程文件名命中 `match_exe` 的条目调用 `OpenProcess` /
+/// `QueryFullProcessImageNameW`（#3623：高频检查单个应用是否在跑时，避免扫全系统 200+ 进程路径）。
+#[cfg(windows)]
+pub fn enumerate_processes_matching<F>(match_exe: F) -> Vec<WindowsProcessInfo>
+where
+    F: Fn(&str) -> bool,
+{
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return Vec::new();
     };
@@ -399,13 +409,16 @@ pub fn enumerate_processes() -> Vec<WindowsProcessInfo> {
         return Vec::new();
     }
     loop {
-        let process_id = entry.th32ProcessID;
-        processes.push(WindowsProcessInfo {
-            process_id,
-            parent_process_id: entry.th32ParentProcessID,
-            exe_file: nul_terminated_wide_to_string(&entry.szExeFile),
-            executable_path: query_process_image_path(process_id),
-        });
+        let exe_file = nul_terminated_wide_to_string(&entry.szExeFile);
+        if match_exe(&exe_file) {
+            let process_id = entry.th32ProcessID;
+            processes.push(WindowsProcessInfo {
+                process_id,
+                parent_process_id: entry.th32ParentProcessID,
+                exe_file,
+                executable_path: query_process_image_path(process_id),
+            });
+        }
         if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
             break;
         }
@@ -1684,6 +1697,23 @@ pub fn activate_process_window(process_id: u32) -> bool {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else if !IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(hwnd).as_bool()
+    }
+}
+
+/// 只唤起该进程已经显示（含最小化）的窗口，绝不把隐藏窗口翻出来。
+/// 给管理器二次启动用：Win32 直接 ShowWindow 隐藏的 Tauri 窗口会绕过 tao 的可见标记，
+/// 轻量模式下主窗口已销毁时还会翻出仅剩的、隐藏着的托盘快捷面板，且之后 hide() 不生效（issue #3223）。
+/// 主窗口隐藏或已销毁时返回 false，交给 window-activation 请求文件由主进程用 tauri 显示。
+#[cfg(windows)]
+pub fn activate_visible_process_window(process_id: u32) -> bool {
+    let Some(hwnd) = visible_window_for_process(process_id) else {
+        return false;
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         SetForegroundWindow(hwnd).as_bool()
     }

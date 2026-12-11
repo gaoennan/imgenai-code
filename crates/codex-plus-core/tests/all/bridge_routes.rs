@@ -36,6 +36,7 @@ async fn bridge_routes_cover_all_current_paths() {
         ("/settings/set", json!({"providerSyncEnabled": true})),
         ("/settings/catalog", json!({})),
         ("/settings/public", json!({})),
+        ("/provider-prices/public", json!({})),
         ("/model-catalog/public", json!({})),
         ("/user-scripts/list", json!({})),
         ("/user-scripts/set-enabled", json!({"enabled": false})),
@@ -74,6 +75,9 @@ async fn bridge_routes_cover_all_current_paths() {
             "/script-market/install",
             json!({"id": "codex-relay-balance"}),
         ),
+        ("/script-market/package/prepare", json!({"id": "request-toasts"})),
+        ("/script-market/package/install", json!({"token": "t1", "enable": true})),
+        ("/script-market/package/discard", json!({"token": "t1"})),
         ("/stepwise/settings", json!({})),
         (
             "/stepwise/generate",
@@ -85,6 +89,8 @@ async fn bridge_routes_cover_all_current_paths() {
             json!({"session_id": "s1", "title": "First", "host_id": "local"}),
         ),
         ("/undo", json!({"undo_token": "undo-1"})),
+        ("/session-index/repair", json!({})),
+        ("/session-index/report", json!({})),
         (
             "/export-markdown",
             json!({"session_id": "s1", "title": "First"}),
@@ -165,6 +171,52 @@ async fn reload_route_reports_unconfirmed_result() {
     codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests(None);
     assert_eq!(result["status"], "unknown");
     assert!(result["message"].as_str().unwrap().contains("尚未确认"));
+}
+
+#[tokio::test]
+async fn provider_prices_public_route_reads_only_projected_gateway_prices() {
+    let _state = crate::common::IsolatedTestState::new();
+    let settings = Arc::new(FakeSettings::default());
+    let path = settings.gateway_store().path;
+    let ctx = BridgeContext::new(settings, Arc::new(FakeRuntime::default()), Arc::new(FakeData));
+    assert_eq!(
+        handle_bridge_request(ctx.clone(), "/provider-prices/public", json!({})).await,
+        json!({"providers": []})
+    );
+    assert!(!path.exists());
+
+    let fixture = json!({
+        "version": 4,
+        "providers": [
+            {
+                "enabled": false,
+                "relay": {"id":"stable-id","name":"Supplier","apiKey":"SECRET_KEY",
+                    "baseUrl":"https://SECRET_HOST","authContents":"SECRET_AUTH"},
+                "proxy":"SECRET_PROXY",
+                "futurePrivate":"SECRET_EXTRA",
+                "price":{"currency":"USD","input":1.0,"cachedInput":0.0,"output":3.0},
+                "modelPrices":{"Model[1M]":{"currency":"CNY","input":2.0,"cachedInput":0.1,"output":4.0}}
+            },
+            {"relay":{"id":"no-price","name":"No price"}}
+        ]
+    }).to_string();
+    std::fs::write(&path, &fixture).unwrap();
+    let result = handle_bridge_request(ctx.clone(), "/provider-prices/public", json!({"ignored": true})).await;
+    assert_eq!(result, json!({"providers": [
+        {"id":"stable-id","name":"Supplier",
+            "price":{"currency":"USD","input":1.0,"cachedInput":0.0,"output":3.0},
+            "modelPrices":{"Model[1M]":{"currency":"CNY","input":2.0,"cachedInput":0.1,"output":4.0}}},
+        {"id":"no-price","name":"No price","price":null,"modelPrices":{}}
+    ]}));
+    assert!(!result.to_string().contains("SECRET"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), fixture, "只读接口不能修改网关配置");
+
+    std::fs::write(&path, "{\"secret\":\"SECRET_CORRUPT\"").unwrap();
+    let failed = handle_bridge_request(ctx, "/provider-prices/public", json!({})).await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["message"], "无法读取供应商配置价");
+    assert!(!failed.to_string().contains("SECRET"));
+    assert!(!failed.to_string().contains("gateway.json"));
 }
 
 #[tokio::test]
@@ -1858,6 +1910,9 @@ impl BridgeSettingsService for FakeSettings {
     fn codex_home_dir(&self) -> std::path::PathBuf {
         self.agent_pet_cache.path().join("codex")
     }
+    fn gateway_store(&self) -> codex_plus_core::gateway::store::GatewayStore {
+        codex_plus_core::gateway::store::GatewayStore::at(self.agent_pet_cache.path().join("gateway.json"))
+    }
     fn agent_pet_cache_dir(&self) -> std::path::PathBuf {
         self.agent_pet_cache.path().join("agent-pet-cache")
     }
@@ -2281,4 +2336,47 @@ async fn retired_remote_routes_are_unavailable() {
             "{path}: {result}"
         );
     }
+}
+
+/// 管理器登记的宿主路由（Codex 拓展页的社区 / 我发布的 / dsh 插件）：登记后按路径分发，错误转成 failed；
+/// 没登记的路径仍是未知路径。
+#[tokio::test]
+async fn host_routes_dispatch_registered_handlers_and_map_errors() {
+    use codex_plus_core::routes::{HostRouteHandler, register_host_route};
+    let ctx = test_context();
+    let unregistered = handle_bridge_request(ctx.clone(), "/extension-market/test-host-missing", json!({})).await;
+    assert_eq!(unregistered["message"], "Unknown bridge path");
+
+    let echo: HostRouteHandler = Arc::new(|payload| Box::pin(async move { Ok(json!({ "status": "ok", "echo": payload })) }));
+    register_host_route("/extension-market/test-host-echo", echo);
+    let ok = handle_bridge_request(ctx.clone(), "/extension-market/test-host-echo", json!({ "action": "list" })).await;
+    assert_eq!(ok["echo"]["action"], "list");
+
+    let failing: HostRouteHandler = Arc::new(|_| Box::pin(async { anyhow::bail!("gh 未登录") }));
+    register_host_route("/extension-market/test-host-failing", failing);
+    let failed = handle_bridge_request(ctx, "/extension-market/test-host-failing", json!({})).await;
+    assert_eq!(failed["status"], "failed");
+    assert!(failed["message"].as_str().unwrap_or_default().contains("gh 未登录"));
+}
+
+/// Codex 里「微信连接」页的路由：连接本体在管理器进程里，由管理器登记宿主路由；
+/// 没登记（bridge 不在管理器进程里）时照实提示「管理器未运行」，而不是「未知路径」。登记后照常分发。
+#[tokio::test]
+async fn weixin_connect_route_needs_the_manager_host_route() {
+    use codex_plus_core::connect::page::BRIDGE_ROUTE;
+    use codex_plus_core::routes::{HostRouteHandler, register_host_route};
+    let ctx = test_context();
+    let missing = handle_bridge_request(ctx.clone(), BRIDGE_ROUTE, json!({ "action": "state" })).await;
+    assert_eq!(missing["status"], "failed");
+    assert!(
+        missing["message"].as_str().unwrap_or_default().contains("Codex++ 管理器未运行"),
+        "{missing}"
+    );
+
+    let echo: HostRouteHandler = Arc::new(|payload| Box::pin(async move { Ok(json!({ "status": "ok", "echo": payload })) }));
+    register_host_route(BRIDGE_ROUTE, echo);
+    let ok = handle_bridge_request(ctx, BRIDGE_ROUTE, json!({ "action": "save", "settings": { "weixinConnectSandbox": "read-only" } })).await;
+    assert_eq!(ok["status"], "ok");
+    assert_eq!(ok["echo"]["action"], "save");
+    assert_eq!(ok["echo"]["settings"]["weixinConnectSandbox"], "read-only");
 }

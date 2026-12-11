@@ -73,6 +73,8 @@ pub struct RelayProfile {
     pub relay_mode: RelayMode,
     #[serde(rename = "officialMixApiKey", default)]
     pub official_mix_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_mixed_api: Option<InactiveMixedApi>,
     /// 供应商引用的网关/账号凭证；留空时沿用供应商自己的 auth 快照。
     #[serde(rename = "officialAccountRef", default, skip_serializing_if = "String::is_empty")]
     pub official_account_ref: String,
@@ -99,7 +101,8 @@ pub struct RelayProfile {
     #[serde(
         rename = "modelWindows",
         default,
-        skip_serializing_if = "String::is_empty"
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_json_text"
     )]
     pub model_windows: String,
     /// 每模型自动压缩百分比（JSON map: slug -> 百分比字符串，如 "90" 或 "90%"）。
@@ -107,17 +110,24 @@ pub struct RelayProfile {
     #[serde(
         rename = "modelAutoCompact",
         default,
-        skip_serializing_if = "String::is_empty"
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_json_text"
     )]
     pub model_auto_compact: String,
     /// 每模型元数据覆盖（JSON map: slug -> 字段覆盖）。
     #[serde(
         rename = "modelMetadata",
         default,
-        skip_serializing_if = "String::is_empty"
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_json_text"
     )]
     pub model_metadata: String,
-    #[serde(rename = "modelVlm", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "modelVlm",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_json_text"
+    )]
     pub model_vlm: String,
     #[serde(
         rename = "vlmApiKey",
@@ -129,6 +139,10 @@ pub struct RelayProfile {
     pub vlm_model: String,
     #[serde(rename = "vlmBaseUrl", default)]
     pub vlm_base_url: String,
+    /// 大图压缩开关：开启后，超过阈值（256KB）的 base64 图片会缩放并转 JPEG 再发往上游，
+    /// 避免撑爆上游请求体上限（413）。默认关闭，行为与旧版一致。
+    #[serde(rename = "imageCompress", default)]
+    pub image_compress: bool,
     #[serde(
         rename = "userAgent",
         default,
@@ -186,6 +200,11 @@ pub struct RelayProfile {
     /// OpenAI 扩展字段，只会返回泛化的 invalid_request（#2870）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub strip_responses_image_detail: bool,
+    /// 转发前移除 Responses 顶层 `include` 里的 `output.encrypted_content`。
+    /// 部分严格上游只接受 `reasoning.encrypted_content`，带上该项会整单 400。
+    /// 默认关闭；Kimi 等已知上游仍由自动识别处理。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strip_responses_output_encrypted_content: bool,
     /// 不向该上游发送 `tool_search` 托管工具：部分第三方 Responses 上游不认识
     /// 它，供应商测试能过但实际聊天整单 400（#2868 / #2871）。Kimi 官方自动处理。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -244,7 +263,41 @@ pub struct RelayProfile {
     /// 网关与直连模式的供应商 id 各自独立，按 id 查会误用同名直连供应商的代理。
     #[serde(skip)]
     pub gateway_proxy: Option<String>,
+    /// 同一家供应商登录的其余账号（网关轮着用它们的额度）。第一个账号仍是 `auth_contents` 本身，
+    /// 只有一个账号时这里为空，和以前完全一样。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<RelayAccount>,
+    /// 按模型覆盖上游协议（#3410）：同一供应商内混用 Chat Completions / Responses / Anthropic / Gemini，
+    /// 键是上游模型名（不带 `[1M]` 窗口后缀，大小写不敏感）；未命中时回退供应商默认 `protocol`。
+    #[serde(
+        rename = "modelProtocols",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub model_protocols: BTreeMap<String, RelayProtocol>,
+    /// 仅用于直连模式（不自动以引用同步进共享供应商池，避免与池中原条目重复或联动删除，#3377）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_only: bool,
+    /// 运行时标记：这份 relay 是 `accounts` 里哪个账号的视图（`auth_contents` 已换成它的）。
+    /// 空串是第一个账号 / 供应商本身。只在内存里，不落盘。
+    #[serde(skip)]
+    pub account_id: String,
 }
+
+/// 供应商里的又一个登录账号，见 [`RelayProfile::accounts`]。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayAccount {
+    pub id: String,
+    /// 显示用的名字（套餐 · 邮箱 / 用户名），和单独登录时供应商的名字一样。
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub auth_contents: String,
+}
+
+/// 凭据引用里供应商 id 与账号 id 的分隔符：`<供应商 id>~<账号 id>`。也用在订阅的本地地址里，要 URL 安全。
+pub const ACCOUNT_REF_SEPARATOR: char = '~';
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -332,7 +385,7 @@ impl RelaySessionProvider {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AggregateRelayProfile {
     pub id: String,
@@ -368,6 +421,34 @@ pub struct AggregateRelayProfile {
     /// 空串表示未设置，保持原有行为。
     #[serde(rename = "autoReviewRelayId", default, skip_serializing_if = "String::is_empty")]
     pub auto_review_relay_id: String,
+    /// 记忆成员（#3539）：单独指定一个聚合成员处理 Codex 后台记忆提取与整合。
+    /// 指定后由 Codex++ 写入 `[memories]` 的 `extract_model` / `consolidation_model`
+    /// 并在本地代理中固定路由给该成员；不可用时直接报错，不静默回落给其他成员。
+    #[serde(rename = "memoryRelayId", default, skip_serializing_if = "String::is_empty")]
+    pub memory_relay_id: String,
+    /// 记忆提取阶段（`[memories].extract_model`）在记忆成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "memoryExtractModel", default, skip_serializing_if = "String::is_empty")]
+    pub memory_extract_model: String,
+    /// 记忆整合阶段（`[memories].consolidation_model`）在记忆成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "memoryConsolidationModel", default, skip_serializing_if = "String::is_empty")]
+    pub memory_consolidation_model: String,
+    /// 命名成员（#3560）：单独指定一个聚合成员处理 Codex 的自动命名 / 重新命名请求。
+    /// 只接管 Codex 自己发起的起名请求，普通对话照常路由；不可用时直接报错，不静默回落给其他成员。
+    /// 空串表示未设置，保持原有行为。
+    #[serde(rename = "titleRelayId", default, skip_serializing_if = "String::is_empty")]
+    pub title_relay_id: String,
+    /// 命名请求在命名成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "titleModel", default, skip_serializing_if = "String::is_empty")]
+    pub title_model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InactiveMixedApi {
+    pub config_contents: String,
+    pub upstream_base_url: String,
+    #[serde(default)]
+    pub model_routes: Vec<RelayModelRoute>,
 }
 
 impl Default for RelayProfile {
@@ -384,6 +465,7 @@ impl Default for RelayProfile {
             protocol: RelayProtocol::Responses,
             relay_mode: RelayMode::Official,
             official_mix_api_key: false,
+            inactive_mixed_api: None,
             official_account_ref: String::new(),
             no_auth: false,
             hide_official_usage_alert: false,
@@ -402,6 +484,7 @@ impl Default for RelayProfile {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
+            image_compress: false,
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -414,6 +497,7 @@ impl Default for RelayProfile {
             strict_responses_reasoning: false,
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
+            strip_responses_output_encrypted_content: false,
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),
@@ -424,11 +508,119 @@ impl Default for RelayProfile {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            accounts: Vec::new(),
+            model_protocols: BTreeMap::new(),
+            direct_only: false,
+            account_id: String::new(),
         }
     }
 }
 
 impl RelayProfile {
+    /// 按模型解析实际使用的上游协议（#3410）：
+    /// 1. 优先命中 `model_protocols` 中的显式覆盖（忽略 `[1M]` 等窗口后缀与大小写）；
+    /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的模型自动走 `RelayProtocol::Responses`；
+    /// 3. 其余回退供应商级默认 `self.protocol`。
+    pub fn protocol_for_model(&self, model: &str) -> RelayProtocol {
+        let normalized = model
+            .trim()
+            .split('[')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !normalized.is_empty() {
+            if let Some((_, proto)) = self.model_protocols.iter().find(|(key, _)| {
+                key.trim()
+                    .split('[')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case(&normalized)
+            }) {
+                return *proto;
+            }
+            // GitHub Copilot 订阅中以下模型仅开放 `/responses` 端点，走 `/chat/completions` 会报 unsupported_api_for_model。
+            if crate::gateway::accounts::relay_account_kind(self).as_deref() == Some("copilot")
+                && matches!(
+                    normalized.as_str(),
+                    "gpt-6-sol"
+                        | "gpt-6.1-sol"
+                        | "gpt-6.1-terra"
+                        | "gpt-6-astra"
+                        | "gpt-6.2-astra"
+                        | "grok-4.7"
+                )
+            {
+                return RelayProtocol::Responses;
+            }
+        }
+        self.protocol
+    }
+
+    /// 凭据引用：供应商本身 / 第一个账号是 `id`，其余账号是 `id~账号 id`。
+    pub fn credential_ref(&self) -> String {
+        if self.account_id.is_empty() {
+            self.id.clone()
+        } else {
+            format!("{}{ACCOUNT_REF_SEPARATOR}{}", self.id, self.account_id)
+        }
+    }
+
+    /// 某个账号的视图：`auth_contents` 换成它的，`account_id` 标上。空 id 是供应商本身（第一个账号）。
+    /// 视图里不带 `accounts`，免得被当成又一家多账号供应商展开。
+    pub fn account_view(&self, account_id: &str) -> Option<RelayProfile> {
+        let mut view = self.clone();
+        view.accounts = Vec::new();
+        if account_id.is_empty() {
+            view.account_id = String::new();
+            return Some(view);
+        }
+        let account = self.accounts.iter().find(|account| account.id == account_id)?;
+        view.auth_contents = account.auth_contents.clone();
+        view.account_id = account.id.clone();
+        // 登录型账号的 token 在 `auth_contents` 里，`api_key` 在请求前由凭据现推，不能沿用第一个账号的。
+        view.api_key = String::new();
+        Some(view)
+    }
+
+    /// 全部账号的视图：第一个账号在前，其余按添加顺序。没有其余账号时只有自己。
+    pub fn credential_views(&self) -> Vec<RelayProfile> {
+        if !self.account_id.is_empty() || self.accounts.is_empty() {
+            return vec![self.clone()];
+        }
+        std::iter::once(String::new())
+            .chain(self.accounts.iter().map(|account| account.id.clone()))
+            .filter_map(|id| self.account_view(&id))
+            .collect()
+    }
+
+    /// 某个账号的登录凭据（空 id 是第一个账号）。
+    pub fn account_auth(&self, account_id: &str) -> Option<&str> {
+        if account_id.is_empty() {
+            return Some(&self.auth_contents);
+        }
+        self.accounts
+            .iter()
+            .find(|account| account.id == account_id)
+            .map(|account| account.auth_contents.as_str())
+    }
+
+    /// 改某个账号的登录凭据；找不到这个账号返回 false。
+    pub fn set_account_auth(&mut self, account_id: &str, auth_contents: String) -> bool {
+        if account_id.is_empty() {
+            self.auth_contents = auth_contents;
+            return true;
+        }
+        match self.accounts.iter_mut().find(|account| account.id == account_id) {
+            Some(account) => {
+                account.auth_contents = auth_contents;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn selected_api_key(&self) -> Option<&RelayApiKey> {
         self.api_keys.iter().find(|entry| entry.id == self.active_api_key_id)
             .or_else(|| self.api_keys.first())
@@ -477,6 +669,23 @@ impl RelayProfile {
     pub fn strips_responses_image_detail(&self) -> bool {
         self.strip_responses_image_detail
             && self.protocol == RelayProtocol::Responses
+            && self.relay_mode != RelayMode::Aggregate
+            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+    }
+
+    /// 是否在转发前移除 Responses 顶层 `include` 里的
+    /// `output.encrypted_content`；只对经本地代理转发的第三方 Responses 上游生效。
+    pub fn strips_responses_output_encrypted_content(&self) -> bool {
+        self.strip_responses_output_encrypted_content
+            && self.protocol == RelayProtocol::Responses
+            && self.relay_mode != RelayMode::Aggregate
+            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+    }
+
+    /// 是否在转发前压缩过大的 base64 图片；只对经本地代理转发的第三方上游生效
+    /// （官方登录、聚合模式不在此处理）。压缩在图片处理为 send-as-is 时进行。
+    pub fn compresses_large_images(&self) -> bool {
+        self.image_compress
             && self.relay_mode != RelayMode::Aggregate
             && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
     }
@@ -534,7 +743,9 @@ impl RelayProfile {
     pub fn requires_protocol_proxy_conversion(&self) -> bool {
         matches!(
             self.protocol,
-            RelayProtocol::ChatCompletions | RelayProtocol::AnthropicMessages
+            RelayProtocol::ChatCompletions
+                | RelayProtocol::AnthropicMessages
+                | RelayProtocol::Gemini
         )
     }
 
@@ -592,6 +803,8 @@ pub enum RelayProtocol {
     ChatCompletions,
     /// Anthropic Messages（`/v1/messages`）：由本地协议代理转成 Responses 供 Codex 使用。
     AnthropicMessages,
+    /// Google Gemini（`/v1beta/models/{model}:streamGenerateContent`）：由本地协议代理转成 Responses。
+    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -737,6 +950,17 @@ pub enum DictationProvider {
     SenseVoice,
 }
 
+/// 「工作位置：WSL」配置同步（#3235）：把 Windows 侧 CODEX_HOME 的模型、供应商、插件与 hooks
+/// 配置同步一份到 WSL 侧 CODEX_HOME。默认关闭，只在 Windows 上起作用，见 [`crate::wsl_sync`]。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CodexWslSyncSettings {
+    pub enabled: bool,
+    /// 目标发行版；空串表示 WSL 默认发行版。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub distro: String,
+}
+
 /// 独立的听写服务配置；不复用编码供应商的密钥。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -800,6 +1024,7 @@ pub const AGENT_PET_KIND_WHALE_WIDGET: &str = "whaleWidget";
 /// 旧版「Codex 用量挂件」开关；已并入 `agentPet`（类型选大肥鱼），只在迁移时读取，保存时不再写出。
 /// 余额相关的 `codexAppWhaleBalance*` 仍是大肥鱼的配置，照常保留。
 const LEGACY_PET_WIDGET_KEY: &str = "codexAppWhaleWidgetEnabled";
+const USAGE_DETAIL_CONSENT_KEY: &str = "usageExecutionDetailEnabled";
 const LEGACY_PET_WIDGET_KEYS: [&str; 1] = [LEGACY_PET_WIDGET_KEY];
 
 /// Agent 桌宠设置。反序列化是宽松的：任一字段类型不对只回落该字段默认值，
@@ -1122,6 +1347,18 @@ pub struct BackendSettings {
     /// 打开后启动前把容器挪走、项目留在顶层，切回官方登录时再放回。默认关闭。
     #[serde(rename = "keepProjectsWithoutAccount", default)]
     pub keep_projects_without_account: bool,
+    /// 纯 API Key 下解锁 ChatGPT 登录专属入口（代码审查、图像、资料库等）：启动时在
+    /// `https://localhost:8000` 起本地 ChatGPT 兼容服务，并改写 `~/.codex` 的配置和登录，
+    /// 关闭时还原。默认关闭。
+    #[serde(rename = "chatgptCompatEnabled", default)]
+    pub chatgpt_compat_enabled: bool,
+    /// 上面那个本地账号显示的名字、用户名、邮箱。留空用默认值（Local / local / local@codexplus.invalid）。
+    #[serde(rename = "chatgptCompatName", default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_compat_name: String,
+    #[serde(rename = "chatgptCompatUsername", default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_compat_username: String,
+    #[serde(rename = "chatgptCompatEmail", default, skip_serializing_if = "String::is_empty")]
+    pub chatgpt_compat_email: String,
     /// 流式请求等上游响应头的上限（秒）。默认 120；首字时间经常超过 120s 的上游
     /// （长推理模型、慢中转，#3130）可在 settings.json 调大，上限 3600，写小不生效。
     #[serde(rename = "upstreamStreamHeaderTimeoutSecs", default)]
@@ -1143,6 +1380,9 @@ pub struct BackendSettings {
     pub relay_profiles_enabled: bool,
     #[serde(rename = "enhancementsEnabled", default = "default_true")]
     pub enhancements_enabled: bool,
+    /// 管理器界面语言偏好（"zh" / "en" / "" 跟随宿主）；同步给 Codex 注入页使用。
+    #[serde(rename = "uiLanguage", default, skip_serializing_if = "String::is_empty")]
+    pub ui_language: String,
     /// 管理器启动时及运行期间自动检查 Codex++ 更新（#1272）。默认开；
     /// 关闭后只在用户手动点「检查更新」时联网检查。
     #[serde(rename = "updateAutoCheck", default = "default_true")]
@@ -1159,6 +1399,10 @@ pub struct BackendSettings {
     /// 纯 API 供应商下启动前把详情模式写回 Codex 视图，避开 Work 视图要求 ChatGPT 账号（#2632）。
     #[serde(rename = "codexAppDisableWorkView", default)]
     pub codex_app_disable_work_view: bool,
+    /// 启动 Codex 时透传 `CODEX_APP_SERVER_FORCE_CLI=1`，跳过云端 durable 会话连接，
+    /// 避免纯 API / 未登录 ChatGPT 模式下打开 Codex 设置触发高频重连卡死（#3435）。
+    #[serde(rename = "codexAppSkipCloudSession", default)]
+    pub codex_app_skip_cloud_session: bool,
     #[serde(rename = "codexAppPluginMarketplaceUnlock", default = "default_true")]
     pub codex_app_plugin_marketplace_unlock: bool,
     #[serde(rename = "codexAppModelWhitelistUnlock", default = "default_true")]
@@ -1175,15 +1419,22 @@ pub struct BackendSettings {
     // 默认开启：纯展示层状态栏，不改变 Codex 的请求内容与本地数据，误开没有副作用。
     #[serde(rename = "codexAppUsageStatusLine", default = "default_true")]
     pub codex_app_usage_status_line: bool,
-    /// 本机用量历史默认关闭，仅显式开启后允许只读查询。
+    /// 本机用量历史默认关闭，开启后也允许按需回读工具内容。
     #[serde(rename = "usageHistoryEnabled", default)]
     pub usage_history_enabled: bool,
+    // 仅用于核对磁盘上的原文授权，不是第二个对外开关。
+    #[serde(rename = "usageExecutionDetailEnabled", default, skip_serializing)]
+    pub usage_execution_detail_consent: bool,
     // 默认开启：输入框上方的请求状态条（#2824），纯展示层；关掉后注入层停止轮询 /proxy-status。
     #[serde(rename = "codexAppProxyRequestStatus", default = "default_true")]
     pub codex_app_proxy_request_status: bool,
     /// 原版 Claude 的本地兼容服务，与增强副本的开关独立，默认不接管启动。
     #[serde(rename = "claudeDesktopLocal", default)]
     pub claude_desktop_local: ClaudeLocalSettings,
+    /// Claude Desktop 自动接管（默认关闭）：启动模式是完整功能模式时，用户自己打开的官方 Claude
+    /// 会被退出、再经本地服务重开。3p 模式和补丁副本不接管，见 `claude_auto_takeover`。
+    #[serde(rename = "claudeAppAutoTakeover", default)]
+    pub claude_app_auto_takeover: bool,
     // 默认开启：只在受管副本的页面里加一个语音入口，识别走 Codex++ 自己的听写服务，
     // 不改官方应用、不动输入框已有内容；关掉只是没有入口，已运行的副本需重启才生效。
     #[serde(rename = "claudeAppVoiceInput", default = "default_true")]
@@ -1201,6 +1452,10 @@ pub struct BackendSettings {
     pub claude_app_computer_use: bool,
     #[serde(rename = "claudeAppBashTimeout", default)]
     pub claude_app_bash_timeout: ClaudeBashTimeoutSettings,
+    /// Claude 增强的生效方式：`full`（完整功能模式，本地服务注入）或 `copy`（补丁副本，启动时注入）。
+    /// 没写过时按现状推断，见 `claude_localization::enhance_delivery`。
+    #[serde(rename = "claudeEnhanceDelivery", default, skip_serializing_if = "Option::is_none")]
+    pub claude_enhance_delivery: Option<String>,
     /// Codex++ Computer Use 的审批策略。
     ///
     /// - `auto`（默认）：代理就地放行，只留痕。适合信任调用方、只想少弹窗的场景。
@@ -1223,8 +1478,33 @@ pub struct BackendSettings {
     /// Computer Use 操作后台应用时，在屏幕右上角显示目标窗口的悬浮预览（同 Codex 的画中画）。
     #[serde(rename = "computerUsePip", default = "default_true")]
     pub computer_use_pip: bool,
+    /// 目标 Computer Use 运行时包：
+    /// - `codex`（默认）：ChatGPT.app / Codex.app 自带的 Computer Use（`cua_repl` / `SkyComputerUseClient`）；
+    /// - `claude`：Claude Desktop 安装包（或独立提取目录）里的原生 Computer Use（`computer_use.node` + `claude-native-binding.node`）。
+    ///
+    /// MCP 进程启动时读取，对之后新开的客户端会话生效，无需重新接入客户端。
+    #[serde(
+        rename = "computerUsePackage",
+        default = "default_computer_use_package"
+    )]
+    pub computer_use_package: String,
+    /// 自定义 Claude Computer Use 包路径（`.app` 包路径，或已提取的 `.node` 所在目录）；为空时自动探测本机 Claude.app。
+    #[serde(rename = "computerUseClaudePath", default)]
+    pub computer_use_claude_path: String,
+    /// Claude Desktop Computer Use 的默认运行模式（与官方 Claude Desktop 一致）：
+    /// - `background`（默认）：后台应用级控制（`app_*` 工具，不抢焦点），需要全屏时模型可调 `request_full_control` 切换；
+    /// - `full_control`：默认直接开放全屏控制，同时保留全部 `app_*` 后台工具，可调 `release_full_control` 切回后台。
+    #[serde(
+        rename = "computerUseClaudeMode",
+        default = "default_computer_use_claude_mode"
+    )]
+    pub computer_use_claude_mode: String,
     #[serde(rename = "codexAppPasteFix", default)]
     pub codex_app_paste_fix: bool,
+    /// 发送 /prompts:<名字> 参数 时按 CLI 规则展开 $1…$9、$ARGUMENTS、$名字（Codex 应用原生只把参数拼在正文后）。
+    /// 只在带参数发送已有 prompt 时介入，默认开启。
+    #[serde(rename = "codexAppPromptArgs", default = "default_true")]
+    pub codex_app_prompt_args: bool,
     // 默认关闭：撤下的那版会主动从 settings.json 删掉这个键，老用户升级后读不到，
     // 若默认开启等于替他们重新打开一个从没同意过的行为。要开请显式勾选。
     #[serde(rename = "codexAppForceChineseLocale", default)]
@@ -1267,13 +1547,31 @@ pub struct BackendSettings {
     /// `[desktop] enabled-reasoning-efforts`；Ultra 由远程开关 multiAgentMode 控制，国内拉不到时补开。默认开。
     #[serde(rename = "codexAppReasoningEffortUnlock", default = "default_true")]
     pub codex_app_reasoning_effort_unlock: bool,
+    /// Statsig 开关逐项覆盖（Codex 页面 Feature Lab 里设置）：key 是开关 ID（纯数字），
+    /// 值是 "on"（强制开）/ "off"（强制关）/ "native"（不覆盖，用远端原值）。
+    /// 没列出的开关按 assets/statsig-gates.json 的默认处理；只在总开关打开时生效。
+    #[serde(
+        rename = "codexAppStatsigGateOverrides",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub codex_app_statsig_gate_overrides: BTreeMap<String, String>,
     /// Codex App 与 CLI 的本地代理响应信任上报用量，不改 usage；旧会话首次响应前仍可能使用原估算。默认关。
     #[serde(rename = "codexAppReportedUsageCompaction", default)]
     pub codex_app_reported_usage_compaction: bool,
-    /// 管理器的使用模式（"codex" / "enhance" / "all"，空 = 没选过）。页面本地存储会丢（例如管理员身份启动时
-    /// WebView 数据目录不同），这里再存一份，启动时用它补回，问卷不再每次都弹（#2902）。
+    /// 管理器的启动引导出现过没有（空 = 没出现过）。页面本地存储会丢（例如管理员身份启动时 WebView 数据目录不同），
+    /// 这里再留一个记号，启动时两处都看，向导不会每次都弹（#2902）。
+    /// 字段原来记的是使用模式（"codex" / "enhance" / "all"，已取消），旧值照样算出现过；现在只写 "all"。
     #[serde(rename = "managerAgentFocus", default)]
     pub manager_agent_focus: String,
+    /// 侧栏与首页中隐藏的 Agent（如 `"claude"`、`"claude-desktop"`、`"codex"`，对应 #3356）。
+    /// 仅影响界面显示，不删除配置或停用本地服务；至少保留一个可见 Agent。
+    #[serde(
+        rename = "hiddenSidebarAgents",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub hidden_sidebar_agents: Vec<String>,
     #[serde(rename = "codexAppPetRealMouseLook", default)]
     pub codex_app_pet_real_mouse_look: bool,
     #[serde(rename = "codexAppActivityOverlayRight", default)]
@@ -1389,8 +1687,53 @@ pub struct BackendSettings {
     pub codex_app_dream_skin_theme_config: DreamSkinThemeConfig,
     #[serde(rename = "codexAppDreamSkinImagePath", default)]
     pub codex_app_dream_skin_image_path: String,
+    /// 皮肤面板透出壁纸的百分比（0–100，#3233）。是用户偏好，不写进主题包：
+    /// 注入时作为 `userTransparency` 并进交给上游渲染器的主题配置。
+    /// None 表示跟随主题（主题配色自带透明度就用它，否则上游默认透出 30%）。
+    #[serde(
+        rename = "codexAppDreamSkinUserTransparency",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_user_transparency"
+    )]
+    pub codex_app_dream_skin_user_transparency: Option<u8>,
+    /// 皮肤壁纸模糊半径（#3234）：0–24 px，None 或 0 表示不额外模糊。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperBlur",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_wallpaper_blur"
+    )]
+    pub codex_app_dream_skin_wallpaper_blur: Option<u8>,
+    /// 皮肤壁纸缩放比例（#3234）：100–200%，None 或 100 表示原始尺寸。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperScale",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_wallpaper_scale"
+    )]
+    pub codex_app_dream_skin_wallpaper_scale: Option<u16>,
+    /// 皮肤壁纸水平偏移（#3234）：0–100%，None 表示跟随主题焦点。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperOffsetX",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_user_transparency"
+    )]
+    pub codex_app_dream_skin_wallpaper_offset_x: Option<u8>,
+    /// 皮肤壁纸垂直偏移（#3234）：0–100%，None 表示跟随主题焦点。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperOffsetY",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_user_transparency"
+    )]
+    pub codex_app_dream_skin_wallpaper_offset_y: Option<u8>,
     #[serde(rename = "codexGoalsEnabled", default)]
     pub codex_goals_enabled: bool,
+    /// 「工作位置：WSL」配置同步，默认关闭（#3235）。
+    #[serde(rename = "codexWslSync", default)]
+    pub codex_wsl_sync: CodexWslSyncSettings,
     #[serde(rename = "weixinConnectEnabled", default)]
     pub weixin_connect_enabled: bool,
     #[serde(
@@ -1423,6 +1766,18 @@ pub struct BackendSettings {
     pub weixin_connect_sandbox: String,
     #[serde(rename = "weixinConnectCodexPath", default)]
     pub weixin_connect_codex_path: String,
+    /// 扫码绑定的本人（微信 ilink_user_id）：只有本人能在微信里用加加、审批。
+    #[serde(rename = "weixinConnectLinkedUserId", default)]
+    pub weixin_connect_linked_user_id: String,
+    /// 微信联系人没自己选过模式时用哪种：`jiajia`（加加，默认）或 `direct`（直连 Codex 会话）。
+    #[serde(
+        rename = "weixinConnectDefaultMode",
+        default = "default_weixin_connect_mode"
+    )]
+    pub weixin_connect_default_mode: String,
+    /// 加加的事件（等审批、出错、跑完）在没在对话时也推到微信。默认关。
+    #[serde(rename = "weixinConnectPushToWeixin", default)]
+    pub weixin_connect_push_to_weixin: bool,
     #[serde(rename = "relayBaseUrl", default = "default_relay_base_url")]
     pub relay_base_url: String,
     #[serde(rename = "relayApiKey", default)]
@@ -1446,11 +1801,15 @@ pub struct BackendSettings {
     pub active_aggregate_relay_id: String,
     #[serde(rename = "relayTestModel", default = "default_relay_test_model")]
     pub relay_test_model: String,
-    /// 协议代理自动重试：200 流内的过载/容量错误，以及用户在
+    /// 「请求避震」（协议代理自动重试）：200 流内的过载/容量错误，以及用户在
     /// `protocolProxyAutoRetryStatusCodes` 里勾选的 HTTP 错误，先在本地代理内部
-    /// 退避重试，不立刻把错误交给 Codex。只影响经过本地协议代理的请求。
-    /// 默认开启：用户看到的失败横幅会显著减少；关闭后恢复「失败立即返回」行为。
-    #[serde(rename = "protocolProxyAutoRetry", default = "default_true")]
+    /// 退避重试，不立刻把错误交给 Agent。只影响经过本地服务 / 本地协议代理的请求。
+    ///
+    /// 默认关闭（2.9.0 移除、#3336 恢复时定下）：关着时上游错误照旧交给 Codex 自己的
+    /// `request_max_retries` / `stream_max_retries`。旧 settings.json 里显式存过的值照常读入、
+    /// 保存时保留。只对当前这一个候选模型退避；网关模式下这个模型 / Key 已冷却、
+    /// 上游明确额度耗尽或登录失效时不重试（#3229）。
+    #[serde(rename = "protocolProxyAutoRetry", default)]
     pub protocol_proxy_auto_retry: bool,
     /// 最多自动重试次数（不含首次请求）。0 与关闭开关等价。
     #[serde(
@@ -1537,6 +1896,10 @@ impl Default for BackendSettings {
             session_index_repair_enabled: default_session_index_repair_enabled(),
             thread_model_follow_switch_enabled: false,
             keep_projects_without_account: false,
+            chatgpt_compat_enabled: false,
+            chatgpt_compat_name: String::new(),
+            chatgpt_compat_username: String::new(),
+            chatgpt_compat_email: String::new(),
             upstream_stream_header_timeout_secs: None,
             native_auth_selection: None,
             provider_sync_saved_providers: Vec::new(),
@@ -1546,11 +1909,13 @@ impl Default for BackendSettings {
             ccs_import_sources: BTreeMap::new(),
             relay_profiles_enabled: true,
             enhancements_enabled: true,
+            ui_language: String::new(),
             update_auto_check: true,
             update_auto_download: true,
             update_skipped_version: String::new(),
             codex_app_standalone_quota_unlock: false,
             codex_app_disable_work_view: false,
+            codex_app_skip_cloud_session: false,
             codex_app_plugin_marketplace_unlock: true,
             codex_app_model_whitelist_unlock: true,
             codex_app_session_delete: true,
@@ -1559,17 +1924,24 @@ impl Default for BackendSettings {
             codex_app_markdown_export: true,
             codex_app_usage_status_line: true,
             usage_history_enabled: false,
+            usage_execution_detail_consent: false,
             codex_app_proxy_request_status: true,
             claude_desktop_local: ClaudeLocalSettings::default(),
+            claude_app_auto_takeover: false,
             claude_app_voice_input: true,
             claude_app_localization: true,
             claude_app_extensions: false,
             claude_app_computer_use: false,
             claude_app_bash_timeout: ClaudeBashTimeoutSettings::default(),
+            claude_enhance_delivery: None,
             computer_use_approval: default_computer_use_approval(),
             computer_use_mode: default_computer_use_mode(),
             computer_use_pip: true,
+            computer_use_package: default_computer_use_package(),
+            computer_use_claude_path: String::new(),
+            computer_use_claude_mode: default_computer_use_claude_mode(),
             codex_app_paste_fix: false,
+            codex_app_prompt_args: true,
             codex_app_force_chinese_locale: false,
             codex_app_typing_effect: default_typing_effect(),
             codex_app_thread_id_badge: false,
@@ -1584,8 +1956,10 @@ impl Default for BackendSettings {
             codex_app_offline_auto_review: false,
             codex_app_statsig_overrides: false,
             codex_app_reasoning_effort_unlock: true,
+            codex_app_statsig_gate_overrides: BTreeMap::new(),
             codex_app_reported_usage_compaction: false,
             manager_agent_focus: String::new(),
+            hidden_sidebar_agents: Vec::new(),
             codex_app_pet_real_mouse_look: false,
             codex_app_activity_overlay_right: false,
             codex_app_capacity_auto_retry: false,
@@ -1618,7 +1992,13 @@ impl Default for BackendSettings {
             codex_app_dream_skin_theme: default_dream_skin_theme(),
             codex_app_dream_skin_theme_config: DreamSkinThemeConfig::default(),
             codex_app_dream_skin_image_path: String::new(),
+            codex_app_dream_skin_user_transparency: None,
+            codex_app_dream_skin_wallpaper_blur: None,
+            codex_app_dream_skin_wallpaper_scale: None,
+            codex_app_dream_skin_wallpaper_offset_x: None,
+            codex_app_dream_skin_wallpaper_offset_y: None,
             codex_goals_enabled: false,
+            codex_wsl_sync: CodexWslSyncSettings::default(),
             weixin_connect_enabled: false,
             weixin_connect_base_url: default_weixin_connect_base_url(),
             weixin_connect_token: String::new(),
@@ -1632,6 +2012,9 @@ impl Default for BackendSettings {
             weixin_connect_project_id: String::new(),
             weixin_connect_sandbox: default_weixin_connect_sandbox(),
             weixin_connect_codex_path: String::new(),
+            weixin_connect_linked_user_id: String::new(),
+            weixin_connect_default_mode: default_weixin_connect_mode(),
+            weixin_connect_push_to_weixin: false,
             relay_base_url: default_relay_base_url(),
             relay_api_key: String::new(),
             relay_profiles: default_relay_profiles(),
@@ -1643,7 +2026,7 @@ impl Default for BackendSettings {
             aggregate_relay_profiles: Vec::new(),
             active_aggregate_relay_id: String::new(),
             relay_test_model: default_relay_test_model(),
-            protocol_proxy_auto_retry: true,
+            protocol_proxy_auto_retry: false,
             protocol_proxy_auto_retry_max_attempts:
                 default_protocol_proxy_auto_retry_max_attempts(),
             protocol_proxy_auto_retry_interval_seconds:
@@ -1662,6 +2045,11 @@ impl Default for BackendSettings {
 }
 
 impl BackendSettings {
+    pub fn native_model_modules_requested(&self) -> bool {
+        self.enhancements_enabled && (self.codex_app_native_fast_unlock
+            || self.codex_app_native_predictions)
+    }
+
     /// 当前设置对应的本地代理请求体上限（字节），已夹取到 32~512 MiB。
     pub fn helper_max_request_body_bytes(&self) -> usize {
         clamp_helper_max_request_body_mib(self.helper_max_request_body_mib) as usize * 1024 * 1024
@@ -1693,6 +2081,7 @@ impl BackendSettings {
                 protocol: RelayProtocol::Responses,
                 relay_mode: RelayMode::MixedApi,
                 official_mix_api_key: true,
+                inactive_mixed_api: None,
                 official_account_ref: String::new(),
                 no_auth: false,
                 hide_official_usage_alert: false,
@@ -1711,6 +2100,7 @@ impl BackendSettings {
                 vlm_api_key: String::new(),
                 vlm_model: String::new(),
                 vlm_base_url: String::new(),
+                image_compress: false,
                 user_agent: String::new(),
                 sub2api_enabled: false,
                 sub2api_multiplier: String::new(),
@@ -1723,6 +2113,7 @@ impl BackendSettings {
                 strict_responses_reasoning: false,
                 strip_image_generation_tool: false,
                 strip_responses_image_detail: false,
+                strip_responses_output_encrypted_content: false,
                 disable_tool_search: false,
                 pure_api_image_generation: false,
                 auto_review_model: String::new(),
@@ -1733,6 +2124,10 @@ impl BackendSettings {
                 anthropic_impersonate_claude_code: false,
                 anthropic_thinking_mode: String::new(),
                 gateway_proxy: None,
+                accounts: Vec::new(),
+                model_protocols: BTreeMap::new(),
+                direct_only: false,
+                account_id: String::new(),
             };
         }
 
@@ -1768,6 +2163,7 @@ impl BackendSettings {
             protocol: RelayProtocol::Responses,
             relay_mode: RelayMode::Official,
             official_mix_api_key: false,
+            inactive_mixed_api: None,
             official_account_ref: String::new(),
             no_auth: false,
             hide_official_usage_alert: false,
@@ -1786,6 +2182,7 @@ impl BackendSettings {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
+            image_compress: false,
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -1798,6 +2195,7 @@ impl BackendSettings {
             strict_responses_reasoning: false,
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
+            strip_responses_output_encrypted_content: false,
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),
@@ -1808,6 +2206,10 @@ impl BackendSettings {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            accounts: Vec::new(),
+            model_protocols: BTreeMap::new(),
+            direct_only: false,
+            account_id: String::new(),
         }
     }
 
@@ -1871,6 +2273,8 @@ impl BackendSettings {
             || self.active_relay_profile().strips_image_generation_tool()
             || self.active_relay_profile().enables_pure_api_image_generation()
             || self.active_relay_profile().strips_responses_image_detail()
+            || self.active_relay_profile().strips_responses_output_encrypted_content()
+            || self.active_relay_profile().compresses_large_images()
     }
 
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {
@@ -2111,6 +2515,16 @@ pub fn default_computer_use_mode() -> String {
     "js".to_string()
 }
 
+/// Computer Use 默认使用 Codex（ChatGPT.app）运行时，保持既有用户行为不变。
+pub fn default_computer_use_package() -> String {
+    "codex".to_string()
+}
+
+/// Claude Desktop Computer Use 默认以「后台控制」启动，和官方 Claude Desktop 一致。
+pub fn default_computer_use_claude_mode() -> String {
+    "background".to_string()
+}
+
 pub fn default_relay_base_url() -> String {
     String::new()
 }
@@ -2121,6 +2535,10 @@ fn default_weixin_connect_base_url() -> String {
 
 fn default_weixin_connect_sandbox() -> String {
     "read-only".to_string()
+}
+
+fn default_weixin_connect_mode() -> String {
+    "jiajia".to_string()
 }
 
 pub fn default_active_relay_id() -> String {
@@ -2321,6 +2739,46 @@ where
         .unwrap_or_else(default_dream_skin_theme))
 }
 
+/// 皮肤「壁纸透出」偏好：数字取整并限制在 0–100；null 或不是数字都算跟随主题（None）。
+pub fn normalize_dream_skin_user_transparency(value: &Value) -> Option<u8> {
+    let number = value.as_f64().filter(|number| number.is_finite())?;
+    Some(number.round().clamp(0.0, 100.0) as u8)
+}
+
+/// 皮肤壁纸模糊半径（#3234）：限制在 0–24 px。
+pub fn normalize_dream_skin_wallpaper_blur(value: &Value) -> Option<u8> {
+    let number = value.as_f64().filter(|number| number.is_finite())?;
+    Some(number.round().clamp(0.0, 24.0) as u8)
+}
+
+/// 皮肤壁纸缩放比例（#3234）：限制在 100–200%。
+pub fn normalize_dream_skin_wallpaper_scale(value: &Value) -> Option<u16> {
+    let number = value.as_f64().filter(|number| number.is_finite())?;
+    Some(number.round().clamp(100.0, 200.0) as u16)
+}
+
+/// 手改坏的值不能让整份设置读不出来：读不懂就当跟随主题。
+fn deserialize_dream_skin_user_transparency<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_dream_skin_user_transparency(&Value::deserialize(deserializer)?))
+}
+
+fn deserialize_dream_skin_wallpaper_blur<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_dream_skin_wallpaper_blur(&Value::deserialize(deserializer)?))
+}
+
+fn deserialize_dream_skin_wallpaper_scale<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_dream_skin_wallpaper_scale(&Value::deserialize(deserializer)?))
+}
+
 fn deserialize_stepwise_max_items<'de, D>(deserializer: D) -> Result<u8, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2355,6 +2813,28 @@ where
     Ok(Option::<u64>::deserialize(deserializer)?
         .map(clamp_stepwise_timeout_ms)
         .unwrap_or_else(default_stepwise_timeout_ms))
+}
+
+// 兼容直接写入 JSON 对象的配置；保存时仍使用原有文本形态。
+// 对象里直接写数字的（`{"model-a": 500000}`）转成文本形态里的字符串：窗口、压缩百分比这两张表
+// 应用时只认字符串值，原样留着数字会在切换供应商时报「值必须是字符串」。
+fn deserialize_json_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text,
+        Some(Value::Object(mut map)) => {
+            for value in map.values_mut() {
+                if let Value::Number(number) = value {
+                    *value = Value::String(number.to_string());
+                }
+            }
+            Value::Object(map).to_string()
+        }
+        Some(other) => other.to_string(),
+    })
 }
 
 fn deserialize_profile_api_key<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -2507,6 +2987,24 @@ impl SettingsStore {
         operation()
     }
 
+    fn parse_contents(&self, contents: &str) -> anyhow::Result<BackendSettings> {
+        let mut settings: BackendSettings = serde_json::from_str(contents).with_context(|| {
+            format!(
+                "settings {} 解析失败，拒绝退回默认设置以免覆盖用户配置",
+                self.path.display()
+            )
+        })?;
+        settings.usage_history_enabled &= settings.usage_execution_detail_consent;
+        Ok(settings)
+    }
+
+    pub(crate) fn usage_history_enabled(&self) -> anyhow::Result<bool> {
+        match self.read_contents()? {
+            Some(contents) => Ok(self.parse_contents(&contents)?.usage_history_enabled),
+            None => Ok(BackendSettings::default().usage_history_enabled),
+        }
+    }
+
     /// 读取设置。**嵌套调用只解析、不再归一化**。
     ///
     /// 归一化会走到 `complete_relay_profile_config`，它对聚合供应商会回头读全量设置
@@ -2525,12 +3023,7 @@ impl SettingsStore {
             }
         };
 
-        let mut parsed: BackendSettings = serde_json::from_str(&contents).with_context(|| {
-            format!(
-                "settings {} 解析失败，拒绝退回默认设置以免覆盖用户配置",
-                self.path.display()
-            )
-        })?;
+        let mut parsed = self.parse_contents(&contents)?;
         parsed.settings_revision = settings_revision(Some(contents.as_bytes()));
         // 旧用量挂件开关迁移：只有文件里确实出现旧键时才多解析一遍。
         if contents.contains(LEGACY_PET_WIDGET_KEY) {
@@ -2624,7 +3117,14 @@ impl SettingsStore {
         serialize_settings_bounded(settings)?;
         let mut settings = normalize_settings_config_sections(settings.clone());
         settings.codex_extra_args = normalize_codex_extra_args(&settings.codex_extra_args);
+        // 完整表单保存只保留已有授权，不能代替权限页上的明确开启。
+        settings.usage_history_enabled &= raw.get("usageHistoryEnabled") == Some(&Value::Bool(true))
+            && raw.get(USAGE_DETAIL_CONSENT_KEY) == Some(&Value::Bool(true));
         let mut next = settings_to_object(&settings);
+        next.insert(
+            USAGE_DETAIL_CONSENT_KEY.into(),
+            Value::Bool(settings.usage_history_enabled),
+        );
         next.remove("revision");
         // 完整表单不能擦除新版本或拓展写入的未知字段；profile 以稳定 ID 对齐。
         preserve_unknown_settings_fields(&mut next, &raw)?;
@@ -2704,8 +3204,20 @@ impl SettingsStore {
             raw.remove(key);
         }
         merge_known_setting_fields(&mut raw, &payload);
+        if let Some(enabled) = payload.get("usageHistoryEnabled").and_then(Value::as_bool) {
+            raw.insert(USAGE_DETAIL_CONSENT_KEY.into(), Value::Bool(enabled));
+        }
         serialize_settings_bounded(&raw)?;
-        let candidate: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
+        let mut candidate: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
+        candidate.usage_history_enabled &= candidate.usage_execution_detail_consent;
+        raw.insert(
+            "usageHistoryEnabled".into(),
+            Value::Bool(candidate.usage_history_enabled),
+        );
+        raw.insert(
+            USAGE_DETAIL_CONSENT_KEY.into(),
+            Value::Bool(candidate.usage_history_enabled),
+        );
         validate_profile_updates(&candidate, &self.load_raw_object()?)?;
         let mut settings = normalize_settings_config_sections(
             candidate,
@@ -2864,6 +3376,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         target.insert("dictation".to_string(), Value::Object(dictation));
     }
     merge_bool_setting(target, source, "claudeAppExtensions");
+    merge_bool_setting(target, source, "claudeAppAutoTakeover");
     merge_bool_setting(target, source, "relayPreserveNonproviderSettings");
     target.remove("codexAppPluginAutoExpand");
     target.remove("computerUseGuardEnabled");
@@ -2924,6 +3437,17 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         .and_then(Value::as_bool)
     {
         target.insert("keepProjectsWithoutAccount".to_string(), Value::Bool(value));
+    }
+    if let Some(value) = source
+        .get("chatgptCompatEnabled")
+        .and_then(Value::as_bool)
+    {
+        target.insert("chatgptCompatEnabled".to_string(), Value::Bool(value));
+    }
+    for key in ["chatgptCompatName", "chatgptCompatUsername", "chatgptCompatEmail"] {
+        if let Some(value) = source.get(key).and_then(Value::as_str) {
+            target.insert(key.to_string(), Value::String(value.trim().to_string()));
+        }
     }
     if let Some(value) = source.get("ccsDbPath").and_then(Value::as_str) {
         target.insert(
@@ -3005,11 +3529,27 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::from(clamp_helper_max_request_body_mib(clamped)),
         );
     }
+    // 流式请求等上游响应头的上限（#3130 / #3260）：null 表示用默认 120，数值按 120~3600 夹取。
+    // 同样漏登记会让「保存了但没生效」。
+    if let Some(value) = source.get("upstreamStreamHeaderTimeoutSecs") {
+        if value.is_null() {
+            target.insert(
+                "upstreamStreamHeaderTimeoutSecs".to_string(),
+                Value::Null,
+            );
+        } else if let Some(secs) = value.as_u64() {
+            target.insert(
+                "upstreamStreamHeaderTimeoutSecs".to_string(),
+                Value::from(secs.clamp(120, 3600)),
+            );
+        }
+    }
     if let Some(value) = source.get("enhancementsEnabled").and_then(Value::as_bool) {
         target.insert("enhancementsEnabled".to_string(), Value::Bool(value));
     }
     merge_bool_setting(target, source, "codexAppStandaloneQuotaUnlock");
     merge_bool_setting(target, source, "codexAppDisableWorkView");
+    merge_bool_setting(target, source, "codexAppSkipCloudSession");
     merge_bool_setting(target, source, "codexAppPluginMarketplaceUnlock");
     merge_bool_setting(target, source, "codexAppModelWhitelistUnlock");
     merge_bool_setting(target, source, "codexAppSessionDelete");
@@ -3020,7 +3560,13 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "usageHistoryEnabled");
     merge_bool_setting(target, source, "codexAppProxyRequestStatus");
     merge_bool_setting(target, source, "codexAppPasteFix");
+    merge_bool_setting(target, source, "codexAppPromptArgs");
     merge_bool_setting(target, source, "codexAppForceChineseLocale");
+    if let Some(value @ ("" | "zh" | "en")) =
+        source.get("uiLanguage").and_then(Value::as_str)
+    {
+        target.insert("uiLanguage".to_string(), Value::String(value.to_string()));
+    }
     if let Some(value @ ("off" | "rainbow" | "fireworks" | "stars")) =
         source.get("codexAppTypingEffect").and_then(Value::as_str)
     {
@@ -3041,11 +3587,38 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppOfflineAutoReview");
     merge_bool_setting(target, source, "codexAppStatsigOverrides");
     merge_bool_setting(target, source, "codexAppReasoningEffortUnlock");
+    if let Some(map) = source
+        .get("codexAppStatsigGateOverrides")
+        .and_then(Value::as_object)
+    {
+        target.insert(
+            "codexAppStatsigGateOverrides".to_string(),
+            Value::Object(sanitize_statsig_gate_overrides(map)),
+        );
+    }
     merge_bool_setting(target, source, "codexAppReportedUsageCompaction");
     if let Some(value @ ("" | "codex" | "enhance" | "all")) =
         source.get("managerAgentFocus").and_then(Value::as_str)
     {
         target.insert("managerAgentFocus".to_string(), Value::String(value.to_string()));
+    }
+    if let Some(items) = source.get("hiddenSidebarAgents").and_then(Value::as_array) {
+        let mut normalized: Vec<String> = Vec::new();
+        for item in items {
+            if let Some(agent @ ("codex" | "claude" | "claude-desktop")) = item.as_str() {
+                if !normalized.iter().any(|existing| existing == agent) {
+                    normalized.push(agent.to_string());
+                }
+            }
+        }
+        // 至少保留一个可见 Agent，避免侧栏 Agent 列表完全为空。
+        if normalized.len() >= 3 {
+            normalized.retain(|agent| agent != "codex");
+        }
+        target.insert(
+            "hiddenSidebarAgents".to_string(),
+            Value::Array(normalized.into_iter().map(Value::String).collect()),
+        );
     }
     merge_bool_setting(target, source, "codexAppPetRealMouseLook");
     merge_bool_setting(target, source, "codexAppActivityOverlayRight");
@@ -3254,8 +3827,40 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::String(value.trim().to_string()),
         );
     }
+    // null 清回「跟随主题」；数字按 0–100 归一；其它值不动原设置。
+    match source.get("codexAppDreamSkinUserTransparency") {
+        Some(Value::Null) => {
+            target.remove("codexAppDreamSkinUserTransparency");
+        }
+        Some(value) => {
+            if let Some(percent) = normalize_dream_skin_user_transparency(value) {
+                target.insert(
+                    "codexAppDreamSkinUserTransparency".to_string(),
+                    Value::from(percent),
+                );
+            }
+        }
+        None => {}
+    }
     if let Some(value) = source.get("codexGoalsEnabled").and_then(Value::as_bool) {
         target.insert("codexGoalsEnabled".to_string(), Value::Bool(value));
+    }
+    if let Some(patch) = source.get("codexWslSync").and_then(Value::as_object) {
+        let mut wsl_sync = target
+            .get("codexWslSync")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        merge_bool_setting(&mut wsl_sync, patch, "enabled");
+        if let Some(distro) = patch.get("distro").and_then(Value::as_str) {
+            let distro = distro.trim();
+            if distro.is_empty() {
+                wsl_sync.remove("distro");
+            } else {
+                wsl_sync.insert("distro".to_string(), Value::String(distro.to_string()));
+            }
+        }
+        target.insert("codexWslSync".to_string(), Value::Object(wsl_sync));
     }
     merge_bool_setting(target, source, "weixinConnectEnabled");
     merge_bool_setting(target, source, "weixinConnectAllowOutboundAttachments");
@@ -3378,6 +3983,25 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::String(ToolId::parse(value).as_str().to_string()),
         );
     }
+}
+
+/// Statsig 逐项覆盖的上限：清单本身只有十来项，记录页能手动加未知开关，留足余量即可。
+const STATSIG_GATE_OVERRIDE_LIMIT: usize = 200;
+
+/// 只保留「纯数字开关 ID → on/off/native」的条目。页面整份提交，非法条目直接丢弃，
+/// 避免把任意 key 写进设置文件、再原样注入页面。
+pub fn sanitize_statsig_gate_overrides(source: &Map<String, Value>) -> Map<String, Value> {
+    source
+        .iter()
+        .filter_map(|(key, value)| {
+            let id = key.trim();
+            let valid_id = !id.is_empty() && id.len() <= 12 && id.bytes().all(|byte| byte.is_ascii_digit());
+            let choice = value.as_str().map(str::trim)?;
+            (valid_id && matches!(choice, "on" | "off" | "native"))
+                .then(|| (id.to_string(), Value::String(choice.to_string())))
+        })
+        .take(STATSIG_GATE_OVERRIDE_LIMIT)
+        .collect()
 }
 
 fn merge_bool_setting(target: &mut Map<String, Value>, source: &Map<String, Value>, key: &str) {
@@ -3516,7 +4140,12 @@ fn validate_profile_updates(settings: &BackendSettings, raw: &Map<String, Value>
                 crate::relay_config::normalize_relay_profile_for_storage(&mut without_legacy_auth)?;
                 continue;
             }
-            return Err(error).with_context(|| format!("供应商 {} 配置无效，原存档未修改", profile.id));
+            // issue #3375：外层 {error} 只会打印这一条上下文，内层「具体哪个字段不通过」的
+            // 原因链会被吞掉，用户完全无从修起。这里把整条原因链（{:#}）直接拼进消息。
+            return Err(anyhow::anyhow!(
+                "供应商 {} 配置无效（原因：{error:#}），原存档未修改",
+                profile.id
+            ));
         }
     }
     Ok(())
@@ -3536,6 +4165,7 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "protocol",
     "relayMode",
     "officialMixApiKey",
+    "inactiveMixedApi",
     "officialAccountRef",
     "noAuth",
     "hideOfficialUsageAlert",
@@ -3566,6 +4196,8 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "strictResponsesReasoning",
     "stripImageGenerationTool",
     "stripResponsesImageDetail",
+    "stripResponsesOutputEncryptedContent",
+    "imageCompress",
     "disableToolSearch",
     "pureApiImageGeneration",
     "autoReviewModel",
@@ -3575,6 +4207,7 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "anthropicPromptCache",
     "anthropicImpersonateClaudeCode",
     "anthropicThinkingMode",
+    "accounts",
 ];
 
 fn preserve_unknown_settings_fields(
@@ -3789,6 +4422,13 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
     if crate::app_paths::is_windows_store_cli_path(&settings.weixin_connect_codex_path) {
         settings.weixin_connect_codex_path = String::new();
     }
+    settings.weixin_connect_linked_user_id =
+        settings.weixin_connect_linked_user_id.trim().to_string();
+    // 只认两种模式，其它值（含旧版本没有这个字段）都按默认的加加。
+    settings.weixin_connect_default_mode =
+        crate::connect::jiajia_bridge::PeerMode::parse(&settings.weixin_connect_default_mode)
+            .as_str()
+            .to_string();
     settings.codex_app_stepwise_max_items =
         clamp_stepwise_max_items(settings.codex_app_stepwise_max_items);
     settings.codex_app_stepwise_max_input_chars =
@@ -3819,6 +4459,11 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         );
     settings.helper_max_request_body_mib =
         clamp_helper_max_request_body_mib(settings.helper_max_request_body_mib);
+    // 上游首字等待上限：下限 120 兜底真正卡死的连接（与 protocol_proxy::UPSTREAM_STREAM_HEADER_TIMEOUT
+    // 一致），上限 3600（与运行时 stream_header_timeout 的收口一致）。
+    settings.upstream_stream_header_timeout_secs = settings
+        .upstream_stream_header_timeout_secs
+        .map(|secs| secs.clamp(120, 3600));
     // 扁平字段始终是 Codex 的唯一事实来源，这里把它镜像进 tools.codex；
     // 其它工具的分片原样保留。放在函数末尾，所有 load / save / update 路径
     // 都会经过，两边不会漂移。
@@ -4015,6 +4660,62 @@ fn temp_path_for(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn usage_history_enabled_reads_current_settings_and_retains_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        assert!(!store.usage_history_enabled().unwrap());
+        fs::write(
+            &path,
+            br#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#,
+        )
+        .unwrap();
+        assert!(store.usage_history_enabled().unwrap());
+        fs::write(&path, br#"{"usageHistoryEnabled":false}"#).unwrap();
+        assert!(!store.usage_history_enabled().unwrap());
+        fs::write(&path, br#"{"usageHistoryEnabled":true,"relayProfiles":42}"#).unwrap();
+        assert!(store.usage_history_enabled().is_err());
+        assert!(store.load().is_err());
+    }
+
+    #[test]
+    fn usage_history_metadata_only_requires_explicit_consent_after_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+
+        for legacy in [
+            json!({"usageHistoryEnabled": true, "otherSetting": 7}),
+            json!({
+                "usageHistoryEnabled": true,
+                "usageExecutionDetailEnabled": false,
+                "otherSetting": 7,
+            }),
+        ] {
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert!(!store.usage_history_enabled().unwrap());
+            let mut form = store.load().unwrap();
+            assert!(!form.usage_history_enabled);
+            form.usage_history_enabled = true;
+            store.save(&form).unwrap();
+            assert!(!store.usage_history_enabled().unwrap());
+            assert!(!store.update(json!({"usageExecutionDetailEnabled": true})).unwrap().usage_history_enabled);
+            assert_eq!(store.load_raw_object().unwrap()["otherSetting"], 7);
+        }
+
+        assert!(store.update(json!({"usageHistoryEnabled": true})).unwrap().usage_history_enabled);
+        assert!(store.usage_history_enabled().unwrap());
+        let granted = store.load().unwrap();
+        assert!(granted.usage_history_enabled);
+        assert!(serde_json::to_value(&granted).unwrap().get(USAGE_DETAIL_CONSENT_KEY).is_none());
+        store.save(&granted).unwrap();
+        assert!(store.usage_history_enabled().unwrap());
+        store.update(json!({"usageHistoryEnabled": false})).unwrap();
+        assert!(!store.usage_history_enabled().unwrap());
+        assert_eq!(store.load_raw_object().unwrap()[USAGE_DETAIL_CONSENT_KEY], false);
+    }
 
     #[test]
     fn settings_weixin_outbound_revision_ignores_defaults_and_unrelated_saves() {
@@ -4407,6 +5108,29 @@ mod tests {
         };
 
         assert!(settings.active_relay_uses_protocol_proxy());
+    }
+
+    #[test]
+    fn relay_profile_accepts_json_text_fields_written_as_maps() {
+        let profile: RelayProfile = serde_json::from_value(serde_json::json!({
+            "id": "relay",
+            "name": "Relay",
+            "modelWindows": { "model-a": 500000 },
+            "modelAutoCompact": { "model-a": 80 },
+            "modelMetadata": { "model-a": { "supports_search_tool": true } },
+            "modelVlm": { "model-a": "strip" }
+        }))
+        .unwrap();
+
+        let saved = serde_json::to_value(&profile).unwrap();
+        // 数字值转成字符串：应用供应商时这两张表只认字符串值。
+        assert_eq!(saved["modelWindows"], r#"{"model-a":"500000"}"#);
+        assert_eq!(saved["modelAutoCompact"], r#"{"model-a":"80"}"#);
+        assert_eq!(
+            saved["modelMetadata"],
+            r#"{"model-a":{"supports_search_tool":true}}"#
+        );
+        assert_eq!(saved["modelVlm"], r#"{"model-a":"strip"}"#);
     }
 
     #[test]
@@ -5152,6 +5876,11 @@ experimental_bearer_token = "sk-existing""#
                 model_aggregation_enabled: true,
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
                 strategy: AggregateRelayStrategy::WeightedRoundRobin,
                 members: vec![
                     AggregateRelayMember {
@@ -5219,7 +5948,7 @@ experimental_bearer_token = "sk-existing""#
 
     #[test]
     fn settings_store_update_persists_manager_agent_focus() {
-        // #2902：使用模式存进设置文件，只认已知的三个值。
+        // #2902：记号存进设置文件，只认已知的三个值（沿用旧的使用模式取值）。
         let dir = temp_dir();
         let store = SettingsStore::new(dir.join("settings.json"));
         store.save(&BackendSettings::default()).unwrap();
@@ -5231,6 +5960,40 @@ experimental_bearer_token = "sk-existing""#
 
         let ignored = store.update(json!({ "managerAgentFocus": "bogus" })).unwrap();
         assert_eq!(ignored.manager_agent_focus, "enhance", "未知值不覆盖");
+    }
+
+    #[test]
+    fn settings_store_update_persists_hidden_sidebar_agents() {
+        // #3356：隐藏的侧栏 Agent 存进 settings.json，过滤未知值并去重，且不能把所有 Agent 全隐藏。
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        store.save(&BackendSettings::default()).unwrap();
+        assert!(store.load().unwrap().hidden_sidebar_agents.is_empty());
+
+        let updated = store
+            .update(json!({
+                "hiddenSidebarAgents": ["claude", "claude-desktop", "claude", "unknown"]
+            }))
+            .unwrap();
+        assert_eq!(
+            updated.hidden_sidebar_agents,
+            vec!["claude".to_string(), "claude-desktop".to_string()]
+        );
+        assert_eq!(
+            store.load().unwrap().hidden_sidebar_agents,
+            vec!["claude".to_string(), "claude-desktop".to_string()]
+        );
+
+        // 传入全部三个时至少保留 codex 可见。
+        let guarded = store
+            .update(json!({
+                "hiddenSidebarAgents": ["codex", "claude", "claude-desktop"]
+            }))
+            .unwrap();
+        assert_eq!(
+            guarded.hidden_sidebar_agents,
+            vec!["claude".to_string(), "claude-desktop".to_string()]
+        );
     }
 
     #[test]
@@ -6094,6 +6857,58 @@ experimental_bearer_token = "sk-existing""#
         assert!(!off.active_relay_transport_uses_protocol_proxy());
     }
 
+    /// 「不发送 output.encrypted_content」也只在代理里执行：开启后必须改走本地代理，
+    /// 关闭后立即恢复直连，并确认配置按 camelCase 往返。
+    #[test]
+    fn strip_responses_output_encrypted_content_routes_through_protocol_proxy() {
+        let enabled = RelayProfile {
+            id: "on".to_string(),
+            relay_mode: RelayMode::PureApi,
+            protocol: RelayProtocol::Responses,
+            base_url: "https://responses.example.test/v1".to_string(),
+            strip_responses_output_encrypted_content: true,
+            ..RelayProfile::default()
+        };
+        assert!(enabled.strips_responses_output_encrypted_content());
+        let value = serde_json::to_value(&enabled).unwrap();
+        assert_eq!(value["stripResponsesOutputEncryptedContent"], true);
+        let restored: RelayProfile = serde_json::from_value(value).unwrap();
+        assert!(restored.strips_responses_output_encrypted_content());
+
+        let settings = BackendSettings {
+            active_relay_id: "on".to_string(),
+            relay_profiles: vec![enabled.clone()],
+            ..BackendSettings::default()
+        };
+        assert!(settings.active_relay_transport_uses_protocol_proxy());
+        let off = BackendSettings {
+            active_relay_id: "on".to_string(),
+            relay_profiles: vec![RelayProfile {
+                strip_responses_output_encrypted_content: false,
+                ..enabled
+            }],
+            ..BackendSettings::default()
+        };
+        assert!(!off.active_relay_transport_uses_protocol_proxy());
+
+        let default = serde_json::to_value(RelayProfile::default()).unwrap();
+        assert!(
+            default
+                .get("stripResponsesOutputEncryptedContent")
+                .is_none()
+        );
+
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let mut persisted = settings.clone();
+        store.save(&persisted).unwrap();
+        persisted = store.load().unwrap();
+        assert!(persisted.relay_profiles[0].strip_responses_output_encrypted_content);
+        persisted.relay_profiles[0].strip_responses_output_encrypted_content = false;
+        store.save(&persisted).unwrap();
+        assert!(!store.load().unwrap().relay_profiles[0].strip_responses_output_encrypted_content);
+    }
+
     #[test]
     fn strip_image_generation_tool_is_default_off_and_only_for_api_responses() {
         let legacy = serde_json::to_value(RelayProfile::default()).unwrap();
@@ -6160,6 +6975,25 @@ experimental_bearer_token = "sk-existing""#
         let reloaded = store.load().unwrap();
         assert!(reloaded.codex_app_auto_takeover);
         assert_eq!(reloaded.codex_app_auto_takeover_when_active, "immediate");
+    }
+
+    // Claude 的自动接管开关：默认关闭，老配置缺键按关闭，经 update 能写进同一份 settings.json。
+    #[test]
+    fn claude_auto_takeover_setting_is_off_by_default_and_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        assert!(!BackendSettings::default().claude_app_auto_takeover);
+        store.save(&BackendSettings::default()).unwrap();
+        let mut raw: Value = serde_json::from_slice(&std::fs::read(temp.path().join("settings.json")).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("claudeAppAutoTakeover");
+        let legacy: BackendSettings = serde_json::from_value(raw).unwrap();
+        assert!(!legacy.claude_app_auto_takeover, "缺键时必须按关闭处理");
+
+        let updated = store.update(json!({ "claudeAppAutoTakeover": true })).unwrap();
+        assert!(updated.claude_app_auto_takeover);
+        assert!(store.load().unwrap().claude_app_auto_takeover);
+        // 不影响 Codex 的开关。
+        assert!(!store.load().unwrap().codex_app_auto_takeover);
     }
 
     #[test]

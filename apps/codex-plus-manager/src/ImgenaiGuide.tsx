@@ -14,8 +14,7 @@ import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, ArrowRight, Check, ChevronDown, ChevronUp, Loader2, Play, RotateCcw, Sparkles, X } from "lucide-react";
 import { getLanguage } from "./i18n";
-import type { AgentFocus } from "./agent-focus-model";
-import { useGatewayPayload } from "./HubOverview";
+import { useGatewayPayload } from "./hub-shared";
 import { publishGatewayPayload } from "./gateway-store";
 import type { Notify } from "./gateway-ui";
 import type { GatewayPayload, GatewayResult } from "./gateway-model";
@@ -32,6 +31,7 @@ import {
   parseGuideRecord,
   recommendedModel,
   serializeGuideRecord,
+  type AgentFocus,
   type GuideProgress,
   type GuideRecord,
   type GuideStepId,
@@ -118,10 +118,12 @@ const STEP_TITLES: Record<GuideStepId, () => string> = {
 };
 
 /** 侧栏底部的进度卡：还没配好时一直在，写着下一步。 */
-export function ImgenaiGuideCard({ env, hidden, onOpen, onRecord }: {
+export function ImgenaiGuideCard({ env, hidden, cardSlot, onOpen, onRecord }: {
   env: GuideEnvironment;
   /** 指引面板开着时不重复显示，但仍挂着（要记录完成）。 */
   hidden: boolean;
+  /** 侧栏交给进度卡的挂点（设置模式侧栏无挂点时为 null，只保持挂载记录完成）。 */
+  cardSlot?: HTMLDivElement | null;
   onOpen: () => void;
   onRecord: (state: GuideRecord) => void;
 }) {
@@ -137,7 +139,7 @@ export function ImgenaiGuideCard({ env, hidden, onOpen, onRecord }: {
 
   if (hidden || !guideCardVisible(null, progress, sawIncomplete.current)) return null;
   const next = STEP_TITLES[progress.current]();
-  return (
+  const card = (
     <section aria-label={L("上手指引", "Getting started")} className="imgenai-guide-card">
       <header>
         <strong><Sparkles aria-hidden="true" size={13} />{L("上手指引", "Getting started")}</strong>
@@ -153,6 +155,7 @@ export function ImgenaiGuideCard({ env, hidden, onOpen, onRecord }: {
       </button>
     </section>
   );
+  return cardSlot === undefined ? card : cardSlot ? createPortal(card, cardSlot) : null;
 }
 
 export type GuideLocation = { route: string; extensionKey: string | null };
@@ -328,7 +331,7 @@ export function ImgenaiGuidePanel({ env, location, actions, welcome, onStart, on
     connect: () => manualConnect || onGateway ? {
       body: L("点 Codex 这一行圈出来的「默认模型」按钮，选 imgenai 下面的任意模型，选完就接入了。也可以直接点「一键接入」。",
         "Click the highlighted model button on the Codex row and pick any model under imgenai; that connects it. Or just click Connect for me."),
-      target: onGateway ? '[data-agent-row="codex"] .gw-picker-button' : '[data-nav="gateway"]',
+      target: onGateway ? '[data-agent-row="codex"] .gw-picker-button' : '[data-nav="localService"]',
       actions: (
         <>
           <button className="imgenai-guide-primary" disabled={busy} onClick={() => void connect()} type="button">{busy ? <Loader2 aria-hidden="true" className="animate-spin" size={13} /> : null}{L("一键接入", "Connect for me")}</button>
@@ -391,7 +394,7 @@ export function ImgenaiGuidePanel({ env, location, actions, welcome, onStart, on
     connect: () => ({
       body: L("这一步已完成。想换 Codex 的默认模型，到「Codex 接入」点 Codex 这一行圈出来的「默认模型」按钮，选 imgenai 下的模型。",
         "Done. To change Codex's default model, open Codex setup and click the highlighted default model button on the Codex row, then pick a model under imgenai."),
-      target: onGateway ? '[data-agent-row="codex"] .gw-picker-button' : '[data-nav="gateway"]',
+      target: onGateway ? '[data-agent-row="codex"] .gw-picker-button' : '[data-nav="localService"]',
       actions: onGateway ? null : <button className="imgenai-guide-ghost" onClick={actions.openGateway} type="button">{L("带我去", "Take me there")}<ArrowRight aria-hidden="true" size={13} /></button>,
     }),
     launch: () => ({

@@ -1,11 +1,13 @@
-//! 网关模式开启 / 关闭对 Agent 配置文件的改写与恢复，以及网关自己的供应商池、路由组。
+//! 网关模式开启 / 关闭对 Agent 配置文件的改写与恢复，以及网关自己的共享供应商、路由组。
 
 use codex_plus_core::gateway::apply::{
     ApplyContext, GroupInput, ProviderInput, codex_gateway_profile_on, codex_importable,
-    copy_claude_provider, copy_codex_provider, create_provider, delete_group, delete_provider,
+    ensure_codex_linkable,
+    copy_claude_provider, create_provider, delete_group, delete_provider,
     disable_binding, enable_binding, note_claude_switched, note_codex_switched, provider_reasoning,
     reapply_if_port_changed, refresh_enabled, reorder_providers, reset_model_selections, save_group,
-    set_provider_enabled, set_provider_metadata, set_provider_windows, update_provider,
+    set_pool_member, set_provider_enabled, set_provider_metadata, set_provider_windows,
+    update_provider,
 };
 use codex_plus_core::gateway::store::{
     AgentBinding, ClaudeRoleModels, DefaultModelSelection, GatewayStore, GroupMember, GroupMode,
@@ -59,7 +61,11 @@ fn deepseek_input() -> ProviderInput {
         strip_image_generation_tool: None,
         subscription_policy: None,
         strip_responses_image_detail: None,
+        strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
+        custom_headers: None,
     }
 }
 
@@ -81,7 +87,11 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
         strip_image_generation_tool: None,
         subscription_policy: None,
         strip_responses_image_detail: None,
+        strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
+        custom_headers: None,
     };
     create_provider(&ctx.gateway, &kimi, "preset:kimi", None).unwrap();
     std::fs::create_dir_all(&ctx.codex_home).unwrap();
@@ -124,10 +134,12 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
     // deepseek-v4-pro 由 DeepSeek 和 Kimi 两家服务，是自动组入口；kimi-k3 只有 Kimi 一家。
     assert!(object.contains_key("deepseek-v4-pro"), "{object:?}");
     assert!(object.contains_key("kimi-k3"), "{object:?}");
+    // 直连供应商默认以引用的方式在共享供应商里，它的模型也进了 Codex 的模型目录。
+    assert!(object.keys().any(|key| key.contains("gpt-direct")), "{object:?}");
     // Kimi 不认 tool_search：它名下每个模型的元数据都带 supports_search_tool=false。
-    for (key, entry) in object {
+    for key in ["deepseek-v4-pro", "kimi-k3"] {
         assert_eq!(
-            entry["supports_search_tool"],
+            object[key]["supports_search_tool"],
             json!(false),
             "{key} 应由 Kimi 上游关掉 tool_search"
         );
@@ -605,11 +617,19 @@ fn codex_catalog_keeps_single_provider_qualified_default_grouped_once() {
     let models = catalog["models"].as_array().unwrap();
     let matching: Vec<_> = models.iter().filter(|item| {
         matches!(item["slug"].as_str(), Some("deepseek/deepseek-v4-pro" | "deepseek-v4-pro"))
+            && item["visibility"] == "list"
     }).collect();
     assert_eq!(matching.len(), 1, "{matching:?}");
     assert_eq!(matching[0]["slug"], "deepseek/deepseek-v4-pro");
     assert_eq!(matching[0]["codex_plus_group_id"], "deepseek");
     assert_eq!(matching[0]["codex_plus_group"], "DeepSeek");
+    // 裸名另有一份隐藏条目：选择器里不重复，spawn_agent 指定裸名也认得（#3179）。
+    let alias = models
+        .iter()
+        .find(|item| item["slug"] == "deepseek-v4-pro")
+        .expect("bare alias in catalog");
+    assert_eq!(alias["visibility"], "hide");
+    assert_eq!(alias["codex_plus_group_id"], "deepseek");
 }
 
 #[test]
@@ -674,8 +694,10 @@ fn codex_catalog_preserves_selected_and_legacy_default_models() {
 
         let catalog = codex_catalog(ctx);
         let models = catalog["models"].as_array().unwrap();
+        // 隐藏条目（固定默认模型的裸名别名，#3179）不进 /v1/models，只比对选择器里看得到的。
         let slugs: Vec<_> = models
             .iter()
+            .filter(|entry| entry["visibility"] == "list")
             .map(|entry| entry["slug"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(slugs, expected, "{model}, selection={with_selection}");
@@ -685,7 +707,7 @@ fn codex_catalog_preserves_selected_and_legacy_default_models() {
                 matches!(
                     entry["slug"].as_str(),
                     Some("deepseek/deepseek-v4-pro" | "deepseek-v4-pro")
-                )
+                ) && entry["visibility"] == "list"
             })
             .collect();
         assert_eq!(matching.len(), 1, "{model}, selection={with_selection}");
@@ -1648,7 +1670,11 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             strip_image_generation_tool: None,
             subscription_policy: None,
             strip_responses_image_detail: None,
+            strip_responses_output_encrypted_content: None,
+            image_compress: None,
             disable_tool_search: None,
+            multi_agent: None,
+            custom_headers: None,
         },
         "",
         None,
@@ -1692,7 +1718,8 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     };
 
     let opus = model("claude-opus-5-5");
-    assert_eq!(opus["display_name"], "Claude-Opus-5-5");
+    // 破折号写法（Anthropic 原生 ID）在查表兜底里归一到点号条目，显示名来自内置资产。
+    assert_eq!(opus["display_name"], "Claude Opus 5.5");
     assert!(
         opus["supported_reasoning_levels"]
             .as_array()
@@ -1732,8 +1759,8 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             .get("codex_plus_favorite")
             .is_none()
     );
-    // 只有一家的模型照旧用裸名、不带后缀。
-    assert_eq!(model("claude-opus-5-5")["display_name"], "Claude-Opus-5-5");
+    // 只有一家的模型照旧用裸名、不带后缀（显示名来自 Anthropic 资产）。
+    assert_eq!(model("claude-opus-5-5")["display_name"], "Claude Opus 5.5");
     let group = model("group/daily");
     assert_eq!(group["display_name"], "Daily");
     assert_eq!(group["description"], "Daily · 模型组");
@@ -1778,7 +1805,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
         metadata.get("claude-opus-5-5"),
     )
     .unwrap();
-    assert_eq!(ui["displayName"], "Claude-Opus-5-5");
+    assert_eq!(ui["displayName"], "Claude Opus 5.5");
     assert!(
         ui["supportedReasoningEfforts"]
             .as_array()
@@ -1847,7 +1874,11 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
                 strip_image_generation_tool: None,
                 subscription_policy: None,
                 strip_responses_image_detail: None,
+                strip_responses_output_encrypted_content: None,
+                image_compress: None,
                 disable_tool_search: None,
+                multi_agent: None,
+                custom_headers: None,
             },
             "",
             None,
@@ -2592,7 +2623,7 @@ fn disabled_pool_account_login_is_stripped_from_codex_auth() {
     enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
     assert_eq!(read_auth()["tokens"]["account_id"], "acc-pool", "已借出");
 
-    // 用户在供应商池里停用了这个账号。
+    // 用户在共享供应商里停用了这个账号。
     ctx.gateway
         .update(|gateway| {
             let provider = gateway
@@ -2711,12 +2742,14 @@ fn gateway_provider_proxy_is_its_own_setting() {
         input: 2.0,
         cached_input: 0.1,
         output: 10.0,
+        ..Default::default()
     };
     let pro = codex_plus_core::gateway::store::ProviderPrice {
         currency: "USD".into(),
         input: 4.0,
         cached_input: 0.2,
         output: 16.0,
+        ..Default::default()
     };
     let saved = codex_plus_core::gateway::apply::set_provider_extras(
         &ctx.gateway,
@@ -2889,6 +2922,7 @@ fn providers_live_only_in_the_gateway_store() {
             ];
             binding.auto_review_model = "deepseek-2/deepseek-v4-pro".into();
             binding.title_model = "deepseek/deepseek-v4-flash".into();
+            binding.compaction_model = "deepseek-2/deepseek-v4-flash".into();
             Ok(())
         })
         .unwrap();
@@ -2904,6 +2938,7 @@ fn providers_live_only_in_the_gateway_store() {
     assert_eq!(binding.extra_models, vec!["deepseek/deepseek-v4-flash".to_string()]);
     assert_eq!(binding.auto_review_model, "");
     assert_eq!(binding.title_model, "deepseek/deepseek-v4-flash", "指向别家的不动");
+    assert_eq!(binding.compaction_model, "", "压缩模型指向它时清空，回到跟随当前模型");
     assert!(delete_provider(store, "deepseek-2").is_err());
 }
 
@@ -3082,6 +3117,67 @@ fn disabled_group_refreshes_live_agent_configs_and_goal_catalog() {
     assert_eq!(opencode_config["small_model"], "codexplus/group/daily");
 }
 
+/// #3467：按 Claude 实际绑定的目标模型路由决定是否注入 `CLAUDE_CODE_AUTO_MODE_SERVER=0`：
+/// - 命中非 Anthropic 协议或第三方 Anthropic 兼容中转时注入；
+/// - 仅当全部目标模型的候选都为指向 `https://api.anthropic.com` 的官方原生直通端点时不注入，
+///   即便共享池里还有其他无关的非 Anthropic 供应商；且 `refresh_enabled` 会将旧键从 settings.json 移除。
+#[test]
+fn claude_gateway_provider_disables_auto_mode_server_by_actual_routed_upstreams() {
+    let fixture = fixture(57411);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+
+    // 1. 预置的 DeepSeek 为 ChatCompletions：默认路由命中非 Anthropic 上游，必须注入。
+    let selected = binding();
+    enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    assert_eq!(
+        read_settings_json(ctx)["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"],
+        "0"
+    );
+
+    // 2. 新增一家第三方 Anthropic 兼容中转，并把 Claude 默认模型切到它：仍应注入。
+    let mut third_party_anthropic = deepseek_input();
+    third_party_anthropic.name = "第三方 Anthropic 中转".into();
+    third_party_anthropic.base_url = "https://relay.example.com".into();
+    third_party_anthropic.protocol = RelayProtocol::AnthropicMessages;
+    third_party_anthropic.model = "claude-relay".into();
+    third_party_anthropic.model_list = "claude-relay".into();
+    let (_, third_party_id) =
+        create_provider(&ctx.gateway, &third_party_anthropic, "custom", None).unwrap();
+    let mut relay_binding = selected.clone();
+    relay_binding.model = "claude-relay".into();
+    relay_binding.claude_roles = ClaudeRoleModels::default();
+    enable_binding(ctx, &ToolId::Claude, relay_binding).unwrap();
+    assert_eq!(
+        read_settings_json(ctx)["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"],
+        "0"
+    );
+
+    // 3. 把这家供应商改为官方原生直通端点 https://api.anthropic.com：
+    // 即使池里还有无关的 DeepSeek（ChatCompletions），Claude 实际命中的全是官方直通，
+    // refresh_enabled 后 settings.json 里的 CLAUDE_CODE_AUTO_MODE_SERVER 必须被移除。
+    let mut official_anthropic = third_party_anthropic;
+    official_anthropic.name = "Anthropic 官方".into();
+    official_anthropic.base_url = "https://api.anthropic.com".into();
+    update_provider(&ctx.gateway, &third_party_id, &official_anthropic).unwrap();
+    assert_eq!(refresh_enabled(ctx).unwrap(), 1);
+    assert!(
+        read_settings_json(ctx)["env"]
+            .get("CLAUDE_CODE_AUTO_MODE_SERVER")
+            .is_none(),
+        "切到官方原生直通 Anthropic 后，settings.json 不应残留 CLAUDE_CODE_AUTO_MODE_SERVER"
+    );
+
+    // 4. 若其中一个角色（如 haiku）路由到非官方模型，应重新注入。
+    let mut mixed_roles = ctx.gateway.load().unwrap().binding(&ToolId::Claude).unwrap().clone();
+    mixed_roles.claude_roles.haiku = "deepseek-v4-pro".into();
+    enable_binding(ctx, &ToolId::Claude, mixed_roles).unwrap();
+    assert_eq!(
+        read_settings_json(ctx)["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"],
+        "0"
+    );
+}
+
 #[test]
 fn empty_binding_keeps_qualified_provider_model_when_its_namesake_group_is_disabled() {
     let fixture = fixture(57392);
@@ -3164,7 +3260,7 @@ fn imports_copy_data_and_leave_the_direct_mode_untouched() {
     assert_eq!(relay.anthropic_auth_header, "authorization");
     assert_eq!(relay.model_list, "kimi-k2.5\nkimi-k2.5-mini");
 
-    // Codex 供应商：普通 API 供应商原样复制；官方登录账号和聚合供应商不能复制。
+    // Codex 供应商：普通 API 供应商能共享（以引用的方式，不复制）；官方登录账号和聚合供应商不能。
     let mut settings = BackendSettings::default();
     settings.relay_profiles = vec![
         RelayProfile {
@@ -3183,9 +3279,10 @@ fn imports_copy_data_and_leave_the_direct_mode_untouched() {
         },
     ];
     let before = settings.clone();
-    let copied = copy_codex_provider(&settings, "api").unwrap();
-    assert_eq!(copied.api_key, "sk-api");
-    assert!(copy_codex_provider(&settings, "agg").is_err());
+    let linkable = ensure_codex_linkable(&settings, "api").unwrap();
+    assert_eq!(linkable.api_key, "sk-api");
+    let error = ensure_codex_linkable(&settings, "agg").unwrap_err().to_string();
+    assert!(error.contains("聚合供应商"), "{error}");
     assert_eq!(
         codex_importable(&settings)
             .iter()
@@ -3193,7 +3290,7 @@ fn imports_copy_data_and_leave_the_direct_mode_untouched() {
             .collect::<Vec<_>>(),
         vec!["api"]
     );
-    assert_eq!(settings, before, "复制不改直连模式的数据");
+    assert_eq!(settings, before, "检查不改直连模式的数据");
 }
 
 #[test]
@@ -3247,7 +3344,7 @@ fn direct_relay(id: &str, model: &str) -> RelayProfile {
 }
 
 #[test]
-fn direct_aggregates_move_into_the_gateway_as_pool_providers_and_a_group() {
+fn direct_aggregates_move_into_the_gateway_as_linked_providers_and_a_group() {
     use codex_plus_core::gateway::apply::{add_provider, codex_aggregates, import_codex_aggregate};
     use codex_plus_core::settings::{
         AggregateRelayMember, AggregateRelayProfile, AggregateRelayRoute, AggregateRelayStrategy,
@@ -3277,6 +3374,11 @@ fn direct_aggregates_move_into_the_gateway_as_pool_providers_and_a_group() {
         default_relay_id: String::new(),
         sync_default_member_login: false,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
     };
     let settings = BackendSettings {
         relay_profiles: vec![
@@ -3293,25 +3395,28 @@ fn direct_aggregates_move_into_the_gateway_as_pool_providers_and_a_group() {
         ],
         ..BackendSettings::default()
     };
-    // relay-a 之前单独导入过：复用，不再复制一份。
-    let (_, imported_a) = add_provider(
-        store,
-        copy_codex_provider(&settings, "relay-a").unwrap(),
-        "codex:relay-a",
-        None,
-    )
-    .unwrap();
+    // relay-a 是旧版「加入共享供应商」复制进来的：直连供应商写进 settings.json 后原地转成引用，id 不变。
+    let (_, imported_a) =
+        add_provider(store, direct_relay("relay-a", "model-a"), "codex:relay-a", None).unwrap();
+    fixture.ctx.settings.save(&settings).unwrap();
 
     let result = import_codex_aggregate(store, &settings, "agg", None).unwrap();
-    assert_eq!(result.added, 1, "只新导入 relay-b");
+    assert_eq!(result.added, 0, "成员都以引用的方式自动在共享供应商里，不再复制");
     let gateway = store.load().unwrap();
-    let group = gateway.group(result.group.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        gateway.provider(&imported_a).unwrap().linked_codex_relay.as_deref(),
+        Some("relay-a")
+    );
+    // Codex 的聚合导入进 Codex 自己的模型组列表，不动各 Agent 共用的那份。
+    assert!(gateway.shared_groups().is_empty());
+    let codex_view = gateway.for_agent(&ToolId::Codex);
+    let group = codex_view.group(result.group.as_deref().unwrap()).unwrap();
     assert_eq!(group.name, "聚合 agg");
     assert_eq!(group.mode, GroupMode::Weighted);
     let imported_b = gateway
         .providers
         .iter()
-        .find(|provider| provider.source == "codex:relay-b")
+        .find(|provider| provider.linked_codex_relay.as_deref() == Some("relay-b"))
         .unwrap()
         .relay
         .id
@@ -3347,7 +3452,7 @@ fn direct_aggregates_move_into_the_gateway_as_pool_providers_and_a_group() {
     let again = import_codex_aggregate(store, &settings, "agg", None).unwrap();
     assert_eq!(again.added, 0);
     assert_eq!(again.group, result.group);
-    assert_eq!(store.load().unwrap().groups.len(), 1);
+    assert_eq!(store.load().unwrap().groups_for("codex").len(), 1);
 
     // 按模型聚合：成员进池就够了，不建组。
     let by_model = import_codex_aggregate(store, &settings, "by-model", None).unwrap();
@@ -3364,6 +3469,284 @@ fn direct_aggregates_move_into_the_gateway_as_pool_providers_and_a_group() {
         .map(|item| item.id)
         .collect();
     assert_eq!(listed, vec!["agg".to_string()]);
+}
+
+#[test]
+fn group_member_reorder_persists_without_replacing_settings() {
+    use codex_plus_core::gateway::apply::reorder_group_members;
+
+    let fixture = fixture(57397);
+    let store = &fixture.ctx.gateway;
+    let (gateway, id) = save_group(
+        store,
+        &GroupInput {
+            name: "Reorder fixture".into(),
+            mode: GroupMode::Rotate,
+            sticky: GroupSticky::Session,
+            members: ["a/model", "b/model", "c/model"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, model)| GroupMember {
+                    model: model.into(),
+                    weight: index as u32 + 1,
+                })
+                .collect(),
+            hide_members: true,
+            image_input_model: Some("a/model".into()),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    let mut expected = gateway.group(&id).unwrap().clone();
+    expected.members.reverse();
+    let models = ["c/model".into(), "b/model".into(), "a/model".into()];
+    reorder_group_members(store, &id, &models).unwrap();
+    assert_eq!(store.load().unwrap().group(&id), Some(&expected));
+    assert!(reorder_group_members(store, &id, &models[..2]).is_err());
+    assert_eq!(store.load().unwrap().group(&id), Some(&expected));
+}
+
+#[test]
+fn group_member_reorder_accepts_legacy_duplicate_members() {
+    use codex_plus_core::gateway::apply::reorder_group_members;
+
+    let fixture = fixture(57395);
+    let store = &fixture.ctx.gateway;
+    let (_, id) = save_group(
+        store,
+        &GroupInput {
+            name: "Duplicate fixture".into(),
+            mode: GroupMode::InOrder,
+            members: vec![GroupMember {
+                model: "a/model".into(),
+                weight: 1,
+            }],
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    // 保存组会去重；旧版本或手改的 gateway.json 里可能留着重复成员。
+    let member = |model: &str, weight| GroupMember {
+        model: model.into(),
+        weight,
+    };
+    store
+        .update(|gateway| {
+            let group = gateway
+                .groups
+                .iter_mut()
+                .find(|group| group.id == id)
+                .unwrap();
+            group.members = vec![
+                member("a/model", 1),
+                member("b/model", 2),
+                member("a/model", 3),
+            ];
+            Ok(())
+        })
+        .unwrap();
+
+    reorder_group_members(
+        store,
+        &id,
+        &["b/model".into(), "a/model".into(), "a/model".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        store.load().unwrap().group(&id).unwrap().members,
+        [member("b/model", 2), member("a/model", 1), member("a/model", 3)]
+    );
+    assert!(
+        reorder_group_members(
+            store,
+            &id,
+            &["b/model".into(), "a/model".into(), "b/model".into()]
+        )
+        .is_err(),
+        "次数对不上仍算成员已变化"
+    );
+}
+
+#[test]
+fn group_settings_save_preserves_latest_member_order() {
+    use codex_plus_core::gateway::apply::{
+        GroupSettingsInput, reorder_group_members, save_group_settings,
+    };
+
+    let fixture = fixture(57399);
+    let store = &fixture.ctx.gateway;
+    let (gateway, id) = save_group(
+        store,
+        &GroupInput {
+            name: "Settings race fixture".into(),
+            mode: GroupMode::InOrder,
+            pick: "a/model".into(),
+            image_input_model: Some("b/model".into()),
+            members: [("a/model", 1), ("b/model", 2), ("c/model", 3)]
+                .into_iter()
+                .map(|(model, weight)| GroupMember {
+                    model: model.into(),
+                    weight,
+                })
+                .collect(),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    let patch: GroupSettingsInput = serde_json::from_value(json!({
+        "id": id,
+        "sticky": "session",
+        "hideMembers": true
+    }))
+    .unwrap();
+    reorder_group_members(
+        store,
+        &id,
+        &["c/model".into(), "b/model".into(), "a/model".into()],
+    )
+    .unwrap();
+
+    save_group_settings(store, &patch).unwrap();
+
+    let mut expected = gateway.group(&id).unwrap().clone();
+    expected.members.reverse();
+    expected.sticky = GroupSticky::Session;
+    expected.hide_members = true;
+    assert_eq!(store.load().unwrap().group(&id), Some(&expected));
+}
+
+#[test]
+fn auto_group_member_reorder_preserves_disabled_slots() {
+    use codex_plus_core::gateway::apply::reorder_auto_group_members;
+    use codex_plus_core::gateway::route::auto_groups;
+
+    let fixture = fixture(57398);
+    let store = &fixture.ctx.gateway;
+    let model = "reorder-fixture";
+    let add = |name: &str| {
+        create_provider(
+            store,
+            &ProviderInput {
+                name: name.into(),
+                model: model.into(),
+                model_list: model.into(),
+                ..deepseek_input()
+            },
+            "",
+            None,
+        )
+        .unwrap();
+    };
+    let order = || {
+        auto_groups(&store.load().unwrap())
+            .into_iter()
+            .find(|group| group.name == model)
+            .unwrap()
+            .members
+            .into_iter()
+            .map(|member| member.model)
+            .collect::<Vec<_>>()
+    };
+    for name in ["a", "b", "c"] {
+        add(name);
+    }
+    assert_eq!(
+        order(),
+        [
+            "a/reorder-fixture",
+            "b/reorder-fixture",
+            "c/reorder-fixture"
+        ]
+    );
+    reorder_auto_group_members(
+        store,
+        model,
+        &[
+            "b/reorder-fixture".into(),
+            "a/reorder-fixture".into(),
+            "c/reorder-fixture".into(),
+        ],
+    )
+    .unwrap();
+    set_provider_enabled(store, "a", false).unwrap();
+    assert_eq!(order(), ["b/reorder-fixture", "c/reorder-fixture"]);
+    reorder_auto_group_members(
+        store,
+        model,
+        &["c/reorder-fixture".into(), "b/reorder-fixture".into()],
+    )
+    .unwrap();
+    set_provider_enabled(store, "a", true).unwrap();
+    assert_eq!(
+        order(),
+        [
+            "c/reorder-fixture",
+            "a/reorder-fixture",
+            "b/reorder-fixture"
+        ]
+    );
+    add("d");
+    assert_eq!(
+        order(),
+        [
+            "c/reorder-fixture",
+            "a/reorder-fixture",
+            "b/reorder-fixture",
+            "d/reorder-fixture"
+        ]
+    );
+    delete_provider(store, "a").unwrap();
+    add("a");
+    assert_eq!(
+        order(),
+        [
+            "c/reorder-fixture",
+            "b/reorder-fixture",
+            "d/reorder-fixture",
+            "a/reorder-fixture"
+        ]
+    );
+}
+
+#[test]
+fn auto_group_settings_patch_preserves_latest_fields() {
+    use codex_plus_core::gateway::apply::{
+        AutoGroupSettingsInput, save_auto_group, save_auto_group_settings,
+    };
+    use codex_plus_core::gateway::store::AutoGroupSettings;
+
+    let fixture = fixture(57396);
+    let store = &fixture.ctx.gateway;
+    let patch: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "sticky": "session",
+        "hideMembers": false
+    }))
+    .unwrap();
+    let mut latest = AutoGroupSettings {
+        mode: GroupMode::Rotate,
+        hidden: true,
+        hide_members: true,
+        pick: "kimi/deepseek-v4-pro".into(),
+        member_order: vec!["kimi".into(), "deepseek".into()],
+        extra: serde_json::from_value(json!({ "futureField": 4 })).unwrap(),
+        ..AutoGroupSettings::default()
+    };
+    save_auto_group(store, "deepseek-v4-pro", latest.clone()).unwrap();
+
+    save_auto_group_settings(store, "DeepSeek-V4-Pro", &patch).unwrap();
+    latest.sticky = GroupSticky::Session;
+    latest.hide_members = false;
+    assert_eq!(store.load().unwrap().auto_groups["deepseek-v4-pro"], latest);
+
+    let patch: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "mode": "manual",
+        "pick": " deepseek/deepseek-v4-pro "
+    }))
+    .unwrap();
+    save_auto_group_settings(store, "deepseek-v4-pro", &patch).unwrap();
+    latest.mode = GroupMode::Manual;
+    latest.pick = "deepseek/deepseek-v4-pro".into();
+    assert_eq!(store.load().unwrap().auto_groups["deepseek-v4-pro"], latest);
 }
 
 #[test]
@@ -3385,14 +3768,43 @@ fn auto_group_settings_save_and_reset_to_default() {
     assert_eq!(saved.mode, GroupMode::Manual);
     assert_eq!(saved.pick, "kimi/deepseek-v4-pro", "去掉首尾空格");
     assert!(saved.hide_members);
+    assert!(saved.member_order.is_empty());
+    let ordered = AutoGroupSettings {
+        hidden: true,
+        member_order: vec!["kimi".into()],
+        ..AutoGroupSettings::default()
+    };
+    save_auto_group(store, "deepseek-v4-pro", ordered).unwrap();
+    let reset =
+        save_auto_group_with_hidden(store, "deepseek-v4-pro", AutoGroupSettings::default(), None)
+            .unwrap();
+    assert!(reset.auto_groups["deepseek-v4-pro"].member_order.is_empty());
+    assert!(reset.auto_groups["deepseek-v4-pro"].hidden);
     // 改回默认：记录删掉，自动组回到「没改过」、跟着池子变。
     let gateway = save_auto_group(store, "deepseek-v4-pro", AutoGroupSettings::default()).unwrap();
     assert!(gateway.auto_groups.is_empty());
-    let gateway = save_auto_group_with_hidden(store, "deepseek-v4-pro", AutoGroupSettings::default(), Some(true)).unwrap();
+    let gateway = save_auto_group_with_hidden(
+        store,
+        "deepseek-v4-pro",
+        AutoGroupSettings::default(),
+        Some(true),
+    )
+    .unwrap();
     assert!(gateway.auto_groups["deepseek-v4-pro"].hidden);
-    let gateway = save_auto_group_with_hidden(store, "deepseek-v4-pro", AutoGroupSettings::default(), None).unwrap();
-    assert!(gateway.auto_groups["deepseek-v4-pro"].hidden, "恢复默认不改另一窗口的开关");
-    let gateway = save_auto_group_with_hidden(store, "deepseek-v4-pro", AutoGroupSettings::default(), Some(false)).unwrap();
+    let gateway =
+        save_auto_group_with_hidden(store, "deepseek-v4-pro", AutoGroupSettings::default(), None)
+            .unwrap();
+    assert!(
+        gateway.auto_groups["deepseek-v4-pro"].hidden,
+        "恢复默认不改另一窗口的开关"
+    );
+    let gateway = save_auto_group_with_hidden(
+        store,
+        "deepseek-v4-pro",
+        AutoGroupSettings::default(),
+        Some(false),
+    )
+    .unwrap();
     assert!(gateway.auto_groups.is_empty());
 }
 
@@ -3682,7 +4094,7 @@ fn gateway_declared_fallback_keeps_model_capability_restrictions() {
     }
 }
 
-/// #3042：供应商池里声明的图片能力要一路带到 Codex 原生目录和注入层的 modelMetadata；
+/// #3042：共享供应商里声明的图片能力要一路带到 Codex 原生目录和注入层的 modelMetadata；
 /// 纯文本模型不能借通用模板宣称收图，多家共用的一项（自动组、模型组）取各家交集。
 #[test]
 fn gateway_catalog_forwards_declared_image_input_capability() {
@@ -3783,6 +4195,168 @@ fn gateway_catalog_forwards_declared_image_input_capability() {
         assert_eq!(&ui["inputModalities"], modalities, "{slug}: {ui}");
         assert_eq!(&ui["input_modalities"], modalities, "{slug}: {ui}");
     }
+}
+
+/// #3150：模型组指定了图像输入模型，带图片的请求只发给它，目录里这一组就该收图；
+/// 原图细节按图像输入模型算。没指定的组照旧取各成员交集。编辑组时不带这个字段保留原值。
+#[test]
+fn gateway_catalog_opens_image_input_for_groups_with_image_model() {
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = fixture(57437);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    ctx.settings
+        .save(&BackendSettings {
+            relay_profiles_enabled: true,
+            ..BackendSettings::default()
+        })
+        .unwrap();
+    let (_, ark) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "Ark".into(),
+            model: "ark-vision".into(),
+            model_list: "ark-vision\nark-text\nark-text-2".into(),
+            ..deepseek_input()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+    set_provider_metadata(
+        &ctx.gateway,
+        &ark,
+        &json!({
+            "ark-vision": {"input_modalities": ["text", "image"], "supports_image_detail_original": true},
+            "ark-text": {"input_modalities": ["text"], "supports_image_detail_original": false},
+            "ark-text-2": {"input_modalities": ["text"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let text_members = vec![
+        GroupMember { model: format!("{ark}/ark-text"), weight: 1 },
+        GroupMember { model: format!("{ark}/ark-text-2"), weight: 1 },
+    ];
+    let (_, plain) = save_group(
+        &ctx.gateway,
+        &GroupInput {
+            name: "Plain".into(),
+            members: text_members.clone(),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    // 图像输入模型不是组成员（池里另一个收图的模型）也可以。
+    let (_, visual) = save_group(
+        &ctx.gateway,
+        &GroupInput {
+            name: "Visual".into(),
+            members: text_members.clone(),
+            image_input_model: Some(format!("{ark}/ark-vision")),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+
+    let plain_model = format!("group/{plain}");
+    let visual_model = format!("group/{visual}");
+    let metadata = |ctx: &ApplyContext| -> Value {
+        let settings = ctx.settings.load().unwrap();
+        let profile = settings
+            .relay_profiles
+            .iter()
+            .find(|profile| profile.id == "codex-plus-gateway")
+            .unwrap()
+            .clone();
+        serde_json::from_str(&profile.model_metadata).unwrap()
+    };
+    let meta = metadata(ctx);
+    assert_eq!(meta[plain_model.as_str()]["input_modalities"], json!(["text"]), "{meta}");
+    assert_eq!(meta[plain_model.as_str()]["supports_image_detail_original"], false);
+    assert_eq!(meta[visual_model.as_str()]["input_modalities"], json!(["text", "image"]), "{meta}");
+    assert_eq!(meta[visual_model.as_str()]["supports_image_detail_original"], true);
+    let catalog = codex_catalog(ctx);
+    let entry = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["slug"] == visual_model.as_str())
+        .cloned()
+        .unwrap();
+    assert_eq!(entry["input_modalities"], json!(["text", "image"]), "{entry}");
+
+    // 旧界面编辑组时不带 imageModel：保留原值；显式传空串才回到跟随默认。
+    save_group(
+        &ctx.gateway,
+        &GroupInput {
+            id: visual.clone(),
+            name: "Visual".into(),
+            members: text_members.clone(),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ctx.gateway.load().unwrap().group(&visual).unwrap().image_input_model,
+        format!("{ark}/ark-vision")
+    );
+    save_group(
+        &ctx.gateway,
+        &GroupInput {
+            id: visual.clone(),
+            name: "Visual".into(),
+            members: text_members.clone(),
+            image_input_model: Some(String::new()),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ctx.gateway.load().unwrap().group(&visual).unwrap().image_input_model, "");
+    // 不能把组自己设成图像输入模型。
+    assert!(
+        save_group(
+            &ctx.gateway,
+            &GroupInput {
+                id: visual.clone(),
+                name: "Visual".into(),
+                members: text_members.clone(),
+                image_input_model: Some(visual_model.clone()),
+                ..GroupInput::default()
+            },
+        )
+        .is_err()
+    );
+
+    // 图像输入模型指向的组被删掉：回到跟随默认。
+    save_group(
+        &ctx.gateway,
+        &GroupInput {
+            id: visual.clone(),
+            name: "Visual".into(),
+            members: text_members.clone(),
+            image_input_model: Some(plain_model.clone()),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    delete_group(&ctx.gateway, &plain).unwrap();
+    assert_eq!(ctx.gateway.load().unwrap().group(&visual).unwrap().image_input_model, "");
+    // 图像输入模型所在的供应商被删掉：同样清掉。
+    save_group(
+        &ctx.gateway,
+        &GroupInput {
+            id: visual.clone(),
+            name: "Visual".into(),
+            members: vec![GroupMember { model: "deepseek-v4-pro".into(), weight: 1 }],
+            image_input_model: Some(format!("{ark}/ark-vision")),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    delete_provider(&ctx.gateway, &ark).unwrap();
+    assert_eq!(ctx.gateway.load().unwrap().group(&visual).unwrap().image_input_model, "");
 }
 
 #[test]
@@ -4115,6 +4689,14 @@ fn codex_gateway_directory_snapshot_matches_published_catalog_without_connection
         serde_json::from_str::<Value>(&profile.model_windows).unwrap()
     );
     assert_eq!(snapshot.model_metadata, profile.model_metadata);
+    let published: Value = serde_json::from_str(&snapshot.model_metadata).unwrap();
+    assert_eq!(published[&profile.model]["codex_plus_agent_default"], true);
+    let mut switched = binding.clone();
+    switched.model = format!("group/{group_id}");
+    let next = codex_gateway_model_catalog(&gateway, &switched);
+    let updated_metadata: Value = serde_json::from_str(&next.model_metadata).unwrap();
+    assert_eq!(updated_metadata[&switched.model]["codex_plus_agent_default"], true);
+    assert!(updated_metadata[&profile.model].get("codex_plus_agent_default").is_none());
     assert!(snapshot.model_list.contains("new-model"));
     assert!(snapshot.model_list.contains(&format!("group/{group_id}")));
     assert!(!snapshot.model_list.contains(&binding.token));
@@ -4356,6 +4938,428 @@ fn reasoning_levels_are_edited_per_model_and_survive_provider_edits() {
     );
 }
 
+#[test]
+fn opencode_go_deepseek_metadata_drops_unsupported_medium_on_load() {
+    fn reasoning_efforts<'a>(metadata: &'a Value, model: &str) -> Vec<&'a str> {
+        metadata[model]["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|level| level["effort"].as_str().unwrap())
+            .collect()
+    }
+
+    let fixture = fixture(57399);
+    let ctx = &fixture.ctx;
+    let stale = json!({
+        "deepseek-v4.1-flash": {
+            "supported_reasoning_levels": [
+                {"effort": "low", "description": "Fast responses with lighter reasoning"},
+                {"effort": "medium", "description": "Balances speed and reasoning depth"},
+                {"effort": "high", "description": "Greater reasoning depth for complex problems"}
+            ],
+            "default_reasoning_level": "medium"
+        }
+    })
+    .to_string();
+    let valid_subset = json!({
+        "deepseek-v4.1-flash": {
+            "supported_reasoning_levels": [
+                {"effort": "low", "description": "Fast responses with lighter reasoning"},
+                {"effort": "high", "description": "Greater reasoning depth for complex problems"}
+            ],
+            "default_reasoning_level": "high"
+        }
+    })
+    .to_string();
+    let opencode = ProviderInput {
+        name: "OpenCode Go".into(),
+        base_url: "https://opencode.ai/zen/go/v1".into(),
+        protocol: RelayProtocol::ChatCompletions,
+        keys: vec!["oc_sk_test".into()],
+        model: "deepseek-v4.1-flash".into(),
+        model_list: "deepseek-v4.1-flash".into(),
+        price: None,
+        model_prices: None,
+        proxy: None,
+        strip_image_generation_tool: None,
+        subscription_policy: None,
+        strip_responses_image_detail: None,
+        strip_responses_output_encrypted_content: None,
+        image_compress: None,
+        disable_tool_search: None,
+        multi_agent: None,
+        custom_headers: None,
+    };
+    let (_, opencode_id) =
+        create_provider(&ctx.gateway, &opencode, "preset:opencode-go", None).unwrap();
+    let opencode_subset = ProviderInput {
+        name: "OpenCode Go Subset".into(),
+        ..opencode.clone()
+    };
+    let (_, opencode_subset_id) =
+        create_provider(&ctx.gateway, &opencode_subset, "preset:opencode-go", None).unwrap();
+    let zen = ProviderInput {
+        name: "OpenCode Zen".into(),
+        base_url: "https://opencode.ai/zen/v1".into(),
+        ..opencode.clone()
+    };
+    let (_, zen_id) = create_provider(&ctx.gateway, &zen, "preset:opencode", None).unwrap();
+    let other = ProviderInput {
+        name: "Generic DeepSeek".into(),
+        base_url: "https://api.deepseek.test/v1".into(),
+        model_list: "deepseek-v4.1-flash".into(),
+        ..opencode.clone()
+    };
+    let (_, other_id) = create_provider(&ctx.gateway, &other, "custom", None).unwrap();
+
+    let mut gateway = ctx.gateway.load().unwrap();
+    gateway
+        .providers
+        .iter_mut()
+        .find(|provider| provider.relay.id == opencode_id)
+        .unwrap()
+        .relay
+        .model_metadata = stale.clone();
+    gateway
+        .providers
+        .iter_mut()
+        .find(|provider| provider.relay.id == opencode_subset_id)
+        .unwrap()
+        .relay
+        .model_metadata = valid_subset.clone();
+    gateway
+        .providers
+        .iter_mut()
+        .find(|provider| provider.relay.id == zen_id)
+        .unwrap()
+        .relay
+        .model_metadata = stale.clone();
+    gateway
+        .providers
+        .iter_mut()
+        .find(|provider| provider.relay.id == other_id)
+        .unwrap()
+        .relay
+        .model_metadata = stale.clone();
+    ctx.gateway.save(&gateway).unwrap();
+
+    let gateway = ctx.gateway.load().unwrap();
+    let provider_metadata = |id: &str| {
+        let relay = &gateway
+            .providers
+            .iter()
+            .find(|provider| provider.relay.id == id)
+            .unwrap()
+            .relay;
+        serde_json::from_str::<Value>(&relay.model_metadata).unwrap()
+    };
+    let opencode_metadata = provider_metadata(&opencode_id);
+    assert_eq!(
+        reasoning_efforts(&opencode_metadata, "deepseek-v4.1-flash"),
+        ["low", "high", "max"]
+    );
+    assert_eq!(
+        opencode_metadata["deepseek-v4.1-flash"]["default_reasoning_level"],
+        "high"
+    );
+    let subset_metadata = provider_metadata(&opencode_subset_id);
+    assert_eq!(
+        reasoning_efforts(&subset_metadata, "deepseek-v4.1-flash"),
+        ["low", "high"]
+    );
+    assert_eq!(
+        subset_metadata["deepseek-v4.1-flash"]["default_reasoning_level"],
+        "high"
+    );
+    let zen_metadata = provider_metadata(&zen_id);
+    assert_eq!(
+        reasoning_efforts(&zen_metadata, "deepseek-v4.1-flash"),
+        ["low", "medium", "high"]
+    );
+    assert_eq!(
+        zen_metadata["deepseek-v4.1-flash"]["default_reasoning_level"],
+        "medium"
+    );
+    let other_metadata = provider_metadata(&other_id);
+    assert_eq!(
+        reasoning_efforts(&other_metadata, "deepseek-v4.1-flash"),
+        ["low", "medium", "high"]
+    );
+    assert_eq!(
+        other_metadata["deepseek-v4.1-flash"]["default_reasoning_level"],
+        "medium"
+    );
+
+    let opencode_model = format!("{opencode_id}/deepseek-v4.1-flash");
+    let other_model = format!("{other_id}/deepseek-v4.1-flash");
+    let binding = AgentBinding {
+        model: opencode_model.clone(),
+        ..AgentBinding::default()
+    };
+    let catalog = codex_plus_core::gateway::apply::codex_gateway_model_catalog(&gateway, &binding);
+    let metadata: Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+    assert_eq!(
+        reasoning_efforts(&metadata, &opencode_model),
+        ["low", "high", "max"]
+    );
+    assert_eq!(metadata[&opencode_model]["default_reasoning_level"], "high");
+    assert_eq!(
+        reasoning_efforts(&metadata, &other_model),
+        ["low", "medium", "high"]
+    );
+    assert_eq!(metadata[&other_model]["default_reasoning_level"], "medium");
+}
+
+#[test]
+fn opencode_go_hy4_metadata_uses_upstream_none_and_high() {
+    fn reasoning_efforts<'a>(metadata: &'a Value, model: &str) -> Vec<&'a str> {
+        metadata[model]["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|level| level["effort"].as_str().unwrap())
+            .collect()
+    }
+    fn entry_reasoning_efforts<'a>(entry: &'a Value) -> Vec<&'a str> {
+        entry["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|level| level["effort"].as_str().unwrap())
+            .collect()
+    }
+
+    let fixture = fixture(57401);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    ctx.settings
+        .save(&BackendSettings {
+            relay_profiles_enabled: true,
+            ..BackendSettings::default()
+        })
+        .unwrap();
+    let stale = json!({
+        "hy4-flash-free": {
+            "supported_reasoning_levels": [
+                {"effort": "low", "description": "Fast responses with lighter reasoning"},
+                {"effort": "medium", "description": "Balances speed and reasoning depth"},
+                {"effort": "high", "description": "Greater reasoning depth for complex problems"},
+                {"effort": "xhigh", "description": "Extra high reasoning depth"}
+            ],
+            "default_reasoning_level": "medium"
+        }
+    })
+    .to_string();
+    let valid_subset = json!({
+        "hy4-flash-free": {
+            "supported_reasoning_levels": [
+                {"effort": "high", "description": "Greater reasoning depth for complex problems"}
+            ],
+            "default_reasoning_level": "high"
+        }
+    })
+    .to_string();
+    let omitted = json!({
+        "hy4-flash-free": {
+            "codex_plus_reasoning_parameters": "omit",
+            "supported_reasoning_levels": [],
+            "default_reasoning_level": null
+        }
+    })
+    .to_string();
+    let opencode = ProviderInput {
+        name: "OpenCode Go".into(),
+        base_url: "https://opencode.ai/zen/go/v1".into(),
+        protocol: RelayProtocol::ChatCompletions,
+        keys: vec!["oc_sk_test".into()],
+        model: "hy4-flash-free".into(),
+        model_list: "hy4-flash-free".into(),
+        price: None,
+        model_prices: None,
+        proxy: None,
+        strip_image_generation_tool: None,
+        subscription_policy: None,
+        strip_responses_image_detail: None,
+        strip_responses_output_encrypted_content: None,
+        image_compress: None,
+        disable_tool_search: None,
+        multi_agent: None,
+        custom_headers: None,
+    };
+    let (_, go_id) = create_provider(&ctx.gateway, &opencode, "preset:opencode-go", None).unwrap();
+    let subset = ProviderInput {
+        name: "OpenCode Go Subset".into(),
+        ..opencode.clone()
+    };
+    let (_, subset_id) =
+        create_provider(&ctx.gateway, &subset, "preset:opencode-go", None).unwrap();
+    let no_metadata = ProviderInput {
+        name: "OpenCode Go No Metadata".into(),
+        ..opencode.clone()
+    };
+    let (_, no_metadata_id) =
+        create_provider(&ctx.gateway, &no_metadata, "preset:opencode-go", None).unwrap();
+    let omitted_provider = ProviderInput {
+        name: "OpenCode Go Omitted Reasoning".into(),
+        ..opencode.clone()
+    };
+    let (_, omitted_id) =
+        create_provider(&ctx.gateway, &omitted_provider, "preset:opencode-go", None).unwrap();
+    let zen = ProviderInput {
+        name: "OpenCode Zen".into(),
+        base_url: "https://opencode.ai/zen/v1".into(),
+        ..opencode.clone()
+    };
+    let (_, zen_id) = create_provider(&ctx.gateway, &zen, "preset:opencode", None).unwrap();
+
+    let mut gateway = ctx.gateway.load().unwrap();
+    for (id, metadata) in [
+        (go_id.as_str(), &stale),
+        (subset_id.as_str(), &valid_subset),
+        (omitted_id.as_str(), &omitted),
+        (zen_id.as_str(), &stale),
+    ] {
+        gateway
+            .providers
+            .iter_mut()
+            .find(|provider| provider.relay.id == id)
+            .unwrap()
+            .relay
+            .model_metadata = metadata.clone();
+    }
+    gateway
+        .providers
+        .iter_mut()
+        .find(|provider| provider.relay.id == no_metadata_id)
+        .unwrap()
+        .relay
+        .model_metadata
+        .clear();
+    ctx.gateway.save(&gateway).unwrap();
+
+    let gateway = ctx.gateway.load().unwrap();
+    let provider_metadata = |id: &str| {
+        let relay = &gateway
+            .providers
+            .iter()
+            .find(|provider| provider.relay.id == id)
+            .unwrap()
+            .relay;
+        serde_json::from_str::<Value>(&relay.model_metadata).unwrap()
+    };
+    let go_metadata = provider_metadata(&go_id);
+    assert_eq!(
+        reasoning_efforts(&go_metadata, "hy4-flash-free"),
+        ["none", "high"]
+    );
+    assert_eq!(
+        go_metadata["hy4-flash-free"]["default_reasoning_level"],
+        "high"
+    );
+
+    let subset_metadata = provider_metadata(&subset_id);
+    assert_eq!(
+        reasoning_efforts(&subset_metadata, "hy4-flash-free"),
+        ["high"]
+    );
+    assert_eq!(
+        subset_metadata["hy4-flash-free"]["default_reasoning_level"],
+        "high"
+    );
+
+    let omitted_metadata = provider_metadata(&omitted_id);
+    assert!(reasoning_efforts(&omitted_metadata, "hy4-flash-free").is_empty());
+    assert!(omitted_metadata["hy4-flash-free"]["default_reasoning_level"].is_null());
+
+    let zen_metadata = provider_metadata(&zen_id);
+    assert_eq!(
+        reasoning_efforts(&zen_metadata, "hy4-flash-free"),
+        ["low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(
+        zen_metadata["hy4-flash-free"]["default_reasoning_level"],
+        "medium"
+    );
+
+    let model = format!("{go_id}/hy4-flash-free");
+    let binding = AgentBinding {
+        model: model.clone(),
+        ..AgentBinding::default()
+    };
+    let catalog = codex_plus_core::gateway::apply::codex_gateway_model_catalog(&gateway, &binding);
+    let metadata: Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+    assert_eq!(reasoning_efforts(&metadata, &model), ["none", "high"]);
+    assert_eq!(metadata[&model]["default_reasoning_level"], "high");
+    assert!(
+        metadata[&model]["display_name"]
+            .as_str()
+            .unwrap()
+            .starts_with("Hy4-Flash-Free")
+    );
+
+    // 没有保存任何 HY4 元数据时也不能退化成 GPT-5.5。
+    let model = format!("{no_metadata_id}/hy4-flash-free");
+    let binding = AgentBinding {
+        model: model.clone(),
+        ..AgentBinding::default()
+    };
+    let catalog = codex_plus_core::gateway::apply::codex_gateway_model_catalog(&gateway, &binding);
+    let metadata: Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+    assert_eq!(reasoning_efforts(&metadata, &model), ["none", "high"]);
+    assert_eq!(metadata[&model]["default_reasoning_level"], "high");
+    assert!(
+        metadata[&model]["display_name"]
+            .as_str()
+            .unwrap()
+            .starts_with("Hy4-Flash-Free")
+    );
+
+    // 实际写入 Codex 的原生目录也要有 HY4 身份与档位，不能只修 UI 元数据。
+    enable_binding(ctx, &ToolId::Codex, binding.clone()).unwrap();
+    let native_catalog = codex_catalog(ctx);
+    let native_entry = |id: &str| {
+        let slug = format!("{id}/hy4-flash-free");
+        native_catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["slug"] == slug)
+            .cloned()
+            .unwrap_or_else(|| panic!("目录里没有 {slug}：{native_catalog}"))
+    };
+    let entry = native_entry(&no_metadata_id);
+    assert_eq!(entry_reasoning_efforts(&entry), ["none", "high"]);
+    assert_eq!(entry["default_reasoning_level"], "high");
+    assert!(entry["display_name"].as_str().unwrap().contains("Hy4-Flash-Free"));
+    assert!(!entry["description"].as_str().unwrap().contains("GPT-5.5"));
+    assert!(
+        !entry["base_instructions"]
+            .as_str()
+            .unwrap()
+            .contains("based on GPT-5")
+    );
+    assert!(
+        !entry["model_messages"]["instructions_template"]
+            .as_str()
+            .unwrap()
+            .contains("based on GPT-5")
+    );
+
+    // 有效的用户子集与其它供应商的旧能力都不能被目录补丁扩大或改写。
+    assert_eq!(
+        entry_reasoning_efforts(&native_entry(&subset_id)),
+        ["high"]
+    );
+    let omitted_entry = native_entry(&omitted_id);
+    assert!(entry_reasoning_efforts(&omitted_entry).is_empty());
+    assert!(omitted_entry["default_reasoning_level"].is_null());
+    assert_eq!(
+        entry_reasoning_efforts(&native_entry(&zen_id)),
+        ["low", "medium", "high", "xhigh"]
+    );
+}
+
 /// #228：网关供应商的「移除托管生图工具」随新建写入，编辑时不传沿用原值，传了才改。
 #[test]
 fn gateway_provider_keeps_strip_image_generation_tool_across_edits() {
@@ -4388,6 +5392,51 @@ fn gateway_provider_keeps_strip_image_generation_tool_across_edits() {
     let off = ProviderInput { strip_image_generation_tool: Some(false), ..input };
     update_provider(&store, &id, &off).unwrap();
     assert!(!relay(&store).strip_image_generation_tool);
+}
+
+/// 「不发送 output.encrypted_content」随新建写入；编辑时能保留、关闭并再次打开。
+#[test]
+fn gateway_provider_roundtrips_strip_output_encrypted_content_across_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = GatewayStore::at(temp.path().join("gateway.json"));
+    let input = ProviderInput {
+        protocol: RelayProtocol::Responses,
+        strip_responses_output_encrypted_content: Some(true),
+        ..deepseek_input()
+    };
+    let (_, id) = create_provider(&store, &input, "", None).unwrap();
+    let relay = |store: &GatewayStore| {
+        store
+            .load()
+            .unwrap()
+            .providers
+            .into_iter()
+            .find(|provider| provider.relay.id == id)
+            .unwrap()
+            .relay
+    };
+    assert!(relay(&store).strips_responses_output_encrypted_content());
+
+    let keep = ProviderInput {
+        strip_responses_output_encrypted_content: None,
+        ..input.clone()
+    };
+    update_provider(&store, &id, &keep).unwrap();
+    assert!(relay(&store).strips_responses_output_encrypted_content());
+
+    let off = ProviderInput {
+        strip_responses_output_encrypted_content: Some(false),
+        ..input.clone()
+    };
+    update_provider(&store, &id, &off).unwrap();
+    assert!(!relay(&store).strip_responses_output_encrypted_content);
+
+    let on = ProviderInput {
+        strip_responses_output_encrypted_content: Some(true),
+        ..input
+    };
+    update_provider(&store, &id, &on).unwrap();
+    assert!(relay(&store).strips_responses_output_encrypted_content());
 }
 
 #[test]
@@ -4630,7 +5679,11 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
             strip_image_generation_tool: None,
             subscription_policy: None,
             strip_responses_image_detail: None,
+            strip_responses_output_encrypted_content: None,
+            image_compress: None,
             disable_tool_search: None,
+            multi_agent: None,
+            custom_headers: None,
         },
         "",
         None,
@@ -5008,4 +6061,194 @@ fn gateway_rewrite_keeps_live_mcp_edits_with_or_without_preserve_setting() {
         );
         assert!(config.contains("command = \"my-tool\""), "{config}");
     }
+}
+
+/// Claude「供应商」页的开关：一次改 Claude Desktop 和 Claude Code 两份排除名单，不接入、不断开；
+/// 没接入过的 Agent 也记下名单，供应商不存在时报错、什么都不改。
+#[test]
+fn set_pool_member_updates_both_claude_bindings_without_connecting() {
+    // 整个 fixture 留在作用域里：解构时丢掉 `_temp` 会当场删掉临时目录。
+    let fixture = fixture(29597);
+    let ctx = &fixture.ctx;
+    let agents = [ToolId::parse("claude-desktop"), ToolId::Claude];
+    set_pool_member(&ctx.gateway, &agents, "deepseek", false).unwrap();
+    let gateway = ctx.gateway.load().unwrap();
+    for agent in &agents {
+        let binding = gateway.binding(agent).unwrap();
+        assert_eq!(binding.pool_exclude, vec!["deepseek".to_string()], "{}", agent.as_str());
+        assert!(!binding.enabled, "只改名单，不接入 {}", agent.as_str());
+    }
+    // Claude Code 的 settings.json 没被写成经本地服务。
+    assert!(!ctx.claude.claude_home.join("settings.json").exists());
+
+    // 再关一次不重复记；重新打开从两份名单里都去掉。
+    set_pool_member(&ctx.gateway, &agents, "deepseek", false).unwrap();
+    assert_eq!(ctx.gateway.load().unwrap().binding(&ToolId::Claude).unwrap().pool_exclude.len(), 1);
+    set_pool_member(&ctx.gateway, &agents, "deepseek", true).unwrap();
+    let gateway = ctx.gateway.load().unwrap();
+    for agent in &agents {
+        assert!(gateway.binding(agent).unwrap().pool_exclude.is_empty(), "{}", agent.as_str());
+    }
+
+    assert!(set_pool_member(&ctx.gateway, &agents, "missing", false).is_err());
+    assert!(ctx.gateway.load().unwrap().binding(&ToolId::Claude).unwrap().pool_exclude.is_empty());
+}
+
+/// #3486：聚合网关必须保留供应商级与模型级 Multi-Agent 协议选择，多供应商组收敛为 v1，
+/// 且生成的目录含 v1 条目时自动压下 `[features] multi_agent_v2`，避免第三方上游报 409 owner 冲突。
+#[test]
+fn codex_gateway_preserves_multi_agent_v1_narrows_groups_and_gates_feature_flag() {
+    let fixture = fixture(57410);
+    let ctx = &fixture.ctx;
+
+    // 预置用户已手动开启 `[features] multi_agent_v2 = true` 的 live config.toml。
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    std::fs::write(
+        ctx.codex_home.join("config.toml"),
+        "model = \"old\"\n[features]\nmulti_agent_v2 = true\n",
+    )
+    .unwrap();
+
+    // 供应商 A（第三方 Responses）：供应商级设为 v1，同时单独把某模型覆盖为 disabled。
+    let (_, relay_a_id) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "RelayA".into(),
+            base_url: "https://relay-a.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            keys: vec!["sk-a".into()],
+            model: "gpt-6.1-sol".into(),
+            model_list: "gpt-6.1-sol\ngpt-6.2-sol".into(),
+            multi_agent: Some("v1".into()),
+            ..Default::default()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+
+    // 验证 update_provider 不传 multi_agent 时保留原有 v1 设置。
+    update_provider(
+        &ctx.gateway,
+        &relay_a_id,
+        &ProviderInput {
+            name: "RelayA".into(),
+            base_url: "https://relay-a.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            keys: Vec::new(),
+            model: "gpt-6.1-sol".into(),
+            model_list: "gpt-6.1-sol\ngpt-6.2-sol".into(),
+            multi_agent: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let loaded = ctx.gateway.load().unwrap();
+    assert_eq!(loaded.provider(&relay_a_id).unwrap().relay.multi_agent, "v1");
+
+    // 供应商 B：显式 v2，与 A 共享 gpt-6.1-sol 形成自动组，并有独占模型 gpt-b-only。
+    let (_, relay_b_id) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "RelayB".into(),
+            base_url: "https://relay-b.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            keys: vec!["sk-b".into()],
+            model: "gpt-6.1-sol".into(),
+            model_list: "gpt-6.1-sol\ngpt-b-only".into(),
+            multi_agent: Some("v2".into()),
+            ..Default::default()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+
+    // 供应商 C：同样 v2，与 B 组成跨供应商模型组（即使两者都是 v2，跨上游仍应收敛到 v1）。
+    let (_, relay_c_id) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "RelayC".into(),
+            base_url: "https://relay-c.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            keys: vec!["sk-c".into()],
+            model: "gpt-c-only".into(),
+            model_list: "gpt-c-only".into(),
+            multi_agent: Some("v2".into()),
+            ..Default::default()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+
+    ctx.gateway
+        .update(|gateway| {
+            gateway.auto_models = true;
+            // 给 RelayA 的 gpt-6.2-sol 单独设模型级 disabled，验证模型级 > 供应商级。
+            if let Some(provider) = gateway
+                .providers
+                .iter_mut()
+                .find(|provider| provider.relay.id == relay_a_id)
+            {
+                provider.relay.model_metadata =
+                    r#"{"gpt-6.2-sol":{"multi_agent_version":"disabled"}}"#.to_string();
+            }
+            gateway.groups.push(codex_plus_core::gateway::store::GatewayGroup {
+                id: "mix-v2".into(),
+                name: "Mix V2".into(),
+                mode: codex_plus_core::gateway::store::GroupMode::InOrder,
+                members: vec![
+                    codex_plus_core::gateway::store::GroupMember {
+                        model: format!("{relay_b_id}/gpt-b-only"),
+                        weight: 1,
+                    },
+                    codex_plus_core::gateway::store::GroupMember {
+                        model: format!("{relay_c_id}/gpt-c-only"),
+                        weight: 1,
+                    },
+                ],
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+
+    let mut codex_binding = binding();
+    codex_binding.model = format!("{relay_a_id}/gpt-6.1-sol");
+    enable_binding(ctx, &ToolId::Codex, codex_binding).unwrap();
+
+    // 1. config.toml 的 [features] multi_agent_v2 应被压下为 false。
+    let config_text = codex_config(ctx);
+    let parsed_config: toml::Value = toml::from_str(&config_text).unwrap();
+    assert_eq!(
+        parsed_config["features"]["multi_agent_v2"].as_bool(),
+        Some(false),
+        "含 v1 条目的聚合目录必须压下 features.multi_agent_v2：{config_text}"
+    );
+
+    // 2. 生成的 codex-plus-gateway.json 逐条校验 multi_agent_version。
+    let catalog_path = parsed_config["model_catalog_json"].as_str().unwrap();
+    let catalog_full = if std::path::Path::new(catalog_path).is_absolute() {
+        std::path::PathBuf::from(catalog_path)
+    } else {
+        ctx.codex_home.join(catalog_path)
+    };
+    let catalog: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&catalog_full).unwrap()).unwrap();
+    let find_version = |slug: &str| {
+        catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["slug"].as_str() == Some(slug))
+            .and_then(|item| item["multi_agent_version"].as_str())
+            .map(str::to_string)
+    };
+    assert_eq!(find_version(&format!("{relay_a_id}/gpt-6.1-sol")).as_deref(), Some("v1"));
+    assert_eq!(find_version("gpt-6.2-sol").as_deref(), Some("disabled"));
+    assert_eq!(find_version(&format!("{relay_b_id}/gpt-6.1-sol")).as_deref(), Some("v2"));
+    assert_eq!(find_version("gpt-b-only").as_deref(), Some("v2"));
+    assert_eq!(find_version("gpt-6.1-sol").as_deref(), Some("v1"), "多供应商自动组应收敛为 v1");
+    assert_eq!(find_version("group/mix-v2").as_deref(), Some("v1"), "跨供应商模型组即使全 v2 也应收敛为 v1");
 }

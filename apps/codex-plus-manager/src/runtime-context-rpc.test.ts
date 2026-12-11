@@ -19,6 +19,7 @@ function runtime() {
     gatewayEnabled: false,
     gatewayFailure: "",
     clientFailure: "",
+    resumeWait: Promise.resolve(),
     chain: async (value: any) => value,
     hangRequests: new Set<string>(),
   };
@@ -61,6 +62,7 @@ function runtime() {
     },
     async resumeThread(params: any) {
       calls.push({ method: "resumeThread", params });
+      await state.resumeWait;
     },
   };
   const create = new Function("window", "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
@@ -70,14 +72,15 @@ function runtime() {
     "runCodexPlusExtensionCallback", "codexPlusRpcMiddlewareTimeoutMsOverride",
     `${source}\nreturn { decode: codexPlusRpcDecode, install: installCodexPlusRpcFrameInterceptor };`);
   const listeners = new Map();
-  const api = create(window, listeners, interceptors, (_name: string, value: any) => state.chain(value),
+  const install = (catalog?: Map<string, number>) => create(window, listeners, interceptors, (_name: string, value: any) => state.chain(value),
     (_key: string, message: string) => failures.push(message), (message: string) => toasts.push(message),
     () => state.enabled,
     async (method: string, params: any, hostId: string) => {
       calls.push({ method: "prepare", requestMethod: method, params, hostId });
       if (state.startFailure) throw new Error(state.startFailure);
-      return { ...params, config: { ...params.config, model_context_window: 262144,
-        model_auto_compact_token_limit: 235929 } };
+      const contextWindow = catalog?.get(params.collaborationMode.settings.model) ?? 262144;
+      return { ...params, config: { ...params.config, model_context_window: contextWindow,
+        model_auto_compact_token_limit: Math.floor(contextWindow * 0.9) } };
     },
     async (hostId: string) => {
       assert.equal(hostId, "local");
@@ -90,7 +93,9 @@ function runtime() {
       await sendRequest("thread/read", { threadId: params.threadId }, { timeoutMs: 5000 });
       await sendRequest("thread/resume", { threadId: params.threadId, excludeTurns: true }, { timeoutMs: 5000 });
       await sendRequest("thread/unsubscribe", { threadId: params.threadId }, { timeoutMs: 5000 });
-      await sendRequest("thread/resume", { threadId: params.threadId, config: { model_context_window: 262144 } });
+      const contextWindow = catalog?.get(params.collaborationMode.settings.model);
+      const config = contextWindow ? { model_context_window: contextWindow, model_auto_compact_token_limit: Math.floor(contextWindow * 0.9) } : { model_context_window: 262144 };
+      await sendRequest("thread/resume", { threadId: params.threadId, config });
     },
     () => state.gatewayEnabled,
     async (_method: string, params: any, _host: string, sendRequest: any) => {
@@ -100,6 +105,7 @@ function runtime() {
     },
     (_key: string, _name: string, run: () => any) => ({ ok: true, value: run() }),
     40);
+  const api = install();
   const settle = async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -108,7 +114,7 @@ function runtime() {
     target.postMessage(["push", ["pipeline", receiver, ["subscribe"], [{
       type: "notification", key: { hostId }, methods: [["turn/completed"]], listener: ["export", -3],
     }]]]);
-  return { api, window, port, sent, received, calls, state, toasts, failures, listeners, interceptors, subscribe, settle };
+  return { api, install, window, port, sent, received, calls, state, toasts, failures, listeners, interceptors, subscribe, settle };
 }
 
 function startFrame(receiver = -19): Frame {
@@ -130,6 +136,20 @@ function turnFrame(hostId: string | undefined = "local"): Frame {
 }
 
 describe("runtime context through host RPC", () => {
+  it("opens session maintenance from the pending journal notice only when clicked", async () => {
+    const notices: any[] = [];
+    const requests: any[] = [];
+    const notify = new Function("window", "showToast", "postJson", `${source}\nreturn codexPlusRpcRejectNotice;`)(
+      {}, (_message: string, options: any) => notices.push(options),
+      (route: string, payload: any) => { requests.push({ route, payload }); return { status: "ok" }; });
+    notify("普通错误");
+    assert.equal(notices[0].onAction, undefined);
+    notify("Provider sync recovery is pending: fixture");
+    assert.equal(notices[1].actionLabel, "打开会话维护");
+    assert.deepEqual(requests, []);
+    await notices[1].onAction();
+    assert.deepEqual(requests, [{ route: "/manager/open", payload: { page: "sessions" } }]);
+  });
   it("passes the original frame through when the gateway client cannot be found", async () => {
     const env = runtime();
     env.state.enabled = false;
@@ -215,12 +235,33 @@ describe("runtime context through host RPC", () => {
     env.port.postMessage(frame);
     await env.settle();
     assert.deepEqual(env.calls.map((call) => call.method),
-      ["refresh", "thread/read", "thread/resume", "unsubscribeInactiveConversation", "thread/unsubscribe", "resumeThread"]);
+      ["refresh", "thread/read", "thread/resume", "thread/unsubscribe", "resumeThread"]);
     assert.deepEqual(env.calls[0].host, { hostId: "local" });
-    assert.equal(env.calls[3].threadId, "thread");
-    assert.equal(env.calls[5].params.config.model_context_window, 262144);
-    assert.equal(env.sent.at(-1)![0], "resolve");
-    assert.equal(env.sent.at(-1)![2].resume.conversationId, "thread");
+    assert.equal(env.calls[3].params.threadId, "thread");
+    assert.equal(env.calls[4].params.config.model_context_window, 262144);
+    assert.deepEqual(env.sent[0], ["resolve", 7, { ...frame[2], conversationId: ["promise", -0.25] }]);
+    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
+  });
+
+  it("lets a same-port interrupt through while the next turn waits for context", async () => {
+    const env = runtime();
+    let resume!: () => void;
+    env.state.resumeWait = new Promise<void>((resolve) => { resume = resolve; });
+    env.subscribe("local");
+    env.port.postMessage(turnFrame());
+    try {
+      await env.settle();
+      assert.equal(env.calls.at(-1)?.method, "resumeThread");
+      const interrupt: Frame = ["push", ["pipeline", -19, ["sendRequest"],
+        ["turn/interrupt", { threadId: "thread", turnId: "running" }]]];
+      env.port.postMessage(interrupt);
+      assert.deepEqual(env.sent.at(-1), interrupt);
+      assert.equal(env.sent.some((frame) => frame[0] === "resolve" && frame[1] === -0.25), false);
+    } finally {
+      resume();
+      await env.settle();
+    }
+    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
   });
 
   it("waits for an existing push queue, then lets preflight RPC progress", async () => {
@@ -241,17 +282,21 @@ describe("runtime context through host RPC", () => {
     release();
     await env.settle();
     assert.equal(env.sent[0], first);
-    assert.equal(env.sent[1], later);
-    assert.equal(env.sent.at(-1)![0], "resolve");
+    assert.equal(env.sent[2], later);
+    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
     assert.equal(env.calls.at(-1).method, "resumeThread");
   });
 
   it("rejects a failed refresh without sending the original turn", async () => {
     const env = runtime();
     env.state.refreshFailure = "window refresh failed";
-    env.port.postMessage(turnFrame());
+    const frame = turnFrame();
+    env.port.postMessage(frame);
     await env.settle();
-    assert.deepEqual(env.sent, [["reject", 7, ["error", "Error", "window refresh failed"]]]);
+    assert.deepEqual(env.sent, [
+      ["resolve", 7, { ...frame[2], conversationId: ["promise", -0.25] }],
+      ["reject", -0.25, ["error", "Error", "window refresh failed"]],
+    ]);
     assert.deepEqual(env.toasts, ["window refresh failed"]);
   });
 
@@ -381,10 +426,63 @@ describe("runtime context through host RPC", () => {
   it("upgrades an older interceptor without wrapping it", () => {
     const env = runtime();
     const original = env.window.__codexPlusRpcFrameInterceptor.original;
-    env.window.__codexPlusRpcFrameInterceptor.version = 18;
+    env.window.__codexPlusRpcFrameInterceptor.version = 19;
     env.api.install();
-    assert.equal(env.window.__codexPlusRpcFrameInterceptor.version, 19);
+    assert.equal(env.window.__codexPlusRpcFrameInterceptor.version, 22);
     assert.equal(env.window.__codexPlusRpcFrameInterceptor.original, original);
+  });
+
+  it("uses the reinjected catalog for both a new conversation and the same idle thread (#3206)", async () => {
+    const env = runtime();
+    const patched = env.window.MessagePort.prototype.postMessage;
+    env.subscribe("local");
+    const old = new Map([["supplier/model", 272000], ["supplier/other", 400000]]);
+    env.install(old);
+    const current = new Map(old);
+    env.install(current);
+    current.set("supplier/new", 1048576);
+    for (const [index, [model, size]] of ([["supplier/model", 500000], ["supplier/model", 272000],
+      ["supplier/other", 400000], ["supplier/new", 1048576]] as const).entries()) {
+      current.set(model, size);
+      const start = startFrame();
+      start[1][3][0].collaborationMode.settings.model = model;
+      env.port.postMessage(start);
+      await env.settle();
+      const config = { model_context_window: size, model_auto_compact_token_limit: Math.floor(size * 0.9) };
+      assert.deepEqual(env.sent.at(-1)![1][3][0].config, { "features.web_search": false, ...config });
+      assert.equal(env.sent.at(-1)![1][3][1], start[1][3][1]);
+      const turn = turnFrame();
+      turn[2].start.request.collaborationMode.settings.model = model;
+      env.port.postMessage(turn);
+      await env.settle();
+      assert.deepEqual(env.calls.at(-1).params, { threadId: "thread", config });
+      assert.deepEqual(env.sent.at(-1), ["resolve", -0.25 - index, "thread"]);
+    }
+    assert.equal(env.window.MessagePort.prototype.postMessage, patched);
+  });
+
+  it("replans a queued start and turn against the catalog installed before the port drains", async () => {
+    const env = runtime();
+    env.install(new Map([["supplier/model", 272000]]));
+    env.subscribe("local");
+    let release!: () => void;
+    env.interceptors.set("codex/request", true);
+    env.state.chain = async (value) => {
+      if (value.method === "hooks/list") await new Promise<void>((resolve) => { release = resolve; });
+      return value;
+    };
+    env.port.postMessage(["push", ["pipeline", -19, ["sendRequest"], ["hooks/list", {}]]]);
+    await env.settle();
+    const turn = turnFrame();
+    env.port.postMessage(startFrame());
+    env.port.postMessage(turn);
+    env.install(new Map([["supplier/model", 500000]]));
+    release();
+    await env.settle();
+    const start = env.sent.find((frame) => frame[1]?.[2]?.[0] === "startConversation")!;
+    assert.equal(start[1][3][0].config.model_context_window, 500000);
+    assert.deepEqual(env.calls.at(-1).params.config, { model_context_window: 500000, model_auto_compact_token_limit: 450000 });
+    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
   });
 
   it("skips remote, unknown, steer-only and disabled context turns synchronously", () => {
@@ -414,6 +512,7 @@ describe("runtime context through host RPC", () => {
 
   it("forwards a hung context frame unchanged after the middleware timeout (issue #3098)", async () => {
     const env = runtime();
+    env.state.enabled = false;
     env.state.gatewayEnabled = true;
     env.state.hangRequests.add("gateway/check");
     const frame = turnFrame();
@@ -421,5 +520,22 @@ describe("runtime context through host RPC", () => {
     await new Promise((resolve) => setTimeout(resolve, 150));
     assert.equal(env.sent.at(-1), frame, "超时后原帧必须原样发出，不能让端口队列卡死");
     assert.ok(env.failures.some((failure) => failure.includes("超时")));
+  });
+
+  it("does not release a required context turn on the extension timeout", async () => {
+    const env = runtime();
+    let resume!: () => void;
+    env.state.resumeWait = new Promise((resolve) => { resume = resolve; });
+    const frame = turnFrame();
+    delete frame[2].start.request.threadId;
+    env.port.postMessage(frame);
+    await new Promise((resolve) => setTimeout(resolve, 85));
+    assert.equal(env.calls.at(-1).method, "resumeThread");
+    assert.equal(env.calls[0].params.threadId, "thread");
+    assert.deepEqual(env.sent[0], ["resolve", 7, { ...frame[2], conversationId: ["promise", -0.25] }]);
+    assert.equal(env.sent.some((item) => item[0] === "resolve" && item[1] === -0.25), false);
+    resume();
+    await env.settle();
+    assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
   });
 });

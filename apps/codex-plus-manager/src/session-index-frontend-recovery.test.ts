@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { readAppSource } from "./app-source.test-helper.ts";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const fragments = path.join(root, "assets/inject/renderer-inject");
@@ -159,8 +160,24 @@ test("hidden windows and unavailable native APIs return content-free diagnostic 
   assert.equal(completed.status, "completed"); assert.equal(completed.reason, null);
 });
 
-test("the default-off recovery switch is exposed in both settings UIs and uses the backend mapping", () => {
-  const app = readFileSync(path.join(root, "apps/codex-plus-manager/src/App.tsx"), "utf8");
+test("Codex 26.1201+ (rspack) explicitly retires recovery without touching the page or native state", async () => {
+  const h = harness();
+  h.context.codexAppAssetUrl = () => "";
+  h.context.codexRspackRuntime = async () => ({ c: {}, m: {} });
+  const result = await h.run();
+  assert.equal(result.status, "unavailable"); assert.equal(result.reason, "native_history_paginated");
+  assert.equal(h.fetches, 0); assert.equal(h.scopeReads, 0); assert.equal(h.pageTouches, 0);
+  assert.equal(h.calls.length, 0); assert.equal(h.metadataCalls.length, 0);
+  // 旧版（还能按前缀找到 app-initial）照旧补载。
+  const legacy = harness();
+  legacy.context.codexRspackRuntime = async () => ({ c: {}, m: {} });
+  assert.equal((await legacy.run()).status, "completed");
+  const rust = readFileSync(path.join(root, "crates/codex-plus-core/src/history_turn_recovery.rs"), "utf8");
+  assert.match(rust, /"native_history_paginated"/);
+});
+
+test("the default-off recovery switch is exposed in the Codex settings page and uses the backend mapping", () => {
+  const app = readAppSource();
   const styles = readFileSync(path.join(fragments, "10-style.js"), "utf8");
   const backend = readFileSync(path.join(fragments, "40-backend-settings.js"), "utf8");
   const catalog = JSON.parse(readFileSync(path.join(root, "crates/codex-plus-core/assets/enhancement-settings.json"), "utf8"));
@@ -168,12 +185,12 @@ test("the default-off recovery switch is exposed in both settings UIs and uses t
   assert.equal(entries.length, 1);
   assert.equal(entries[0].group, "chat");
   assert.equal(entries[0].control, "bool");
-  assert.deepEqual(entries[0].surfaces, ["manager", "codex"]);
+  // 管理器只留增强总开关；这个开关只在 Codex 里的 Codex++ 设置页里。
+  assert.deepEqual(entries[0].surfaces, ["codex"]);
   assert.notEqual(entries[0].masterGated, false);
   assert.equal(entries[0].title, "历史轮次补载（实验）");
   assert.match(app, /codexAppHistoryTurnRecovery: boolean/);
   assert.match(app, /codexAppHistoryTurnRecovery: false/);
-  assert.match(app, /managerBuiltinCards\(group\.id, enhancementPlatform\)\.map\(renderBuiltin\)/);
   assert.match(styles, /historyTurnRecovery: false/);
   assert.match(styles, /historyTurnRecovery: "codexAppHistoryTurnRecovery"/);
   assert.match(backend, /renderCodexPlusSettingsCatalogSections\(\)/);

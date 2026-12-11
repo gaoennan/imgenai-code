@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ArchiveRestore, Check, Copy, EyeOff, Loader2, RefreshCw, Trash2 } from "lucide-react";
+import { ArchiveRestore, Check, Copy, ExternalLink, EyeOff, Loader2, RefreshCw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
-import { ExtensionCard, githubAvatar } from "./ExtensionCard";
-import { CxBadge, CxCard, CxEmpty, CxSection } from "./cx-layout";
+import { ExtensionCard, ExtensionDetailDialog, githubAvatar, type ExtensionDetailInfo } from "./ExtensionCard";
+import { extensionDeepLinkUrl } from "./ExtensionEcosystem";
+import { CxBadge } from "./cx-layout";
 import { MenuItem } from "./ManagementPages";
-import { useEscapeLayer } from "./use-escape-layer";
-import { errorText } from "./CommunityExtensionsPanel";
+import { errorText } from "./lib/utils";
+import { useModalShell } from "./use-modal-shell";
 import "./CommunityExtensionsPanel.css";
 
 // 与 crates/codex-plus-core/src/extension_publish.rs 的 list_published 对应。
 type PublishedEntry = {
   repo: string;
+  name: string | null;
   url: string;
   description: string;
   stars: number;
@@ -38,6 +40,7 @@ export function MyPublishedPanel({ onOpenUrl, search = "" }: { onOpenUrl: (url: 
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [detailEntry, setDetailEntry] = useState<PublishedEntry | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -76,7 +79,7 @@ export function MyPublishedPanel({ onOpenUrl, search = "" }: { onOpenUrl: (url: 
   const [deleting, setDeleting] = useState<PublishedEntry | null>(null);
 
   const query = search.trim().toLocaleLowerCase();
-  const entries = (listing?.entries ?? []).filter((entry) => !query || [entry.repo, entry.id ?? "", entry.description].join(" ").toLocaleLowerCase().includes(query));
+  const entries = (listing?.entries ?? []).filter((entry) => !query || [entry.name, entry.repo, entry.id, entry.description].join(" ").toLocaleLowerCase().includes(query));
   const row = (entry: PublishedEntry) => {
     const pending = busy === entry.repo;
     const facts = [
@@ -94,18 +97,22 @@ export function MyPublishedPanel({ onOpenUrl, search = "" }: { onOpenUrl: (url: 
             {entry.archived ? <CxBadge>{t("已归档")}</CxBadge> : null}
           </>
         }
+        coverBadge={<CxBadge tone={entry.listed ? "ok" : "neutral"}>{entry.listed ? t("已上架") : t("已下架")}</CxBadge>}
         description={entry.description}
         dimmed={!entry.listed}
+        footMeta={[entry.version ? `v${entry.version}` : "", tf("★ {0}", [entry.stars])].filter(Boolean).join(" · ")}
         icon={githubAvatar(entry.repo)}
         key={entry.repo}
         link={{ url: entry.url, text: entry.repo }}
+        subtitle={entry.repo}
         menu={
           <MenuItem danger disabled={busy !== ""} onClick={() => setDeleting(entry)}>
             <span className="ext-row-menu-item"><Trash2 size={14} />{t("删除仓库")}</span>
           </MenuItem>
         }
         meta={facts}
-        name={entry.id || entry.repo.split("/")[1]}
+        name={entry.name || entry.id || entry.repo.split("/")[1]}
+        onOpenDetail={() => setDetailEntry(entry)}
         onOpenUrl={onOpenUrl}
         primary={
           entry.listed ? (
@@ -125,23 +132,81 @@ export function MyPublishedPanel({ onOpenUrl, search = "" }: { onOpenUrl: (url: 
   };
   return (
     <>
-      {error ? <div className="community-ext-notice is-error">{error}</div> : null}
-      {notice ? <div className="community-ext-notice">{notice}</div> : null}
-      <CxSection
-        aside={
-          <button aria-label={t("刷新")} className="mg-icon-button" disabled={loading || busy !== ""} onClick={() => void load()} title={t("刷新")} type="button">
-            {loading ? <Loader2 className="animate-spin" size={14} /> : <RefreshCw size={14} />}
-          </button>
-        }
-        count={listing ? entries.length : undefined}
-        title={<span title={t("列出当前 gh 账号名下带 codexpp-extension 标签的仓库，以及从本机发布、已下架的仓库。下架只是去掉标签，仓库保留；删除仓库不可恢复。")}>{listing?.account ? tf("GitHub 账号 {0} 发布的拓展", [listing.account]) : t("我发布的拓展")}</span>}
-      >
-        <CxCard>
-          {entries.length ? entries.map(row) : (
-            <CxEmpty title={loading ? t("正在读取…") : listing?.entries?.length ? t("没有匹配的拓展。") : t("还没有发布过拓展。")} detail={!loading && !listing?.entries?.length ? t("在「本地」里点拓展包的「…」→「发布到 GitHub」。") : undefined} />
-          )}
-        </CxCard>
-      </CxSection>
+      {error ? <div className="community-ext-notice is-error" role="alert">{error}</div> : null}
+      {notice ? <div className="community-ext-notice" role="status">{notice}</div> : null}
+      <section className="ext-market-shelf">
+        <header className="ext-market-shelf-head">
+          <h2>
+            <span title={t("列出当前 gh 账号名下带 codexpp-extension 标签的仓库，以及从本机发布、已下架的仓库。下架只是去掉标签，仓库保留；删除仓库不可恢复。")}>{listing?.account ? tf("GitHub 账号 {0} 发布的拓展", [listing.account]) : t("我发布的拓展")}</span>
+            {listing ? <span className="ext-market-shelf-count">{entries.length}</span> : null}
+          </h2>
+          <div className="ext-market-shelf-aside">
+            <button aria-label={t("刷新")} className="mg-icon-button" disabled={loading || busy !== ""} onClick={() => void load()} title={t("刷新")} type="button">
+              {loading ? <Loader2 className="animate-spin" size={14} /> : <RefreshCw size={14} />}
+            </button>
+          </div>
+        </header>
+        {entries.length ? (
+          <div className="ext-market-grid">{entries.map(row)}</div>
+        ) : (
+          <p className="ext-market-empty" role="status">
+            {loading ? t("正在读取…") : listing?.entries?.length ? t("没有匹配的拓展。") : `${t("还没有发布过拓展。")} ${t("在「本地」里点拓展包的「…」→「发布到 GitHub」。")}`}
+          </p>
+        )}
+      </section>
+      <ExtensionDetailDialog
+        detail={detailEntry ? (() => {
+          const title = detailEntry.name || detailEntry.id || detailEntry.repo.split("/")[1];
+          const detailInfo: ExtensionDetailInfo = {
+            name: title,
+            subtitle: [detailEntry.repo, `★ ${detailEntry.stars}`].filter(Boolean).join(" · "),
+            icon: githubAvatar(detailEntry.repo),
+            badges: (
+              <>
+                <CxBadge tone={detailEntry.listed ? "ok" : "neutral"}>{detailEntry.listed ? t("已上架") : t("已下架")}</CxBadge>
+                {detailEntry.visibility && detailEntry.visibility !== "PUBLIC" ? <CxBadge>{t("私有")}</CxBadge> : null}
+                {detailEntry.archived ? <CxBadge>{t("已归档")}</CxBadge> : null}
+              </>
+            ),
+            description: detailEntry.description,
+            metadata: [
+              { label: t("仓库"), value: <button className="ext-detail-repo-link" onClick={() => onOpenUrl(detailEntry.url)} type="button">{detailEntry.repo}<ExternalLink size={12} /></button> },
+              { label: t("版本"), value: detailEntry.version ? `v${detailEntry.version}` : "" },
+              { label: t("更新时间"), value: detailEntry.pushedAt ? detailEntry.pushedAt.slice(0, 10) : "" },
+            ],
+            actions: (
+              <>
+                <button
+                  className="cx-secondary"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(extensionDeepLinkUrl(detailEntry.repo)).then(
+                      () => setNotice(t("已复制一键安装链接。")),
+                      () => setError(t("无法写入剪贴板。")),
+                    );
+                  }}
+                  type="button"
+                >
+                  <Copy aria-hidden="true" />{t("复制安装链接")}
+                </button>
+                <button className="cx-secondary" onClick={() => onOpenUrl(detailEntry.url)} type="button">
+                  <ExternalLink aria-hidden="true" />GitHub
+                </button>
+                {detailEntry.listed ? (
+                  <button className="cx-secondary" disabled={busy !== ""} onClick={() => { const target = detailEntry; setDetailEntry(null); void unlist(target); }} type="button">
+                    <EyeOff aria-hidden="true" />{t("下架")}
+                  </button>
+                ) : (
+                  <button className="cx-primary" disabled={busy !== ""} onClick={() => { const target = detailEntry; setDetailEntry(null); void run(target, "relist", tf("已重新上架 {0}，社区列表刷新后可见", [target.repo])); }} type="button">
+                    <ArchiveRestore aria-hidden="true" />{t("重新上架")}
+                  </button>
+                )}
+              </>
+            ),
+          };
+          return detailInfo;
+        })() : null}
+        onClose={() => setDetailEntry(null)}
+      />
       {deleting ? (
         <DeleteRepoDialog
           onCancel={() => setDeleting(null)}
@@ -164,10 +229,9 @@ export function MyPublishedPanel({ onOpenUrl, search = "" }: { onOpenUrl: (url: 
 function DeleteRepoDialog({ repo, onCancel, onConfirm }: { repo: string; onCancel: () => void; onConfirm: () => void }) {
   const [value, setValue] = useState("");
   const [copied, setCopied] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
   const matches = value.trim() === repo;
-  useEscapeLayer(true, onCancel);
-  useEffect(() => inputRef.current?.focus(), []);
+  const titleId = useId();
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose: onCancel, labelledBy: titleId });
   const copy = () => {
     void navigator.clipboard?.writeText(repo).then(() => {
       setCopied(true);
@@ -175,11 +239,11 @@ function DeleteRepoDialog({ repo, onCancel, onConfirm }: { repo: string; onCance
     }).catch(() => undefined);
   };
   return (
-    <div aria-modal="true" className="modal-backdrop app-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }} role="dialog">
-      <div className="modal-card confirm-modal app-dialog" data-danger>
+    <div className="modal-backdrop app-dialog-backdrop" {...backdropProps}>
+      <div className="modal-card confirm-modal app-dialog" data-danger {...dialogProps}>
         <div className="modal-head">
           <div>
-            <h2>{t("删除 GitHub 仓库")}</h2>
+            <h2 id={titleId}>{t("删除 GitHub 仓库")}</h2>
           </div>
           <button aria-label={t("关闭")} className="toast-close" onClick={onCancel} type="button">×</button>
         </div>
@@ -194,6 +258,7 @@ function DeleteRepoDialog({ repo, onCancel, onConfirm }: { repo: string; onCance
           </div>
           <input
             className="app-dialog-input"
+            data-autofocus
             onChange={(event) => setValue(event.currentTarget.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter" && matches) {
@@ -202,7 +267,6 @@ function DeleteRepoDialog({ repo, onCancel, onConfirm }: { repo: string; onCance
               }
             }}
             placeholder={repo}
-            ref={inputRef}
             value={value}
           />
         </div>

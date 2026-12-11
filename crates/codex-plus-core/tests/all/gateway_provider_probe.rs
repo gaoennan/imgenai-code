@@ -1,4 +1,4 @@
-//! 供应商池的「测试」：按这家供应商的协议、代理和 Key 发一条很短的请求，
+//! 共享供应商的「测试」：按这家供应商的协议、代理和 Key 发一条很短的请求，
 //! 报出成功 / 失败、状态码、耗时、回复和排查分类；测试请求不碰 Key 池的冷却、
 //! 限速名额、会话固定和测速。
 //!
@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use codex_plus_core::gateway::apply::{ProviderInput, create_provider, set_provider_limits};
 use codex_plus_core::gateway::key_pool::{self, KeyLimitState, KeyRef};
-use codex_plus_core::gateway::probe::{probe_provider, probe_provider_with_timeout};
+use codex_plus_core::gateway::probe::{
+    probe_provider, probe_provider_with_timeout, probe_reasoning_levels,
+};
 use codex_plus_core::gateway::speed;
 use codex_plus_core::gateway::store::{GatewaySettings, GatewayStore, KeyRotationMode};
 use codex_plus_core::settings::{BackendSettings, RelayProtocol};
@@ -242,7 +244,7 @@ async fn auth_failure_uses_only_the_chosen_key_and_names_it() {
         key_id: "key-1".into(),
         fingerprint: key_pool::fingerprint(KEY_A),
     };
-    key_pool::record_success(&first_key, Some("probe-conversation"));
+    key_pool::record_success(&first_key, "", Some("probe-conversation"));
     let upstream = tokio::spawn(serve(
         listener,
         vec![reply(
@@ -472,7 +474,7 @@ async fn requests_go_through_the_providers_own_proxy() {
 }
 
 #[tokio::test]
-async fn official_catalog_and_probe_negotiate_one_version_despite_an_old_native_cache() {
+async fn first_official_probe_and_catalog_negotiate_one_version_despite_an_old_native_cache() {
     use base64::Engine;
     use codex_plus_core::gateway::apply;
     use codex_plus_core::settings::{RelayMode, RelayProfile};
@@ -533,27 +535,33 @@ async fn official_catalog_and_probe_negotiate_one_version_despite_an_old_native_
         let mut relay = gateway.provider(&id).unwrap().relay.clone();
         relay.gateway_proxy = Some("direct".into());
         let upstream = tokio::spawn(serve(listener, vec![
-            reply(200, "application/json", json!({"models": [{"slug": "gpt-6.1-sol"}]}).to_string()),
             reply(200, "text/event-stream", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"),
+            reply(200, "application/json", json!({"models": [{"slug": "gpt-6.1-sol"}]}).to_string()),
         ]));
-        let (models, _) = codex_plus_core::model_catalog::fetch_relay_profile_model_ids(&relay).await.unwrap();
-        assert_eq!(models, ["gpt-6.1-sol"]);
+        // The first gateway request must not rely on model discovery to prepare the cache.
         let result = probe_provider(&BackendSettings::default(), &gateway, &relay.id, "gpt-6.1-sol", None).await.unwrap();
         assert!(result.ok, "{result:?}");
+        let (models, _) = codex_plus_core::model_catalog::fetch_relay_profile_model_ids(&relay).await.unwrap();
+        assert_eq!(models, ["gpt-6.1-sol"]);
         let seen = tokio::time::timeout(Duration::from_secs(5), upstream).await.unwrap().unwrap();
-        let version = codex_plus_core::gateway::chatgpt_backend::codex_version(temp.path());
+        let version = codex_plus_core::gateway::chatgpt_backend::codex_version(temp.path()).await;
+        // 本机安装的 Codex 更新时会取安装版本（#3178），所以缓存版本只是下限。
         if cached_version == "0.124.0" {
             assert_ne!(version, cached_version);
         } else {
-            assert_eq!(version, cached_version);
+            assert_ne!(
+                codex_plus_core::codex_cli_version::compare(&version, cached_version),
+                Some(std::cmp::Ordering::Less),
+                "{version}"
+            );
         }
-        assert!(seen[0].request_line.contains(&format!("client_version={version}")));
+        assert!(seen[1].request_line.contains(&format!("client_version={version}")));
         for request in &seen {
             assert_eq!(request.header("version").as_deref(), Some(version.as_str()));
             assert!(request.header("user-agent").unwrap().starts_with(&format!("codex_cli_rs/{version} ")));
             assert_eq!(request.header("chatgpt-account-id").as_deref(), Some("synthetic-workspace"));
         }
-        assert_eq!(seen[1].body["model"], "gpt-6.1-sol");
+        assert_eq!(seen[0].body["model"], "gpt-6.1-sol");
         assert_eq!(
             std::fs::read_to_string(temp.path().join("models_cache.json")).unwrap(),
             cache
@@ -609,5 +617,285 @@ async fn connection_failures_and_timeouts_are_reported() {
     assert!(!result.ok);
     assert_eq!(result.category, "timeout");
     hold.abort();
+    assert_pool_untouched(&id);
+}
+
+/// Chat 上游的思考流：可选的思考增量 + 文字 + 带 reasoning_tokens 的 usage。
+fn chat_reasoning_stream(reasoning: Option<&str>, text: &str, reasoning_tokens: u64) -> String {
+    let mut body = String::new();
+    if let Some(reasoning) = reasoning {
+        let chunk = json!({ "choices": [{ "index": 0, "delta": { "reasoning_content": reasoning } }] });
+        body.push_str(&format!("data: {chunk}\n\n"));
+    }
+    let chunk = json!({ "choices": [{ "index": 0, "delta": { "content": text } }] });
+    body.push_str(&format!("data: {chunk}\n\n"));
+    let stop = json!({
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+        "usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": reasoning_tokens + 2,
+            "completion_tokens_details": { "reasoning_tokens": reasoning_tokens }
+        }
+    });
+    body.push_str(&format!("data: {stop}\n\ndata: [DONE]\n\n"));
+    body
+}
+
+#[tokio::test]
+async fn reasoning_levels_are_probed_serially_with_each_levels_effort() {
+    let (listener, base) = listen().await;
+    let server = tokio::spawn(serve(
+        listener,
+        vec![
+            reply(
+                200,
+                "text/event-stream",
+                chat_reasoning_stream(Some("think"), "OK", 40),
+            ),
+            reply(
+                200,
+                "text/event-stream",
+                chat_reasoning_stream(Some("think more"), "OK", 90),
+            ),
+            reply(
+                200,
+                "text/event-stream",
+                chat_reasoning_stream(None, "OK", 0),
+            ),
+        ],
+    ));
+    let (_temp, store, id) = setup(input(
+        "Probe Reasoning Levels",
+        base,
+        RelayProtocol::ChatCompletions,
+        &[KEY_A],
+    ));
+    let levels: Vec<String> = ["low", "high", "max"]
+        .iter()
+        .map(|level| level.to_string())
+        .collect();
+    let report = probe_reasoning_levels(
+        &BackendSettings::default(),
+        &gateway(&store),
+        &id,
+        "deepseek-v4-flash",
+        &levels,
+        None,
+    )
+    .await
+    .unwrap();
+    let seen = server.await.unwrap();
+    // 每档一条、按勾选顺序发；实际到上游的 effort 就是该档位（走真实的出站映射）。
+    assert_eq!(seen.len(), 3);
+    let efforts: Vec<&str> = seen
+        .iter()
+        .map(|item| item.body["reasoning_effort"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(efforts, ["low", "high", "max"]);
+    // 有思考增量 / 有 reasoning token 的算生效，什么都没观察到的算「接受但未生效」。
+    let statuses: Vec<&str> = report
+        .levels
+        .iter()
+        .map(|level| level.status.as_str())
+        .collect();
+    assert_eq!(statuses, ["effective", "effective", "accepted"]);
+    assert_eq!(report.levels[1].reasoning_tokens, Some(90));
+    assert!(report.levels[0].reasoning_chars > 0, "思考文本长度要记账");
+    assert_eq!(report.levels[0].http_status, Some(200));
+    assert!(report.stopped.is_empty());
+    assert_eq!(report.verdict, "differentiated");
+    assert_eq!(report.wire_api, "chat");
+    assert_pool_untouched(&id);
+}
+
+#[tokio::test]
+async fn reasoning_probe_stops_after_auth_failure() {
+    let (listener, base) = listen().await;
+    let server = tokio::spawn(serve(
+        listener,
+        vec![
+            reply(
+                200,
+                "text/event-stream",
+                chat_reasoning_stream(Some("think"), "OK", 40),
+            ),
+            reply(
+                401,
+                "application/json",
+                "{\"error\":{\"message\":\"invalid api key\"}}",
+            ),
+        ],
+    ));
+    let (_temp, store, id) = setup(input(
+        "Probe Reasoning Auth",
+        base,
+        RelayProtocol::ChatCompletions,
+        &[KEY_A],
+    ));
+    let levels: Vec<String> = ["low", "high", "max"]
+        .iter()
+        .map(|level| level.to_string())
+        .collect();
+    let report = probe_reasoning_levels(
+        &BackendSettings::default(),
+        &gateway(&store),
+        &id,
+        "deepseek-v4-flash",
+        &levels,
+        None,
+    )
+    .await
+    .unwrap();
+    let seen = server.await.unwrap();
+    // 401 之后熔断：剩余档位不再发。
+    assert_eq!(seen.len(), 2);
+    assert_eq!(report.levels.len(), 2);
+    assert_eq!(report.levels[1].status, "rejected");
+    assert_eq!(report.levels[1].http_status, Some(401));
+    assert!(
+        report.stopped.contains("invalid api key"),
+        "熔断原因应带上上游原文：{}",
+        report.stopped
+    );
+    assert_pool_untouched(&id);
+}
+
+#[tokio::test]
+async fn reasoning_probe_stops_after_forbidden() {
+    let (listener, base) = listen().await;
+    let server = tokio::spawn(serve(
+        listener,
+        vec![
+            reply(
+                200,
+                "text/event-stream",
+                chat_reasoning_stream(Some("think"), "OK", 40),
+            ),
+            reply(
+                403,
+                "application/json",
+                "{\"error\":{\"message\":\"forbidden by policy\"}}",
+            ),
+        ],
+    ));
+    let (_temp, store, id) = setup(input(
+        "Probe Reasoning Forbidden",
+        base,
+        RelayProtocol::ChatCompletions,
+        &[KEY_A],
+    ));
+    let levels: Vec<String> = ["low", "high", "max"]
+        .iter()
+        .map(|level| level.to_string())
+        .collect();
+    let report = probe_reasoning_levels(
+        &BackendSettings::default(),
+        &gateway(&store),
+        &id,
+        "deepseek-v4-flash",
+        &levels,
+        None,
+    )
+    .await
+    .unwrap();
+    let seen = server.await.unwrap();
+    assert_eq!(seen.len(), 2, "403 之后不该再发剩余档位");
+    assert_eq!(report.levels.len(), 2);
+    assert_eq!(report.levels[1].http_status, Some(403));
+    assert!(report.stopped.contains("forbidden by policy"));
+    assert_pool_untouched(&id);
+}
+
+#[tokio::test]
+async fn reasoning_probe_stops_when_the_upstream_becomes_unreachable() {
+    // 只回第一档，随后监听关闭：第二档连不上，直接熔断剩余档位。
+    let (listener, base) = listen().await;
+    let server = tokio::spawn(serve(
+        listener,
+        vec![reply(
+            200,
+            "text/event-stream",
+            chat_reasoning_stream(Some("think"), "OK", 40),
+        )],
+    ));
+    let (_temp, store, id) = setup(input(
+        "Probe Reasoning Down",
+        base,
+        RelayProtocol::ChatCompletions,
+        &[KEY_A],
+    ));
+    let levels: Vec<String> = ["low", "high", "max"]
+        .iter()
+        .map(|level| level.to_string())
+        .collect();
+    let report = probe_reasoning_levels(
+        &BackendSettings::default(),
+        &gateway(&store),
+        &id,
+        "deepseek-v4-flash",
+        &levels,
+        None,
+    )
+    .await
+    .unwrap();
+    let _seen = server.await.unwrap();
+    assert_eq!(report.levels.len(), 2, "连不上之后不该再试剩余档位");
+    assert_eq!(report.levels[1].status, "rejected");
+    assert!(report.levels[1].http_status.is_none());
+    assert!(!report.stopped.is_empty());
+    assert_pool_untouched(&id);
+}
+
+#[tokio::test]
+async fn reasoning_probe_dedupes_levels_before_probing() {
+    let (listener, base) = listen().await;
+    let server = tokio::spawn(serve(
+        listener,
+        vec![
+            reply(
+                200,
+                "text/event-stream",
+                chat_reasoning_stream(Some("think"), "OK", 40),
+            ),
+            reply(
+                200,
+                "text/event-stream",
+                chat_reasoning_stream(None, "OK", 0),
+            ),
+        ],
+    ));
+    let (_temp, store, id) = setup(input(
+        "Probe Reasoning Dedupe",
+        base,
+        RelayProtocol::ChatCompletions,
+        &[KEY_A],
+    ));
+    // 空白、大小写重复都要收敛成一次。
+    let levels: Vec<String> = vec![
+        " low ".to_string(),
+        "".to_string(),
+        "LOW".to_string(),
+        "high".to_string(),
+    ];
+    let report = probe_reasoning_levels(
+        &BackendSettings::default(),
+        &gateway(&store),
+        &id,
+        "deepseek-v4-flash",
+        &levels,
+        None,
+    )
+    .await
+    .unwrap();
+    let seen = server.await.unwrap();
+    assert_eq!(seen.len(), 2, "重复档位只发一次");
+    assert_eq!(
+        report
+            .levels
+            .iter()
+            .map(|level| level.level.as_str())
+            .collect::<Vec<_>>(),
+        ["low", "high"]
+    );
     assert_pool_untouched(&id);
 }

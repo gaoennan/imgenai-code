@@ -324,7 +324,8 @@ describe("managed aggregate session connection", () => {
       const profile: any = { id: "aggregate", relayMode: "aggregate" };
       const context = vm.createContext({
         window: { __codexPlusAppServerClientClass: Client,
-          __codexPlusAppServerClientPrototypePatchInstalled: previousVersion, __codexSessionDeleteBridge: {} },
+          __codexPlusAppServerClientPrototypePatchInstalled: previousVersion, __codexSessionDeleteBridge: {},
+          localStorage: { getItem: () => null } },
         client, codexAppServerModelRequestPatchVersion: version,
         codexPlusBackendSettings: { managedSessionConnection: {
           profileId: "aggregate", provider: "codex_plus_managed", baseUrl: "http://127.0.0.1:62021/v1",
@@ -347,7 +348,7 @@ describe("managed aggregate session connection", () => {
         loadCodexModelCatalog: async () => ({ runtimeContext }),
         codexModelCatalog: { get runtimeContext() { return runtimeContext; } },
         modelResponseHostId: (params: any, hostId: string) => params?.hostId || hostId,
-        codexAppServerPreparationTimeoutMs: 1500,
+        codexAppServerPreparationTimeoutMs: 1500, codexBridgePreparationReadTimeoutMs: 8000,
         sendCodexPlusDiagnostic() {}, codexPlusModelUnlockEnabled: () => false,
         codexPluginMarketplacePatchEnabled: () => false, codexPlusSettings: () => ({}),
         setTimeout, clearTimeout,

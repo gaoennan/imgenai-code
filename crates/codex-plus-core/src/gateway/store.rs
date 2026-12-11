@@ -1,7 +1,8 @@
 //! 网关模式的持久状态：`<状态目录>/gateway.json`。
 //!
-//! 网关模式与原来的直连模式完全独立：供应商池、路由组都只存在这里，
-//! 不读也不写 `settings.json` 里 Codex / Claude / Grok 各自的供应商。从直连模式「导入」是复制一份，
+//! 共享供应商、路由组都只存在这里，不写 `settings.json` 里 Codex / Claude / Grok 各自的供应商。
+//! 例外是 Codex 的直连供应商：能共享的默认就在共享供应商里，这里只存一条引用记录，连接资料读取时
+//! 从 `settings.json` 现取（见 [`crate::gateway::codex_link`]）。从 Claude / Grok 等「导入」仍是复制一份，
 //! 之后两边互不影响。文件里有上游 Key 和本地 token，新建时只给本人读写。
 
 use std::collections::{BTreeMap, HashMap};
@@ -98,7 +99,7 @@ impl SubscriptionPolicy {
     }
 }
 
-/// 网关供应商池里的一个供应商。上游配置复用 [`RelayProfile`] 的结构（协议、地址、多 Key 等），
+/// 网关共享供应商里的一个供应商。上游配置复用 [`RelayProfile`] 的结构（协议、地址、多 Key 等），
 /// 但只存在网关里；`relay.id` 同时是它的短名，`<id>/<模型>` 可以指定只发给它。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,6 +158,21 @@ pub struct GatewayProvider {
     /// 现值和这里一样说明是同步来的，下次同步默认可覆盖；不一样就是用户手动改过的，默认不覆盖。
     #[serde(default, skip_serializing_if = "UpstreamMetaRecord::is_empty")]
     pub upstream_meta: UpstreamMetaRecord,
+    /// 上游 `/models` 声明的思考档位（键是小写、去掉 `[1M]` 后缀的模型名），后台检查上游模型时更新。
+    /// 只是缓存，不是用户设置：生成 Codex 模型目录时，这家模型资料里没写档位的模型优先用它，
+    /// 再没有才借内置模板。None 表示还没拉过（启动后的检查会补拉）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_reasoning: Option<BTreeMap<String, SyncedReasoning>>,
+    /// 引用的 Codex 直连供应商 id：有值时这一项不是复制品，地址、协议、Key、模型列表、模型资料、窗口
+    /// 每次读取时从 settings.json 现取、不写进 gateway.json，见 [`crate::gateway::codex_link`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_codex_relay: Option<String>,
+    /// 从哪个 Agent 的页面添加的（目前只记 `claude`）；空串时按来源推断，见 [`crate::gateway::codex_link::owner_of`]。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    /// 这家的多个 Key / 多个账号怎么轮着用，以及每个凭据单独的设置。没设时沿用全局的 Key 策略。
+    #[serde(default, skip_serializing_if = "ProviderCredentials::is_empty")]
+    pub credentials: ProviderCredentials,
     pub relay: RelayProfile,
     /// 不认识的字段（更新版本写的）原样保留，保存时写回，回滚后再升级不丢数据。
     #[serde(flatten)]
@@ -165,6 +181,112 @@ pub struct GatewayProvider {
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+/// 一家供应商里的多个凭据（多个 Key，或多个登录账号）之间怎么分请求。
+/// 不管哪种，同一个对话都固定在一个凭据上，它答不了（限流、额度用完、失效）才换下一个。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CredentialRotation {
+    /// 依次：新对话总从排在前面的可用凭据开始。
+    #[default]
+    InOrder,
+    /// 轮换：新对话轮流分给各个凭据。
+    Rotate,
+    /// 按权重：新对话按权重比例分给各个凭据。
+    Weighted,
+    /// 额度优先：新对话给剩余额度最多的凭据。
+    Usage,
+    /// 用完再换：一直用排在前面的，用完才换下一个；前面的恢复后对话也回到前面。
+    Drain,
+}
+
+impl CredentialRotation {
+    /// 没按供应商设时，由全局的 Key 策略推出。
+    pub fn from_key_mode(mode: KeyRotationMode) -> Self {
+        match mode {
+            KeyRotationMode::Sticky => Self::InOrder,
+            KeyRotationMode::RoundRobin => Self::Rotate,
+        }
+    }
+}
+
+/// 单个凭据（一个 Key 或一个账号）的设置，键是凭据 id（见 `key_pool::KeyRef::key_id`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialSettings {
+    /// 停用：不再分请求给它，凭据本身保留。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// 「按权重」时的权重；不填当 1。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+    /// 只给这些上游模型用；空表示不限。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// 账号额度用到这个百分比就先不再用它（任一额度窗口到了就算）；不填表示用到上游拒绝为止。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent_limit: Option<u8>,
+}
+
+impl CredentialSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// 这个凭据给不给 `upstream_model` 用（忽略大小写）。模型未知（空）时不限制。
+    pub fn allows_model(&self, upstream_model: &str) -> bool {
+        let model = upstream_model.trim();
+        self.models.is_empty()
+            || model.is_empty()
+            || self
+                .models
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(model))
+    }
+}
+
+/// 见 [`GatewayProvider::credentials`]。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCredentials {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<CredentialRotation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, CredentialSettings>,
+    /// 用户拖出来的先后（凭据 id）：排在前面的先用。没列到的照原来的顺序排在后面；空表示没调过。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+}
+
+impl ProviderCredentials {
+    pub fn is_empty(&self) -> bool {
+        self.rotation.is_none() && self.settings.is_empty() && self.order.is_empty()
+    }
+
+    /// 按用户调过的先后排：列在 `order` 里的按它，其余保持原顺序跟在后面。
+    pub fn sort_by_order<T>(&self, items: &mut [T], id: impl Fn(&T) -> &str) {
+        if self.order.is_empty() {
+            return;
+        }
+        let rank = |item: &T| {
+            self.order
+                .iter()
+                .position(|known| known == id(item))
+                .unwrap_or(usize::MAX)
+        };
+        items.sort_by_key(|item| rank(item));
+    }
+
+    /// 这家实际用的分法：按供应商设的优先，否则跟全局的 Key 策略。
+    pub fn rotation_or(&self, global: KeyRotationMode) -> CredentialRotation {
+        self.rotation
+            .unwrap_or_else(|| CredentialRotation::from_key_mode(global))
+    }
+
+    pub fn settings_for(&self, credential_id: &str) -> Option<&CredentialSettings> {
+        self.settings.get(credential_id)
+    }
 }
 
 /// 供应商的自动压缩阈值（#3100），单位是窗口的百分比（如 `85.0` 表示窗口的 85%）。
@@ -200,18 +322,33 @@ pub struct UpstreamMetaRecord {
     pub windows: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reasoning: BTreeMap<String, SyncedReasoning>,
+    /// 上游 `/models` 里声明的输入 / 输出模态，供网关模型列表原样转给客户端（DSH 拉模型时读）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modalities: BTreeMap<String, SyncedModalities>,
 }
 
 impl UpstreamMetaRecord {
     pub fn is_empty(&self) -> bool {
-        self.windows.is_empty() && self.reasoning.is_empty()
+        self.windows.is_empty() && self.reasoning.is_empty() && self.modalities.is_empty()
     }
 
     /// 去掉 `gone` 判定为已删除的模型的记录。
     pub fn retain_models(&mut self, keep: impl Fn(&str) -> bool) {
         self.windows.retain(|model, _| keep(model));
         self.reasoning.retain(|model, _| keep(model));
+        self.modalities.retain(|model, _| keep(model));
     }
+}
+
+/// 上游给一个模型声明的输入 / 输出模态（`architecture.input_modalities` 等）。
+/// 只保留网关用得上的那几种，其余（`file`、`video` 之类）原样留着由客户端自己判断。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedModalities {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<String>,
 }
 
 /// 同步写入的一组思考等级。
@@ -224,7 +361,55 @@ pub struct SyncedReasoning {
     pub default_level: Option<String>,
 }
 
+/// `<供应商 id>~<账号 id>` → (供应商 id, 账号 id)；没有分隔符返回 None。
+pub fn split_credential_ref(reference: &str) -> Option<(&str, &str)> {
+    reference
+        .rsplit_once(crate::settings::ACCOUNT_REF_SEPARATOR)
+        .filter(|(provider, account)| !provider.is_empty() && !account.is_empty())
+}
+
 impl GatewayProvider {
+    /// 一份上游配置对应的新供应商：其余设置都是默认（打开、不填价、不单独走代理、不限速）。
+    pub fn new(relay: RelayProfile, source: &str) -> Self {
+        Self {
+            enabled: true,
+            source: source.to_string(),
+            price: None,
+            model_prices: BTreeMap::new(),
+            model_windows: BTreeMap::new(),
+            context_window: None,
+            auto_compact: ProviderAutoCompact::default(),
+            proxy: String::new(),
+            key_rpm: None,
+            key_concurrency: None,
+            upstream_new: Vec::new(),
+            upstream_gone: Vec::new(),
+            models_checked_at_ms: 0,
+            newapi_access: None,
+            subscription_policy: None,
+            upstream_meta: UpstreamMetaRecord::default(),
+            upstream_reasoning: None,
+            linked_codex_relay: None,
+            owner: String::new(),
+            credentials: ProviderCredentials::default(),
+            relay,
+            extra: Map::new(),
+        }
+    }
+
+    /// 引用 Codex 直连供应商 `relay_id` 的新记录，共享供应商里的 id 是 `id`。连接资料读取时再填进来。
+    pub fn linked(id: &str, relay_id: &str) -> Self {
+        let mut provider = Self::new(
+            RelayProfile {
+                id: id.to_string(),
+                ..RelayProfile::default()
+            },
+            &format!("{}{relay_id}", crate::gateway::codex_link::SOURCE_PREFIX),
+        );
+        provider.linked_codex_relay = Some(relay_id.to_string());
+        provider
+    }
+
     /// 某个上游模型的价格：先按模型找（忽略大小写和 `[1M]` 这类窗口后缀），找不到用默认价。
     pub fn price_for(&self, model: &str) -> Option<&ProviderPrice> {
         let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
@@ -313,7 +498,7 @@ impl GatewayProvider {
     }
 }
 
-/// 每百万 token 的价格。命中缓存的输入单独计价。
+/// 每百万 token 的价格。命中缓存的输入单独计价；可选支持 Fast（`priority`）独立单价或倍率（#3065）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPrice {
@@ -325,6 +510,88 @@ pub struct ProviderPrice {
     pub cached_input: f64,
     #[serde(default)]
     pub output: f64,
+    /// Fast（service_tier = priority）相对标准价的倍率（例如 2.0）；填了独立 fast_* 单价时优先用单价。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_cached_input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_output: Option<f64>,
+}
+
+impl ProviderPrice {
+    /// 按请求实际使用的 service_tier 解析计费单价（#3065）：
+    /// - 标准档位（空 / `default` / `standard` / `auto`）返回原标准单价；
+    /// - Fast 档位（`priority` / `fast`）优先使用 `fast_*` 独立单价，其次按 `fast_multiplier` 计算；
+    ///   均未配置时返回 `None`，避免静默按标准价误算。
+    pub fn for_service_tier(&self, tier: Option<&str>) -> Option<Self> {
+        let normalized = tier.unwrap_or("").trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || matches!(normalized.as_str(), "default" | "standard" | "auto")
+        {
+            return Some(self.clone());
+        }
+        if matches!(normalized.as_str(), "priority" | "fast") {
+            if self.fast_input.is_some() || self.fast_output.is_some() || self.fast_cached_input.is_some() {
+                return Some(Self {
+                    currency: self.currency.clone(),
+                    input: self.fast_input.unwrap_or(self.input),
+                    cached_input: self.fast_cached_input.unwrap_or(self.cached_input),
+                    output: self.fast_output.unwrap_or(self.output),
+                    fast_multiplier: self.fast_multiplier,
+                    fast_input: self.fast_input,
+                    fast_cached_input: self.fast_cached_input,
+                    fast_output: self.fast_output,
+                });
+            }
+            if let Some(multiplier) = self.fast_multiplier.filter(|m| m.is_finite() && *m > 0.0) {
+                return Some(Self {
+                    currency: self.currency.clone(),
+                    input: self.input * multiplier,
+                    cached_input: self.cached_input * multiplier,
+                    output: self.output * multiplier,
+                    fast_multiplier: self.fast_multiplier,
+                    fast_input: self.fast_input,
+                    fast_cached_input: self.fast_cached_input,
+                    fast_output: self.fast_output,
+                });
+            }
+            return None;
+        }
+        // 其他未知档位不静默按标准价误算
+        None
+    }
+}
+
+/// 已删除供应商留下的价格存档（见 [`GatewaySettings::forgotten_prices`]）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderPriceArchive {
+    /// 没单独填价的模型用的默认价。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<ProviderPrice>,
+    /// 按模型的价格：键是上游模型名（不带供应商前缀）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_prices: BTreeMap<String, ProviderPrice>,
+}
+
+impl ProviderPriceArchive {
+    /// 与 [`GatewayProvider::price_for`] 同一规则：先按模型找（忽略大小写和 `[1M]` 这类窗口后缀），
+    /// 找不到用默认价。
+    pub fn price_for(&self, model: &str) -> Option<&ProviderPrice> {
+        let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+        let slug = slug.trim();
+        self.model_prices
+            .iter()
+            .find(|(name, _)| {
+                let (name, _) = crate::model_suffix::parse_model_suffix(name.trim());
+                name.trim().eq_ignore_ascii_case(slug)
+            })
+            .map(|(_, price)| price)
+            .or(self.price.as_ref())
+    }
 }
 
 fn enabled_by_default() -> bool {
@@ -412,6 +679,11 @@ pub struct GatewayGroup {
     /// 手动模式下选中的成员（成员的模型名）；空串表示第一个成员。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pick: String,
+    /// 图像输入模型（#3150）：请求上下文里带图片时整次改发给它，没图片时照常按组路由。
+    /// 写法同成员（`<供应商 id>/<模型>`、裸模型名或 `group/<组 id>`），可以不是组里的成员。
+    /// 空串表示跟随默认：目录里组的图片能力取各成员交集，路由不看图片。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_input_model: String,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -423,7 +695,7 @@ impl GatewayGroup {
     }
 }
 
-/// 自动组上用户改过的设置。成员不存：总是池里提供这个模型的那几家，按池顺序。
+/// 自动组上用户改过的设置。成员仍由供应商池生成，只保存自定义顺序。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupSettings {
@@ -438,6 +710,8 @@ pub struct AutoGroupSettings {
     pub hide_members: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pick: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_order: Vec<String>,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -553,6 +827,15 @@ pub struct AgentBinding {
     /// 填了就把识别出的起名请求改发到这个模型（写法同审批模型）；空串表示不改，保持原有行为。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title_model: String,
+    /// 压缩模型（#3142，目前只有 Codex 用）：Codex 的上下文压缩请求改发到这个模型（写法同审批模型），
+    /// 普通对话、工具调用仍用主模型。空串表示跟随当前模型，保持原有行为。
+    /// 只在能安全换模型的压缩形态生效；不可用、协议不兼容、窗口装不下或上游拒绝时回退原模型
+    /// （见 [`crate::gateway::compaction_model`]）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub compaction_model: String,
+    /// 改发到压缩模型时单独用的推理强度（如 low）；空串表示沿用原请求的推理强度。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub compaction_reasoning_effort: String,
     /// 写给 Agent 的上下文窗口（Claude Code 的 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
@@ -588,6 +871,8 @@ impl Default for AgentBinding {
             unknown_model: UnknownModelPolicy::default(),
             auto_review_model: String::new(),
             title_model: String::new(),
+            compaction_model: String::new(),
+            compaction_reasoning_effort: String::new(),
             context_window: None,
             claude_enable_effort: false,
             pool_exclude: Vec::new(),
@@ -647,14 +932,28 @@ pub enum KeyRotationMode {
     RoundRobin,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyPolicy {
     #[serde(default, deserialize_with = "lenient")]
     pub mode: KeyRotationMode,
+    /// 上游返回 401/403 认证失败时自动在内存中停用该 Key（默认开）；
+    /// 关闭后改为短冷却自动恢复，避免自建中转偶发鉴权报错把单 Key 停死（#3386）。
+    #[serde(default = "enabled_by_default")]
+    pub disable_on_auth_error: bool,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl Default for KeyPolicy {
+    fn default() -> Self {
+        Self {
+            mode: KeyRotationMode::default(),
+            disable_on_auth_error: true,
+            extra: Map::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -677,12 +976,24 @@ pub struct GatewaySettings {
     /// 退出或安装更新前已经把开着的 Agent 恢复成直连（绑定仍是开启）：下次启动要重新接回网关。
     #[serde(default, skip_serializing_if = "is_false")]
     pub restored_at_exit: bool,
-    /// 网关的供应商池（顺序即同一模型多家时的尝试顺序）。
+    /// 网关的共享供应商（顺序即同一模型多家时的尝试顺序）。
     #[serde(default)]
     pub providers: Vec<GatewayProvider>,
-    /// 网关的路由组。
+    /// 已删除供应商的价格存档：键是供应商 id。供应商被删（账号退出登录、直连供应商没了、
+    /// 手动删除等）后，「用量」里的旧记录仍按原价估算费用。只留价格，不留凭据等连接资料。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forgotten_prices: BTreeMap<String, ProviderPriceArchive>,
+    /// 网关的路由组。按 Agent 单独配置以后（#2972），这里是「共用」的那一份：
+    /// 还没单独改过路由组的 Agent 沿用它（旧版所有 Agent 都用这一份，升级后原样保留，不丢配置）。
+    /// 某个 Agent 第一次改路由组时，先把这份复制进 [`Self::agent_groups`] 再改，之后它与别的 Agent 互不影响。
+    ///
+    /// 换成某个 Agent 的视角（[`Self::for_agent`]）后，这里是那个 Agent 自己的路由组，路由、模型列表都只看它。
     #[serde(default)]
     pub groups: Vec<GatewayGroup>,
+    /// 按 Agent 单独配置的路由组（#2972），键是 Agent id。没有记录的 Agent 沿用共用的 [`Self::groups`]；
+    /// 空列表表示这个 Agent 单独配置过、而且一个组都不要，不会回落到共用的那份。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_groups: BTreeMap<String, Vec<GatewayGroup>>,
     /// 左键点托盘图标弹出快捷面板（默认开）；关掉时托盘保持原来的点击行为。
     #[serde(default = "enabled_by_default")]
     pub tray_panel: bool,
@@ -703,7 +1014,13 @@ pub struct GatewaySettings {
     /// 开着时供应商页提示可以导入。默认关（opt-in）：关着时不读这些登录文件。
     #[serde(default)]
     pub local_login_discovery: bool,
-    /// 自动组上改过的设置（键是小写模型名）。没改过的自动组不落盘，跟着供应商池自动变化。
+    /// Codex 与 Codex++（直连本地代理和网关）之间用 Responses WebSocket（2.7.0 起支持）。
+    /// 默认关（opt-in）：握手阶段回 426，Codex 改走 HTTP/SSE，与 2.6 一致。WS 续接依赖上游保留
+    /// 连接内状态：第三方中转接受了升级却不保留状态时续接请求会丢推理和上下文（#3175），
+    /// 闲置后上游断开也会让续接失败（#3169）。需要更低延迟、上游确实支持时在网关选项里打开。
+    #[serde(default)]
+    pub responses_websocket: bool,
+    /// 自动组上改过的设置（键是小写模型名）。没改过的自动组不落盘，跟着共享供应商自动变化。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_groups: BTreeMap<String, AutoGroupSettings>,
     /// 收藏的模型（管理器模型下拉里点的星标）：写给 Codex 的模型目录时标出来，Codex 的选择器里也显示星标。
@@ -724,6 +1041,12 @@ pub struct GatewaySettings {
     /// 描述里加继承指引）；打开后按请求里的模型发送，不改写也不注入指引。
     #[serde(default, skip_serializing_if = "is_false")]
     pub subagent_model_follow_request: bool,
+    /// 敏感数据脱敏与还原配置（#3181）：默认关闭。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::gateway::redaction::RedactionSettings::is_default"
+    )]
+    pub redaction: crate::gateway::redaction::RedactionSettings,
     /// 旧版的全局生图模型，读的时候迁移给 Codex（见 [`read_store`]），之后不再写。
     #[serde(default, skip_serializing)]
     pub image_model: String,
@@ -733,6 +1056,17 @@ pub struct GatewaySettings {
     /// 不认识的字段（更新版本写的）原样保留，保存时写回。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+    /// 换成某个 Agent 的视角时记下是谁、原来共用的那份路由组（见 [`Self::for_agent`]）。不落盘；
+    /// 带着它的设置只能读，[`GatewayStore`] 拒绝把它存回去，免得共用的路由组被某个 Agent 的那份顶掉。
+    #[serde(skip)]
+    pub group_scope: Option<GroupScope>,
+}
+
+/// [`GatewaySettings::for_agent`] 换出来的视角：`groups` 已是这个 Agent 的路由组，`shared` 是原来共用的那份。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupScope {
+    pub agent: String,
+    pub shared: Vec<GatewayGroup>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -748,30 +1082,161 @@ impl Default for GatewaySettings {
             restore_on_exit: false,
             restored_at_exit: false,
             providers: Vec::new(),
+            forgotten_prices: BTreeMap::new(),
             groups: Vec::new(),
+            agent_groups: BTreeMap::new(),
             tray_panel: true,
             lightweight_on_close: false,
             auto_models: true,
             model_suffix: true,
             local_login_discovery: false,
+            responses_websocket: false,
             auto_groups: BTreeMap::new(),
             favorite_models: Vec::new(),
             image_models: BTreeMap::new(),
             image_keep_urls: Vec::new(),
             hide_own_models: Vec::new(),
             subagent_model_follow_request: false,
+            redaction: crate::gateway::redaction::RedactionSettings::default(),
             image_model: String::new(),
             app_version: String::new(),
             extra: Map::new(),
+            group_scope: None,
         }
     }
 }
 
+/// 路由组记在哪个 Agent 名下：Claude Desktop 完整功能模式用的 `claude-desktop-local` 绑定是内部的，
+/// 用户在界面上看见、编辑的是 `claude-desktop`，两者共用一份路由组。
+pub fn group_owner(agent: &str) -> &str {
+    match agent {
+        "claude-desktop-local" => "claude-desktop",
+        other => other,
+    }
+}
+
 impl GatewaySettings {
+    /// 共用的那份路由组（还没单独配置的 Agent 沿用它）。换成某个 Agent 的视角后也还是原来那份。
+    pub fn shared_groups(&self) -> &[GatewayGroup] {
+        match &self.group_scope {
+            Some(scope) => &scope.shared,
+            None => &self.groups,
+        }
+    }
+
+    /// 某个 Agent 的路由组：单独配置过就是它自己的，否则沿用共用的那份（#2972）。
+    pub fn groups_for(&self, agent: &str) -> &[GatewayGroup] {
+        let agent = group_owner(agent);
+        if let Some(scope) = &self.group_scope
+            && scope.agent == agent
+        {
+            return &self.groups;
+        }
+        self.agent_groups
+            .get(agent)
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| self.shared_groups())
+    }
+
+    /// 这个 Agent 有没有单独配置过路由组（没有时沿用共用的那份）。
+    pub fn has_own_groups(&self, agent: &str) -> bool {
+        self.agent_groups.contains_key(group_owner(agent))
+    }
+
+    /// 换成某个 Agent 的视角：`groups` 换成它的路由组（[`Self::groups_for`]），路由、模型列表、
+    /// 模型目录都按这一份算。只读：不能存回 gateway.json。没单独配置过、也没换过视角时原样借用，不复制。
+    pub fn for_agent(&self, agent: &ToolId) -> std::borrow::Cow<'_, GatewaySettings> {
+        let name = group_owner(agent.as_str());
+        let unchanged = match &self.group_scope {
+            Some(scope) => scope.agent == name,
+            None => !self.agent_groups.contains_key(name),
+        };
+        if unchanged {
+            std::borrow::Cow::Borrowed(self)
+        } else {
+            std::borrow::Cow::Owned(self.clone().into_agent_scope(agent))
+        }
+    }
+
+    /// 同 [`Self::for_agent`]，拿走所有权、不复制（每个请求现读的设置用它）。
+    pub fn into_agent_scope(mut self, agent: &ToolId) -> GatewaySettings {
+        let name = group_owner(agent.as_str());
+        match &self.group_scope {
+            Some(scope) if scope.agent == name => return self,
+            None if !self.agent_groups.contains_key(name) => return self,
+            _ => {}
+        }
+        let shared = match self.group_scope.take() {
+            Some(scope) => scope.shared,
+            None => std::mem::take(&mut self.groups),
+        };
+        self.groups = self
+            .agent_groups
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| shared.clone());
+        self.group_scope = Some(GroupScope {
+            agent: name.to_string(),
+            shared,
+        });
+        self
+    }
+
+    /// 要改的那份路由组：`agent` 为空时是共用的那份；否则是这个 Agent 自己的，
+    /// 第一次改时先从共用的那份复制一份（之后与别的 Agent 互不影响，共用的那份不动）。
+    pub fn groups_mut_for(&mut self, agent: Option<&str>) -> &mut Vec<GatewayGroup> {
+        match agent.map(str::trim).filter(|agent| !agent.is_empty()) {
+            None => &mut self.groups,
+            Some(agent) => {
+                let agent = group_owner(agent);
+                let shared = &self.groups;
+                self.agent_groups
+                    .entry(agent.to_string())
+                    .or_insert_with(|| shared.clone())
+            }
+        }
+    }
+
+    /// 所有路由组：共用的那份和各 Agent 自己的（删供应商时要从每一份里清掉它的成员）。
+    pub fn all_groups_mut(&mut self) -> impl Iterator<Item = &mut Vec<GatewayGroup>> {
+        std::iter::once(&mut self.groups).chain(self.agent_groups.values_mut())
+    }
+
     pub fn provider(&self, id: &str) -> Option<&GatewayProvider> {
         self.providers
             .iter()
             .find(|provider| provider.relay.id == id)
+    }
+
+    /// 已删除供应商（[`Self::forgotten_prices`]）按原价找某个模型的价格：
+    /// 「用量」里旧记录的估算兜底。供应商还在时一律用 [`Self::provider`] 的现价。
+    pub fn forgotten_price_for(&self, id: &str, model: &str) -> Option<&ProviderPrice> {
+        self.forgotten_prices.get(id)?.price_for(model)
+    }
+
+    /// 按凭据引用（`<供应商 id>` 或 `<供应商 id>~<账号 id>`，见 [`RelayProfile::credential_ref`]）
+    /// 找到那个账号最新的视图。整个引用本身就是一家供应商的 id 时按供应商算。
+    pub fn credential(&self, reference: &str) -> Option<RelayProfile> {
+        if let Some(provider) = self.provider(reference) {
+            return provider.relay.account_view("");
+        }
+        let (provider_id, account_id) = split_credential_ref(reference)?;
+        self.provider(provider_id)?.relay.account_view(account_id)
+    }
+
+    /// 改凭据引用指向的那个账号的登录凭据；找不到返回 false。
+    pub fn set_credential_auth(&mut self, reference: &str, auth_contents: String) -> bool {
+        let (provider_id, account_id) = match self.provider(reference) {
+            Some(_) => (reference.to_string(), String::new()),
+            None => match split_credential_ref(reference) {
+                Some((provider_id, account_id)) => (provider_id.to_string(), account_id.to_string()),
+                None => return false,
+            },
+        };
+        self.providers
+            .iter_mut()
+            .find(|provider| provider.relay.id == provider_id)
+            .is_some_and(|provider| provider.relay.set_account_auth(&account_id, auth_contents))
     }
 
     /// 某个 Agent 的生图模型设置（空串是自动）。
@@ -807,7 +1272,11 @@ impl GatewaySettings {
         };
         let taken = |candidate: &str| {
             if for_group {
-                self.groups.iter().any(|group| group.id == candidate)
+                // 各 Agent 的路由组互相独立，但组 id 还是全局不重复：会话固定、轮换进度按组 id 记。
+                self.groups
+                    .iter()
+                    .chain(self.agent_groups.values().flatten())
+                    .any(|group| group.id == candidate)
             } else {
                 self.providers
                     .iter()
@@ -912,32 +1381,14 @@ impl GatewaySettings {
                 protocol: match provider.protocol.as_str() {
                     "chat" => crate::settings::RelayProtocol::ChatCompletions,
                     "anthropic" => crate::settings::RelayProtocol::AnthropicMessages,
+                    "gemini" => crate::settings::RelayProtocol::Gemini,
                     _ => crate::settings::RelayProtocol::Responses,
                 },
                 model: provider.models.first().cloned().unwrap_or_default(),
                 model_list: provider.models.join("\n"),
                 ..RelayProfile::default()
             };
-            let entry = GatewayProvider {
-                enabled: true,
-                source: format!("extension:{extension}"),
-                price: None,
-                model_prices: BTreeMap::new(),
-                model_windows: BTreeMap::new(),
-                context_window: None,
-                proxy: String::new(),
-                key_rpm: None,
-                key_concurrency: None,
-                upstream_new: Vec::new(),
-                upstream_gone: Vec::new(),
-                models_checked_at_ms: 0,
-                newapi_access: None,
-                subscription_policy: None,
-                upstream_meta: Default::default(),
-                auto_compact: Default::default(),
-                relay,
-                extra: Map::new(),
-            };
+            let entry = GatewayProvider::new(relay, &format!("extension:{extension}"));
             match existing {
                 Some(index) => self.providers[index] = entry,
                 None => self.providers.push(entry),
@@ -980,6 +1431,7 @@ fn discovered_extension_models(provider: &crate::user_scripts::ExtensionProvider
                 protocol: match provider.protocol.as_str() {
                     "chat" => crate::settings::RelayProtocol::ChatCompletions,
                     "anthropic" => crate::settings::RelayProtocol::AnthropicMessages,
+                    "gemini" => crate::settings::RelayProtocol::Gemini,
                     _ => crate::settings::RelayProtocol::Responses,
                 },
                 ..RelayProfile::default()
@@ -1021,8 +1473,25 @@ impl GatewayStore {
     }
 
     /// 读状态；文件不存在或为空视作全部关闭。
+    ///
+    /// Codex 直连供应商的引用在这里同步（见 [`crate::gateway::codex_link::sync`]）：有新引用、旧复制品转成引用
+    /// 或引用被去掉时顺手写回，id 从此固定。别处正在写这个文件（拿着锁）时不等，交给那次写入一起写。
+    /// 文件还不存在时不为此新建（没用过本地服务的不多出一个文件），引用照样现算。
     pub fn load(&self) -> anyhow::Result<GatewaySettings> {
-        read_store(&self.path)
+        let (settings, report) = read_store(&self.path)?;
+        if report.changed
+            && self.path.is_file()
+            && let Some(guard) = self.try_lock()
+        {
+            let (fresh, report) = read_store(&self.path)?;
+            if report.changed {
+                write_store(&self.path, &fresh)?;
+                forget_removed(&report);
+            }
+            drop(guard);
+            return Ok(fresh);
+        }
+        Ok(settings)
     }
 
     pub fn save(&self, settings: &GatewaySettings) -> anyhow::Result<()> {
@@ -1040,42 +1509,62 @@ impl GatewayStore {
         edit: impl FnOnce(&mut GatewaySettings) -> anyhow::Result<T>,
     ) -> anyhow::Result<(GatewaySettings, T)> {
         let _guard = self.lock();
-        let before = read_store(&self.path)?;
+        let (before, report) = read_store(&self.path)?;
         let mut settings = before.clone();
         let value = edit(&mut settings)?;
+        let codex = ToolId::Codex.as_str();
         if let Some(previous) = before.active_binding(&ToolId::Codex)
             && let Some(binding) = settings.active_binding(&ToolId::Codex)
-            && (before.providers != settings.providers || before.groups != settings.groups
+            && (before.providers != settings.providers
+                || before.groups_for(codex) != settings.groups_for(codex)
                 || previous.pool_exclude != binding.pool_exclude)
         {
-            let retired: Vec<_> = super::route::codex_binding_models(&before, previous)
-                .into_iter()
-                .filter(|model| super::route::codex_model_available(&before, previous, model)
-                    && !super::route::codex_model_available(&settings, binding, model))
-                .map(|model| model.to_ascii_lowercase())
-                .collect();
+            // 只看 Codex 自己的路由组（#2972）。
+            let retired: Vec<_> = {
+                let (old_view, new_view) = (before.for_agent(&ToolId::Codex), settings.for_agent(&ToolId::Codex));
+                super::route::codex_binding_models(&old_view, previous)
+                    .into_iter()
+                    .filter(|model| super::route::codex_model_available(&old_view, previous, model)
+                        && !super::route::codex_model_available(&new_view, binding, model))
+                    .map(|model| model.to_ascii_lowercase())
+                    .collect()
+            };
             settings.bindings.get_mut(ToolId::Codex.as_str()).unwrap().known_models.extend(retired);
         }
-        if settings != before {
+        // 引用同步出的变化（新引用、转换、去掉）也要写回，哪怕这次编辑本身什么都没改。
+        if settings != before || report.changed {
             write_store(&self.path, &settings)?;
+            forget_removed(&report);
         }
         Ok((settings, value))
     }
 
+    /// 不等待的写锁：别处正拿着时返回 None。
+    fn try_lock(&self) -> Option<std::sync::MutexGuard<'static, ()>> {
+        match self.lock_cell().try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// 这个文件在进程内的写锁。按路径区分，测试里各自的临时文件互不阻塞。
     fn lock(&self) -> std::sync::MutexGuard<'static, ()> {
+        self.lock_cell()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_cell(&self) -> &'static Mutex<()> {
         static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
-        let lock: &'static Mutex<()> = {
-            let mut locks = LOCKS
-                .get_or_init(Mutex::default)
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            locks
-                .entry(self.path.clone())
-                // 每个路径只泄漏一把锁，进程里用到的 gateway.json 路径屈指可数。
-                .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
-        };
-        lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        let mut locks = LOCKS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(self.path.clone())
+            // 每个路径只泄漏一把锁，进程里用到的 gateway.json 路径屈指可数。
+            .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
     }
 }
 
@@ -1101,19 +1590,79 @@ impl Drop for GatewayPathTestScope {
     }
 }
 
-fn read_store(path: &Path) -> anyhow::Result<GatewaySettings> {
+/// 引用被去掉后，清掉内存里按 id 记的 Key 健康、额度、速度（id 之后可能被新供应商复用）。
+fn forget_removed(report: &crate::gateway::codex_link::SyncReport) {
+    for id in &report.removed {
+        crate::gateway::key_pool::reset(id);
+        crate::gateway::quota::forget(id);
+        crate::gateway::speed::forget(id);
+    }
+}
+
+/// 读 gateway.json，并按 settings.json 同步 Codex 直连供应商的引用（见 [`crate::gateway::codex_link::sync`]）。
+/// 读 gateway.json 只有这一个入口，所以路由、模型列表、Agent 配置、界面拿到的都是直连供应商的现值。
+thread_local! {
+    /// 正在同步直连供应商引用。同步里判断能不能共享时会查官方登录凭据（`officialAccountRef` 指向
+    /// 本地服务里的账号），查凭据又要读 gateway.json：这一层嵌套读取不再同步，否则无限递归、栈溢出（#3343）。
+    static SYNCING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn read_store(path: &Path) -> anyhow::Result<(GatewaySettings, crate::gateway::codex_link::SyncReport)> {
+    let (mut settings, snapshots) = parse_store(path)?;
+    let (mut report, synced) = if SYNCING.with(|syncing| syncing.get()) {
+        (Default::default(), false)
+    } else {
+        match crate::gateway::codex_link::codex_profiles_for(path) {
+            Some(profiles) => {
+                struct Reset;
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        SYNCING.with(|syncing| syncing.set(false));
+                    }
+                }
+                SYNCING.with(|syncing| syncing.set(true));
+                let _reset = Reset;
+                (crate::gateway::codex_link::sync(&mut settings, &profiles), true)
+            }
+            None => (Default::default(), false),
+        }
+    };
+    if normalize_providers(&mut settings) {
+        report.changed = true;
+    }
+    // 引用记录的兼容快照（#3358）缺了或过期了（在 Codex 里改过连接资料）：顺手写回刷新。
+    // 只在这次真按 settings.json 同步过时判断，没读到 settings.json 时不动快照。
+    if synced
+        && !report.changed
+        && crate::gateway::codex_link::stale_snapshots(&settings, &snapshots)
+    {
+        report.changed = true;
+    }
+    Ok((settings, report))
+}
+
+/// 解析 gateway.json。引用 Codex 直连供应商的记录里的兼容快照在这里扔掉（见
+/// [`crate::gateway::codex_link::take_snapshots`]），一并返回扔掉前的记录。
+fn parse_store(path: &Path) -> anyhow::Result<(GatewaySettings, BTreeMap<String, Value>)> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(GatewaySettings::default());
+            return Ok(Default::default());
         }
         Err(error) => return Err(error).with_context(|| format!("无法读取 {}", path.display())),
     };
     if text.trim().is_empty() {
-        return Ok(GatewaySettings::default());
+        return Ok(Default::default());
     }
-    let mut settings: GatewaySettings =
-        serde_json::from_str(&text).with_context(|| format!("无法解析 {}", path.display()))?;
+    let mut snapshots = BTreeMap::new();
+    let mut settings: GatewaySettings = if text.contains("\"linkedCodexRelay\"") {
+        let mut value: Value =
+            serde_json::from_str(&text).with_context(|| format!("无法解析 {}", path.display()))?;
+        snapshots = crate::gateway::codex_link::take_snapshots(&mut value);
+        GatewaySettings::deserialize(&value).with_context(|| format!("无法解析 {}", path.display()))?
+    } else {
+        serde_json::from_str(&text).with_context(|| format!("无法解析 {}", path.display()))?
+    };
     // 版本 4 之前只有发布前的开发版，`restoreOnExit` 总会写出来，是当时的默认值（开）而不是用户选的：
     // 统一迁移成关；用户想要，再打开一次即可（之后的文件是版本 4，不再迁移）。
     if settings.version < 4 {
@@ -1131,21 +1680,37 @@ fn read_store(path: &Path) -> anyhow::Result<GatewaySettings> {
             .entry(ToolId::Codex.as_str().to_string())
             .or_insert(legacy_image);
     }
+    Ok((settings, snapshots))
+}
+
+fn normalize_providers(settings: &mut GatewaySettings) -> bool {
+    let mut repaired = false;
     // 地址、默认模型、Key 落盘时存在 config / auth 文本里，读回来要像 settings.json 一样还原出来。
     for provider in &mut settings.providers {
         let mut normalized = provider.relay.clone();
         if crate::relay_config::normalize_relay_profile_for_storage(&mut normalized).is_ok() {
             provider.relay = normalized;
         }
+        crate::gateway::opencode::normalize_deepseek_reasoning_metadata(&mut provider.relay);
+        crate::gateway::opencode::normalize_hy4_reasoning_metadata(&mut provider.relay);
         // 导入或手写 `[1M]` 带进上游配置的窗口，收进网关自己的按模型窗口。
         provider.adopt_relay_windows();
         // 发请求时只认网关自己的代理设置，不按 id 去查直连模式的代理表。
         provider.relay.gateway_proxy = Some(provider.proxy.clone());
+        if crate::gateway::credentials::ensure_enabled_credential(provider) {
+            repaired = true;
+        }
     }
-    Ok(settings)
+    repaired
 }
 
 fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
+    if let Some(scope) = &settings.group_scope {
+        anyhow::bail!(
+            "内部错误：按 Agent（{}）视角换过路由组的网关设置只能读，不能存回 gateway.json",
+            scope.agent
+        );
+    }
     let mut settings = settings.clone();
     settings.version = STORE_VERSION;
     settings.app_version = crate::version::VERSION.to_string();
@@ -1157,6 +1722,18 @@ fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
     {
         preserve_raw_unknowns(&mut value, &old);
+    }
+    // 引用 Codex 直连供应商的：连接资料以 settings.json 为准，这里照旧版格式留一份兼容快照（整份 relay、
+    // 窗口、阈值），不认识 `linkedCodexRelay` 的旧版降级后照样能发请求（#3358）；这一版读的时候扔掉不用。
+    // 没填上连接资料的（暂时不能共享、这次没读到 settings.json）只写引用本身。
+    if let Some(providers) = value.get_mut("providers").and_then(Value::as_array_mut) {
+        for (provider, record) in providers.iter_mut().zip(&settings.providers) {
+            if crate::gateway::codex_link::is_link_record(provider)
+                && !crate::gateway::codex_link::has_connection(record)
+            {
+                crate::gateway::codex_link::strip_for_storage(provider);
+            }
+        }
     }
     let mut text = serde_json::to_string_pretty(&value)?;
     text.push('\n');
@@ -1216,6 +1793,28 @@ fn preserve_raw_unknowns(new: &mut Value, old: &Value) {
             };
             keep_unknown_enum::<GroupMode>(group, old_group, "mode");
             keep_unknown_enum::<GroupSticky>(group, old_group, "sticky");
+        }
+    }
+    // 各 Agent 的路由组：先按同一个 Agent 原来的那份对，没有再按共用的那份对（刚从共用复制出来的）。
+    if let Some(agent_groups) = new.get_mut("agentGroups").and_then(Value::as_object_mut) {
+        for (agent, groups) in agent_groups {
+            let Some(groups) = groups.as_array_mut() else {
+                continue;
+            };
+            let own = old.pointer(&format!("/agentGroups/{agent}")).and_then(Value::as_array);
+            for group in groups {
+                let id = group.get("id").cloned();
+                let Some(old_group) = own
+                    .into_iter()
+                    .chain(old_groups)
+                    .flatten()
+                    .find(|old| old.get("id") == id.as_ref())
+                else {
+                    continue;
+                };
+                keep_unknown_enum::<GroupMode>(group, old_group, "mode");
+                keep_unknown_enum::<GroupSticky>(group, old_group, "sticky");
+            }
         }
     }
     if let (Some(bindings), Some(old_bindings)) = (
@@ -1427,6 +2026,8 @@ mod tests {
         assert_eq!(settings.unique_slug(" 哈基米 国模 ", false), "哈基米-国模");
         assert_eq!(settings.unique_slug("Group", false), "group-provider");
         settings.providers.push(GatewayProvider {
+            linked_codex_relay: None,
+            owner: String::new(),
             enabled: true,
             source: String::new(),
             price: None,
@@ -1442,12 +2043,14 @@ mod tests {
             newapi_access: None,
             subscription_policy: None,
             upstream_meta: Default::default(),
+            upstream_reasoning: None,
             auto_compact: Default::default(),
             relay: RelayProfile {
                 id: "deepseek".to_string(),
                 ..RelayProfile::default()
             },
             extra: Default::default(),
+            credentials: Default::default(),
         });
         assert_eq!(settings.unique_slug("DeepSeek", false), "deepseek-2");
         assert_eq!(settings.unique_slug("", true), "unnamed");
@@ -1578,6 +2181,31 @@ mod tests {
         );
         std::fs::write(&store.path, r#"{"subagentModelFollowRequest":true}"#).unwrap();
         assert!(store.load().unwrap().subagent_model_follow_request);
+    }
+
+    /// #3150：旧文件的组没有 imageInputModel，读成跟随默认；没设时不落键，设了能原样读回。
+    #[test]
+    fn group_image_model_is_optional_and_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        std::fs::write(
+            &store.path,
+            r#"{"groups":[{"id":"g","name":"G","members":[{"model":"a/m"}]}]}"#,
+        )
+        .unwrap();
+        let mut settings = store.load().unwrap();
+        assert_eq!(settings.groups[0].image_input_model, "");
+        store.save(&settings).unwrap();
+        let text = fs::read_to_string(&store.path).unwrap();
+        assert!(!text.contains("imageInputModel"), "默认值不落键：{text}");
+
+        settings.groups[0].image_input_model = "vision/gpt-6-vision".into();
+        store.save(&settings).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&store.path).unwrap()).unwrap();
+        assert_eq!(saved["groups"][0]["imageInputModel"], "vision/gpt-6-vision");
+        let again = store.load().unwrap();
+        assert_eq!(again.groups[0].image_input_model, "vision/gpt-6-vision");
+        assert!(again.groups[0].extra.is_empty(), "认识的字段不进未知字段");
     }
 
     #[test]

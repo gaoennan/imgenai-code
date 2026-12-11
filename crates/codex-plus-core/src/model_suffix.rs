@@ -232,6 +232,13 @@ const GPT61_SOL_METADATA_JSON: &str = include_str!(concat!(
 const COMPATIBILITY_METADATA_SOURCES: &[(&'static str, &'static str)] = &[
     (GPT56_METADATA_JSON, "gpt-5.6 兼容"),
     (ASTRA_METADATA_JSON, "gpt-6-astra 兼容"),
+    (
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/anthropic-model-metadata.json"
+        )),
+        "Anthropic",
+    ),
     (DEEPSEEK_METADATA_JSON, "DeepSeek"),
     (
         include_str!(concat!(
@@ -429,6 +436,9 @@ pub fn model_ui_metadata_with_override(slug: &str, user_override: Option<&Value>
     if metadata.get("codex_plus_default").and_then(Value::as_bool) == Some(true) {
         ui["codex_plus_default"] = json!(true);
     }
+    if metadata.get("codex_plus_agent_default").and_then(Value::as_bool) == Some(true) {
+        ui["codex_plus_agent_default"] = json!(true);
+    }
     // 网关写的收藏标记：选择器里在这一行后面画星标。同样只有显式 true 才转发。
     if metadata.get("codex_plus_favorite").and_then(Value::as_bool) == Some(true) {
         ui["codex_plus_favorite"] = json!(true);
@@ -567,31 +577,47 @@ fn normalized_model_slug(slug: &str) -> String {
     parse_model_suffix(slug).0.trim().to_string()
 }
 
-fn resolve_compatibility_metadata(slug: &str) -> Option<ResolvedBuiltinMetadata> {
+fn resolve_compatibility_metadata(
+    slug: &str,
+    stage: LookupStage,
+) -> Option<ResolvedBuiltinMetadata> {
     COMPATIBILITY_METADATA_SOURCES
         .iter()
         .find_map(|(catalog_json, source)| {
-            catalog_metadata_entry(catalog_json, slug).map(|entry| ResolvedBuiltinMetadata {
-                slug: slug.to_string(),
-                source,
-                entry,
+            catalog_metadata_entry(catalog_json, slug, stage).map(|entry| {
+                ResolvedBuiltinMetadata {
+                    slug: slug.to_string(),
+                    source,
+                    entry,
+                }
             })
         })
 }
 
 /// 按生成链优先级解析模型元数据：兼容层 → 运行时缓存 → bundled。
+///
+/// 分两轮：第一轮所有层只做精确匹配，全部落空后才进第二轮（快照后缀 /
+/// `claude-*` 破折号归一）。否则靠前 compat 文件的模糊命中会截胡靠后层里真实
+/// 存在的精确条目——例如将来官方真出了 `gpt-5.6-sol-preview`，会被 compat 资产里
+/// 的 `gpt-5.6-sol` 抢先命中。
 fn resolve_builtin_metadata(slug: &str) -> Option<ResolvedBuiltinMetadata> {
     let slug = normalized_model_slug(slug);
     if slug.is_empty() {
         return None;
     }
-    if let Some(mut metadata) = resolve_compatibility_metadata(&slug) {
+    [LookupStage::Exact, LookupStage::Fuzzy]
+        .into_iter()
+        .find_map(|stage| resolve_builtin_metadata_at(&slug, stage))
+}
+
+fn resolve_builtin_metadata_at(slug: &str, stage: LookupStage) -> Option<ResolvedBuiltinMetadata> {
+    if let Some(mut metadata) = resolve_compatibility_metadata(slug, stage) {
         // Compatibility metadata is an overlay. Keep the same runtime/bundled
         // base that the catalog builder uses, then apply its product/vendor
         // fields on top. This keeps UI lookup and generated catalogs identical.
-        let mut base = runtime_models_cache_entry(&slug)
-            .or_else(|| bundled_template_entry(&slug))
-            .unwrap_or_else(|| first_bundled_template_entry().unwrap_or_else(|| json!({})));
+        let mut base = runtime_models_cache_entry(slug, stage)
+            .or_else(|| bundled_template_entry(slug, stage))
+            .unwrap_or_else(|| fallback_template_entry(slug));
         if let (Some(target), Some(source)) = (base.as_object_mut(), metadata.entry.as_object()) {
             for (key, value) in source {
                 target.insert(key.clone(), value.clone());
@@ -600,15 +626,15 @@ fn resolve_builtin_metadata(slug: &str) -> Option<ResolvedBuiltinMetadata> {
         metadata.entry = base;
         return Some(metadata);
     }
-    if let Some(entry) = runtime_models_cache_entry(&slug) {
+    if let Some(entry) = runtime_models_cache_entry(slug, stage) {
         return Some(ResolvedBuiltinMetadata {
-            slug,
+            slug: slug.to_string(),
             source: "官方内置",
             entry,
         });
     }
-    bundled_template_entry(&slug).map(|entry| ResolvedBuiltinMetadata {
-        slug,
+    bundled_template_entry(slug, stage).map(|entry| ResolvedBuiltinMetadata {
+        slug: slug.to_string(),
         source: "官方内置",
         entry,
     })
@@ -814,7 +840,8 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
 }
 
 fn deepseek_model_template_entry(slug: &str) -> Option<(Value, bool)> {
-    let compatibility = catalog_metadata_entry(DEEPSEEK_METADATA_JSON, slug)?;
+    // 单份资产的旧路径：允许模糊阶段，行为与改动前一致。
+    let compatibility = catalog_metadata_entry(DEEPSEEK_METADATA_JSON, slug, LookupStage::Fuzzy)?;
     let mut template = first_bundled_template_entry().unwrap_or_else(|| json!({}));
     if let (Some(target), Some(source)) = (template.as_object_mut(), compatibility.as_object()) {
         for (key, value) in source {
@@ -828,16 +855,27 @@ fn model_template_entry(slug: &str) -> (Value, bool) {
     if let Some(metadata) = resolve_builtin_metadata(slug) {
         return (metadata.entry, true);
     }
-    (
-        first_bundled_template_entry().unwrap_or_else(|| json!({})),
-        false,
-    )
+    // 同家族模板只是回退底板：has_model_metadata 仍为 false，展示名/描述/并行工具调用
+    // 等字段继续按未命中处理，只继承家族的身份文案与能力字段。
+    (fallback_template_entry(slug), false)
+}
+
+/// 本机官方缓存（`models_cache.json`）给这个模型的上下文窗口，即登录账号实际拿到的窗口。
+/// 不经过兼容层：兼容层的窗口是给第三方中转的，官方账号以原生资料为准（#3161）。
+///
+/// 这里刻意只用精确阶段：快照兜底会把「另一个模型」的窗口套到这个 slug 上，
+/// 官方账号的窗口宁可缺失（由其它层兜底）也不要借错。
+pub fn native_cache_context_window(slug: &str) -> Option<u64> {
+    runtime_models_cache_entry(&normalized_model_slug(slug), LookupStage::Exact)?
+        .get("context_window")?
+        .as_u64()
+        .filter(|window| *window > 0)
 }
 
 /// 从用户本机 codex 官方缓存读取同 slug 条目。
 /// 缓存由官方 App 登录态维护，这里只读不写；文件缺失或解析失败时静默回落静态资产。
-fn runtime_models_cache_entry(slug: &str) -> Option<Value> {
-    with_runtime_models(|models| find_catalog_entry(models, slug).cloned()).flatten()
+fn runtime_models_cache_entry(slug: &str, stage: LookupStage) -> Option<Value> {
+    with_runtime_models(|models| find_catalog_entry_at(models, slug, stage).cloned()).flatten()
 }
 
 #[derive(Clone)]
@@ -883,19 +921,164 @@ fn runtime_models_catalog() -> Option<Vec<Value>> {
     with_runtime_models(|models| models.to_vec())
 }
 
-/// 按 slug 查找 catalog 条目：先精确匹配，未命中再按大小写不敏感匹配。
-fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> {
-    models
+/// 已知供应商 slug 前缀白名单：仅对这些前缀做「剥 vendor/ 重试」，避免跨厂商
+/// 重名 slug 被无条件截断后命中错误条目（#3469）。
+const KNOWN_VENDOR_SLUG_PREFIXES: &[&str] = &[
+    "z-ai", "zhipu", "bigmodel", "moonshotai", "moonshot", "x-ai", "google", "anthropic",
+    "openai", "meta-llama", "mistralai", "qwen", "alibaba", "volcengine", "minimax", "deepseek",
+    "nvidia", "stepfun-ai", "stepfun", "baichuan", "microsoft", "cohere", "perplexity",
+];
+
+/// `z-ai/glm-5.3` -> `glm-5.3`：仅当 vendor 段命中已知前缀白名单时才剥离。
+fn strip_known_vendor_prefix(slug: &str) -> Option<&str> {
+    let (vendor, bare) = slug.split_once('/')?;
+    let vendor = vendor.trim();
+    let bare = bare.trim();
+    if bare.is_empty() {
+        return None;
+    }
+    KNOWN_VENDOR_SLUG_PREFIXES
         .iter()
-        .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(slug))
-        .or_else(|| {
-            models.iter().find(|entry| {
-                entry
-                    .get("slug")
-                    .and_then(Value::as_str)
-                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(slug))
-            })
+        .any(|prefix| prefix.eq_ignore_ascii_case(vendor))
+        .then_some(bare)
+}
+
+/// 快照名的兜底剥离：`-preview`、`-YYYYMMDD`、`-MMDD`。
+///
+/// 日期段必须是合法日期：否则 `-2025` / `-2026`（按年份区分版本）或
+/// `-4096` / `-8192`（窗口 / 变体编号）也会被当快照剥掉。资产里精确登记过
+/// 快照（`kimi-k2.8-preview`、`deepseek-v4-flash-0731`）时精确匹配先命中，
+/// 这里不会被用到。
+fn strip_snapshot_suffix(slug: &str) -> Option<&str> {
+    let (bare, tail) = slug.rsplit_once('-')?;
+    if bare.is_empty() {
+        return None;
+    }
+    let is_snapshot =
+        tail.eq_ignore_ascii_case("preview") || is_month_day(tail) || is_yyyymmdd(tail);
+    is_snapshot.then_some(bare)
+}
+
+fn all_digits(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// `MMDD`：月 01..=12、日 01..=31（不区分大小月，够挡住年份 / 编号这类误剥）。
+fn is_month_day(text: &str) -> bool {
+    if text.len() != 4 || !text.is_ascii() {
+        return false;
+    }
+    let (month, day) = text.split_at(2);
+    matches!(
+        (all_digits(month), all_digits(day)),
+        (Some(month), Some(day)) if (1..=12).contains(&month) && (1..=31).contains(&day)
+    )
+}
+
+/// `YYYYMMDD`：年份 2020..=2099，月日同 [`is_month_day`]。
+fn is_yyyymmdd(text: &str) -> bool {
+    if text.len() != 8 || !text.is_ascii() {
+        return false;
+    }
+    let (year, month_day) = text.split_at(4);
+    matches!(all_digits(year), Some(year) if (2020..=2099).contains(&year))
+        && is_month_day(month_day)
+}
+
+/// 查表阶段。精确阶段只做「精确 / 大小写不敏感 / 剥 vendor 前缀」；模糊阶段才允许
+/// 剥快照后缀与 `claude-*` 破折号归一。
+///
+/// 分两轮是为了避免靠前资产的模糊命中抢占靠后层（运行时官方缓存、bundled）的精确
+/// 条目：[`resolve_builtin_metadata`] 先按精确阶段跑遍所有层，全部落空后才进模糊阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookupStage {
+    Exact,
+    Fuzzy,
+}
+
+/// 模糊阶段要试的变体：先剥快照后缀（最多两层），再对每个形态给一份 `claude-*`
+/// 破折号→点号写法（Anthropic 原生 ID 是 `claude-opus-5-5`，资产与中转用
+/// `claude-opus-5.5`）。
+fn fuzzy_variants(slug: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    let mut current = slug;
+    while let Some(next) = strip_snapshot_suffix(current) {
+        variants.push(next.to_string());
+        if variants.len() == 2 {
+            break;
+        }
+        current = next;
+    }
+    let dotted: Vec<String> = std::iter::once(slug)
+        .chain(variants.iter().map(String::as_str))
+        .filter_map(claude_dash_to_dot)
+        .collect();
+    variants.extend(dotted);
+    variants
+}
+
+/// `claude-opus-5-5` -> `claude-opus-5.5`：只把末尾「数字-数字」换成点号，且整段必须
+/// 以 `claude-` 开头，避免对其它厂商的 slug 做没依据的改写。
+fn claude_dash_to_dot(slug: &str) -> Option<String> {
+    let (head, minor) = slug.rsplit_once('-')?;
+    let (family, major) = head.rsplit_once('-')?;
+    if !family.to_ascii_lowercase().starts_with("claude-") {
+        return None;
+    }
+    if all_digits(major).is_none() || all_digits(minor).is_none() {
+        return None;
+    }
+    Some(format!("{family}-{major}.{minor}"))
+}
+
+/// 按 slug 查找 catalog 条目：精确 → 大小写不敏感 → 剥 `vendor/` 前缀；
+/// 只有 [`LookupStage::Fuzzy`] 才会再试快照后缀与破折号归一。
+fn find_catalog_entry_at<'a>(
+    models: &'a [Value],
+    slug: &str,
+    stage: LookupStage,
+) -> Option<&'a Value> {
+    let lookup = |needle: &str| -> Option<&'a Value> {
+        if let Some(entry) = models
+            .iter()
+            .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(needle))
+        {
+            return Some(entry);
+        }
+        models.iter().find(|entry| {
+            entry
+                .get("slug")
+                .and_then(Value::as_str)
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(needle))
         })
+    };
+    if let Some(entry) = lookup(slug) {
+        return Some(entry);
+    }
+    let bare = strip_known_vendor_prefix(slug);
+    if let Some(entry) = bare.and_then(lookup) {
+        return Some(entry);
+    }
+    if stage == LookupStage::Exact {
+        return None;
+    }
+    // 模糊阶段：原 slug 与剥过 vendor 前缀的写法各试一遍。
+    for candidate in std::iter::once(slug).chain(bare) {
+        for variant in fuzzy_variants(candidate) {
+            if let Some(entry) = lookup(&variant) {
+                return Some(entry);
+            }
+        }
+    }
+    None
+}
+
+/// 单份 catalog 的完整查表（含模糊阶段）：测试与「只有一份 catalog」的旧路径用。
+fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> {
+    find_catalog_entry_at(models, slug, LookupStage::Fuzzy)
 }
 
 #[doc(hidden)]
@@ -903,12 +1086,121 @@ pub fn find_catalog_entry_for_test<'a>(models: &'a [Value], slug: &str) -> Optio
     find_catalog_entry(models, slug)
 }
 
-fn bundled_template_entry(slug: &str) -> Option<Value> {
-    find_catalog_entry(bundled_catalog_models(), slug).cloned()
+fn bundled_template_entry(slug: &str, stage: LookupStage) -> Option<Value> {
+    find_catalog_entry_at(bundled_catalog_models(), slug, stage).cloned()
 }
 
 fn first_bundled_template_entry() -> Option<Value> {
     bundled_catalog_models().first().cloned()
+}
+
+/// `gpt-<主版本>[.<次版本>][-<系列>]` 形态的 slug 拆解结果，仅用于挑选回退模板。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GptSlug {
+    major: u32,
+    minor: u32,
+    /// 版本号之后的部分（astra / sol / codex-spark 等），无系列时为空串。
+    series: String,
+}
+
+/// 解析 `gpt-6.2-astra` 这类 slug；`gpt-oss-*`、`gpt-reserve`、`gpt-4o` 等
+/// 版本段不是纯数字的形态返回 None，让它们继续走原有的首条模板回退。
+fn parse_gpt_slug(slug: &str) -> Option<GptSlug> {
+    fn digits(text: &str) -> Option<u32> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+    let lowered = slug.trim().to_ascii_lowercase();
+    let rest = lowered.strip_prefix("gpt-")?;
+    let (version, series) = rest.split_once('-').unwrap_or((rest, ""));
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    Some(GptSlug {
+        major: digits(major)?,
+        minor: digits(minor)?,
+        series: series.to_string(),
+    })
+}
+
+/// 没有精确条目时，在运行时缓存 + bundled 里挑同家族的模板 slug。
+///
+/// 只考虑同主版本（gpt-6* 不借 gpt-5*，否则会克隆出 "based on GPT-5" 的身份文案，#3180）。
+/// 同主版本内排序：同系列优先 → 已知的旧版本优先于更新的版本 → 版本距离近的优先；
+/// 仍并列时按「运行时缓存在前、bundled 按目录顺序」取最先出现的。
+fn family_template_slug(slug: &str) -> Option<String> {
+    let target = parse_gpt_slug(slug)?;
+    // 只修跨代的情况（#3180）：通用回退模板（bundled 首条）与目标同主版本时，身份文案本来就对，
+    // 保持原样——否则 gpt-5、gpt-5.1-codex-max 这类未知 gpt-5.x 会改借更新的 gpt-5.2 等模板，
+    // shell_type、截断策略和自我介绍都跟着变。
+    let fallback_major = first_bundled_template_entry()
+        .and_then(|entry| entry.get("slug")?.as_str().and_then(parse_gpt_slug))
+        .map(|parsed| parsed.major);
+    if fallback_major == Some(target.major) {
+        return None;
+    }
+    fn slugs_of(models: &[Value]) -> Vec<String> {
+        let slug_of = |entry: &Value| entry.get("slug")?.as_str().map(str::to_string);
+        models.iter().filter_map(slug_of).collect()
+    }
+    let mut candidates = with_runtime_models(slugs_of).unwrap_or_default();
+    candidates.extend(slugs_of(bundled_catalog_models()));
+    candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let parsed = parse_gpt_slug(&candidate)?;
+            (parsed.major == target.major).then_some((candidate, parsed))
+        })
+        .min_by_key(|(_, parsed)| {
+            (
+                parsed.series != target.series,
+                parsed.minor > target.minor,
+                parsed.minor.abs_diff(target.minor),
+            )
+        })
+        .map(|(candidate, _)| candidate)
+}
+
+/// 同家族回退模板：取家族 slug 的运行时/bundled 条目，并叠加它自己的兼容层字段，
+/// 与精确命中该家族 slug 时看到的能力字段一致。
+/// 这里刻意不走 `resolve_builtin_metadata`，避免它的兼容层回退再回头调用本函数。
+///
+/// 例外：官方链路专属的字段不跟着走（#3193）。克隆的是未命中官方条目的模型
+/// （如中转的 `gpt-6.1-sol-relay`），它并不一定跑在官方链路上：
+/// - `tool_mode: code_mode_only` 让 Codex 只保留 code mode 的 `exec`，
+///   中转不支持该 `exec` 时模型会一个 shell / 文件工具都拿不到；
+/// - `use_responses_lite` / `prefer_websockets` 同样依赖官方后端的线格式。
+///
+/// 与通用回退（bundled 首条 gpt-5.5：无 tool_mode、无 prefer_websockets、
+/// use_responses_lite=false）保持一致，这也是 2.7.2 的行为。精确命中的官方条目不经过这里。
+fn family_template_entry(slug: &str) -> Option<Value> {
+    let family_slug = family_template_slug(slug)?;
+    let mut entry = runtime_models_cache_entry(&family_slug, LookupStage::Exact)
+        .or_else(|| bundled_template_entry(&family_slug, LookupStage::Exact))?;
+    if let Some(compat) = resolve_compatibility_metadata(&family_slug, LookupStage::Exact)
+        && let (Some(target), Some(source)) = (entry.as_object_mut(), compat.entry.as_object())
+    {
+        for (key, value) in source {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    // 必须在叠加兼容层之后剥：gpt-5.6-* 的兼容层本身就带 tool_mode / use_responses_lite=true。
+    if let Some(target) = entry.as_object_mut() {
+        target.remove("tool_mode");
+        target.remove("prefer_websockets");
+        if target.get("use_responses_lite").and_then(Value::as_bool) == Some(true) {
+            target.insert("use_responses_lite".to_string(), Value::Bool(false));
+        }
+    }
+    Some(entry)
+}
+
+/// 精确元数据缺失时的 clone 底板：先找同家族模板，找不到再退回 bundled 首条，
+/// 保证未知自定义模型照常能生成条目。
+fn fallback_template_entry(slug: &str) -> Value {
+    family_template_entry(slug)
+        .or_else(first_bundled_template_entry)
+        .unwrap_or_else(|| json!({}))
 }
 
 fn bundled_catalog_models() -> &'static Vec<Value> {
@@ -933,8 +1225,14 @@ pub fn fallback_template_info() -> Option<(String, u64)> {
 }
 
 /// 缓存每份静态 catalog 的解析结果，但只在锁内完成查找并返回 owned Value。
-fn catalog_metadata_entry(catalog_json: &'static str, slug: &str) -> Option<Value> {
-    with_catalog_metadata_models(catalog_json, |models| find_catalog_entry(models, slug).cloned())
+fn catalog_metadata_entry(
+    catalog_json: &'static str,
+    slug: &str,
+    stage: LookupStage,
+) -> Option<Value> {
+    with_catalog_metadata_models(catalog_json, |models| {
+        find_catalog_entry_at(models, slug, stage).cloned()
+    })
 }
 
 fn with_catalog_metadata_models<T>(

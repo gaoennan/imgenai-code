@@ -68,13 +68,18 @@ export function hasPrice(draft: ProviderDraft): boolean {
   return [draft.priceInput, draft.priceCached, draft.priceOutput].some((value) => Number(value) > 0);
 }
 
-/** 价格表里一行的输入框文字（每百万 token）。 */
-export type PriceRow = { input: string; cached: string; output: string };
+/** 价格表里一行的输入框文字（每百万 token）；fast 为可选 Fast 档位倍率（如 2）。 */
+export type PriceRow = { input: string; cached: string; output: string; fast?: string };
 
 export const EMPTY_PRICE_ROW: PriceRow = { input: "", cached: "", output: "" };
 
 export function priceRowFrom(price: ProviderPrice | null | undefined): PriceRow {
-  return price ? { input: String(price.input), cached: String(price.cachedInput), output: String(price.output) } : EMPTY_PRICE_ROW;
+  if (!price) return EMPTY_PRICE_ROW;
+  const row: PriceRow = { input: String(price.input), cached: String(price.cachedInput), output: String(price.output) };
+  if (price.fastMultiplier != null && Number.isFinite(price.fastMultiplier) && price.fastMultiplier > 0) {
+    row.fast = String(price.fastMultiplier);
+  }
+  return row;
 }
 
 export function priceRowFromMatch(match: PriceMatch): PriceRow {
@@ -88,7 +93,14 @@ function priceValue(text: string): number {
 
 /** 一行都没填（或都是 0）时返回 null，表示这个模型不单独计价。 */
 export function priceFromRow(row: PriceRow, currency: string): ProviderPrice | null {
-  const price = { currency: currency || "USD", input: priceValue(row.input), cachedInput: priceValue(row.cached), output: priceValue(row.output) };
+  const fastMultiplier = row.fast ? priceValue(row.fast) : 0;
+  const price: ProviderPrice = {
+    currency: currency || "USD",
+    input: priceValue(row.input),
+    cachedInput: priceValue(row.cached),
+    output: priceValue(row.output),
+    ...(fastMultiplier > 0 ? { fastMultiplier } : {}),
+  };
   return price.input || price.cachedInput || price.output ? price : null;
 }
 
@@ -104,4 +116,22 @@ export function modelPricesFromRows(rows: Record<string, PriceRow>, currency: st
     if (price) prices[model] = price;
   }
   return prices;
+}
+
+/** 新建供应商填完 Key 后自动拉取上游模型的去重签名：
+ * 要求地址是合法 http(s) URL、首个 Key 至少 8 个字符且不是弹窗初始自带的占位 Key（如 ollama）。 */
+export function autoFetchModelsKey(options: {
+  editing: boolean;
+  subscriptionEditing: boolean;
+  baseUrl: string;
+  protocol: string;
+  firstKey: string;
+  initialFirstKey: string;
+}): string | null {
+  if (options.editing || options.subscriptionEditing) return null;
+  const baseUrl = options.baseUrl.trim();
+  const key = options.firstKey.trim();
+  if (!/^https?:\/\/[^/\s]+/i.test(baseUrl)) return null;
+  if (key.length < 8 || key === options.initialFirstKey.trim()) return null;
+  return `${options.protocol}\0${baseUrl}\0${key}`;
 }

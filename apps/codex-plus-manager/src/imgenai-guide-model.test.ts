@@ -127,16 +127,16 @@ test("完成 / 关掉的记录可读回，坏记录按没有处理", () => {
 test("指引要圈的元素在界面源码里都有锚点", async () => {
   const { readFileSync } = await import("node:fs");
   const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
-  const app = read("./App.tsx");
+  const sidebar = read("./AppSidebar.tsx");
   const agents = read("./GatewayAgents.tsx");
   const guide = read("./ImgenaiGuide.tsx");
-  assert.match(app, /data-guide="codex-run"/);
-  assert.match(app, /data-extension-page=\{page\.key\}/);
-  assert.match(app, /data-nav=\{item\.key\}/);
-  assert.match(app, /key: "gateway", route: "gateway"/);
+  assert.match(sidebar, /data-guide="codex-run"/);
+  assert.match(sidebar, /data-extension-page=\{page\.key\}/);
+  assert.match(sidebar, /data-nav=\{item\.key\}/);
+  assert.match(sidebar, /key: "localService", route: "gateway"/);
   assert.match(agents, /data-agent-row=\{agent\.agent\}/);
   assert.match(agents, /className="gw-picker-button"/);
-  for (const selector of ['[data-guide="codex-run"]', '[data-nav="gateway"]', '[data-agent-row="codex"] .gw-picker-button', "[data-extension-page="]) {
+  for (const selector of ['[data-guide="codex-run"]', '[data-nav="localService"]', '[data-agent-row="codex"] .gw-picker-button', "[data-extension-page="]) {
     assert.ok(guide.includes(selector), `指引里没用到 ${selector}`);
   }
 });

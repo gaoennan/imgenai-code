@@ -5,9 +5,26 @@
  * 前面可能多出两步拦路的：使用模式是「只用增强功能」（看不到网关和账户页）、本机没装 Codex。
  * 每一步都看真实状态打勾，用户在别处做完了也算，不靠点过哪个按钮。
  */
-import type { AgentFocus } from "./agent-focus-model.ts";
-import { bindingFromDraft, draftFromBinding, pickerSections, validateDraft, type AgentBinding, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model.ts";
-import { setupGatewayState } from "./onboarding-setup-model.ts";
+import {
+  activeAutoGroup,
+  agentPoolProviders,
+  bindingFromDraft,
+  draftFromBinding,
+  globMatches,
+  GROUP_MODEL_PREFIX,
+  isPattern,
+  modelRoutable,
+  pickerSections,
+  qualifiedProvider,
+  servingProviders,
+  validateDraft,
+  type AgentBinding,
+  type GatewayPayload,
+  type GatewayPoolEntry,
+} from "./gateway-model.ts";
+
+/** 旧版「使用模式」类型（上游已取消，本地保留以兼容引导状态判定）。 */
+export type AgentFocus = "codex" | "enhance" | "all" | null;
 
 /** 内置拓展「imgenai 账户」的 key 与它写进供应商池的来源（见 assets/extensions/imgenai-account/codexpp.json）。 */
 export const IMGENAI_ACCOUNT_KEY = "bundled:imgenai-account";
@@ -60,12 +77,62 @@ export function imgenaiEntry(payload: GatewayPayload | null): GatewayPoolEntry |
   return payload?.pool.find((entry) => entry.source === IMGENAI_POOL_SOURCE);
 }
 
+function chatModel(entry: GatewayPoolEntry, model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  return Boolean(lower) && !(entry.imageModels ?? []).some((image) => image.toLowerCase() === lower);
+}
+
+function routableProviderIds(payload: GatewayPayload, model: string, exclude: string[]): Set<string> {
+  const ids = new Set<string>();
+  const providers = agentPoolProviders(payload, exclude);
+  const add = (entry: GatewayPoolEntry, upstream: string) => {
+    if (chatModel(entry, upstream)) ids.add(entry.id);
+  };
+  const expand = (value: string, visiting: string[]) => {
+    const target = value.trim();
+    const group = target.toLowerCase().startsWith(GROUP_MODEL_PREFIX)
+      ? payload.groups.find((item) => item.id.toLowerCase() === target.slice(GROUP_MODEL_PREFIX.length).toLowerCase())
+      : activeAutoGroup(payload, target);
+    if (group) {
+      if (group.disabled || visiting.length >= 4 || visiting.includes(group.id)) return;
+      const members = group.mode === "manual"
+        ? [group.members.find((member) => member.model.toLowerCase() === group.pick?.trim().toLowerCase()) ?? group.members[0]].filter(Boolean)
+        : group.members;
+      for (const member of members) expand(member.model, [...visiting, group.id]);
+      return;
+    }
+    if (target.toLowerCase().startsWith(GROUP_MODEL_PREFIX)) return;
+    if (isPattern(target)) {
+      for (const entry of providers) for (const upstream of entry.models) {
+        const qualified = `${entry.id}/${upstream}`;
+        if (globMatches(target, upstream)
+          || (globMatches(target, qualified) && !servingProviders(payload, qualified, exclude).length)) add(entry, upstream);
+      }
+      return;
+    }
+    const serving = servingProviders(payload, target, exclude);
+    if (serving.length) {
+      for (const entry of serving) add(entry, entry.models.find((known) => known.toLowerCase() === target.toLowerCase()) ?? target);
+      return;
+    }
+    const qualified = qualifiedProvider(payload, target, exclude);
+    if (qualified) add(qualified.entry, qualified.model);
+  };
+  expand(model, []);
+  return ids;
+}
+
 /** Codex 已接入网关，且默认模型实际发到 imgenai。默认模型发到别家（如用户自己的 Key）不算。 */
 export function codexUsesImgenai(payload: GatewayPayload | null): boolean {
   const entry = imgenaiEntry(payload);
   if (!payload || !entry) return false;
-  const state = setupGatewayState("codex", payload, "codex");
-  return state.bindingReady && state.candidates.some((candidate) => candidate.providerId === entry.id);
+  const agent = payload.agents.find((item) => item.agent === "codex") ?? null;
+  const binding = payload.gateway.bindings.codex;
+  const exclude = binding?.poolExclude ?? [];
+  const model = agent?.defaultModel.trim() ?? "";
+  if (!agent || !agent.enabled || binding?.enabled === false || agent.drift || !payload.helperRunning || !model) return false;
+  if (!modelRoutable(payload, model, exclude)) return false;
+  return routableProviderIds(payload, model, exclude).has(entry.id);
 }
 
 export function guideProgress(facts: GuideFacts): GuideProgress {

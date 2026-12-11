@@ -5,7 +5,7 @@
    *   悬浮球是单独注入的脚本，这里把注册项同步到 window.__codexPlusFloatingTabs，再请它重画。
    * - registerToolView：对话里的工具调用 / 命令条目末尾挂一块自己的内容（在 activity.after 插槽上），
    *   按工具名或条目类型匹配；render 收到的 call 带工具名、参数、结果（从会话日志里按调用 id 找）。
-   * - registerSettingsSection：Codex 设置页左侧导航末尾加一项，点开是拓展自己画的页面。
+   * - registerSettingsSection：Codex++ 设置页左栏加一组（排在内置分组之后、「工具与关于」之前），选中时画拓展自己的内容。
    * - registerSettingsPanel：「拓展」页面里本拓展详情下方的设置面板，由 40-backend-settings.js 挂载。
    */
 
@@ -119,33 +119,29 @@
     }, options);
   }
 
-  // ---------------------------------------------------------------- Codex 设置页分区
+  // ---------------------------------------------------------------- Codex++ 设置页分区
+  /**
+   * 只登记数据：Codex++ 设置页左栏按注册表画出「一个分区一组」，选中时才调 render 画右边
+   * （40-backend-settings.js 的「拓展注册的设置分区」一段）。以前挂在 Codex 原生设置页左栏最底下，
+   * 在列表外面、不显眼，现在和 Codex++ 自己的设置分组并排。
+   */
   function codexPlusRegisterSettingsSection(definition, options = {}) {
     if (typeof definition?.render !== "function") throw new Error("设置分区需要 render({ container, close })");
     const scriptKey = codexPlusCurrentExtensionScriptKey(options);
-    const id = options.id || codexPlusExtensionIdSeed();
-    const disposePage = codexPlusRegisterExtensionPage(definition, { ...options, scriptKey, id: `settings-${id}`, nav: false });
-    const pageId = `${scriptKey}:page:settings-${id}`;
-    const title = String(definition.title || id);
-    const disposeSlot = codexPlusRegisterExtensionSlot({
-      slot: "settings.nav",
-      order: definition.order,
-      render: ({ container, sampleClass }) => {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = `${sampleClass || ""} codex-plus-settings-nav-item`.trim();
-        button.innerHTML = `${codexPlusExtensionIconMarkup(definition)}<span>${escapeHtml(title)}</span>`;
-        button.addEventListener("click", (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          openCodexPlusExtensionPage(pageId);
-        });
-        container.appendChild(button);
-      },
-    }, { scriptKey, id: `settings-nav-${id}` });
+    const sectionKey = String(options.id || definition.id || codexPlusExtensionIdSeed());
+    // 多实例（清单 instances）时取自 definition.id 的注册 id 也带实例后缀，规则同内核的 registerOptions：
+    // <id>@<实例 id>（options.id 在内核里已经带上了）。sectionKey 只用来挑图标、兜底标题，保持原样。
+    const instanceSuffix = !options.id && definition.id && options.instanceId ? `@${options.instanceId}` : "";
+    const id = `${scriptKey}:settingsSection:${sectionKey}${instanceSuffix}`;
+    const dispose = registerCodexPlusExtension("settingsSection", codexPlusRegistry.settingsSections, id, { ...definition, sectionKey }, scriptKey);
+    // 设置页宿主在 40-backend-settings.js；单独切出这一段测试时没有它。
+    const changed = () => {
+      if (typeof refreshCodexPlusSettingsSections === "function") refreshCodexPlusSettingsSections();
+    };
+    changed();
     return () => {
-      disposeSlot();
-      disposePage();
+      dispose();
+      changed();
     };
   }
 
@@ -153,11 +149,22 @@
   /**
    * 每个拓展一个设置面板，登记在注册表里（持久）；面板 DOM 由「拓展」详情页每次打开时向拓展要（瞬态）。
    * 注册 / 撤销时通知详情页：正显示着这个拓展时重画，热重载后看到的是新代码画的面板。
+   *
+   * 多实例（清单 instances）时面板仍是整个拓展一个（它画的是包配置，saveConfig 存的也是包配置）：
+   * 先注册的那个实例生效，别的实例再注册时忽略并在控制台留一句提示，不抛错——抛错会让后面的实例建不起来。
+   * 同一个实例重复注册、以及单实例拓展，照旧报「id 已被占用」。
    */
   function codexPlusRegisterSettingsPanel(definition, options = {}) {
     if (typeof definition?.render !== "function") throw new Error("设置面板需要 render({ container, config, saveConfig })");
     const scriptKey = codexPlusCurrentExtensionScriptKey(options);
-    const dispose = registerCodexPlusExtension("settingsPanel", codexPlusRegistry.settingsPanels, `${scriptKey}:settingsPanel`, definition, scriptKey);
+    const id = `${scriptKey}:settingsPanel`;
+    const instanceId = options.instanceId ? String(options.instanceId) : "";
+    const owner = instanceId ? codexPlusRegistry.settingsPanels.get(id)?.instanceId : "";
+    if (owner && owner !== instanceId) {
+      console.info(`[Codex++] 拓展 ${scriptKey} 的设置面板每个拓展一个：已由实例 ${owner} 注册，实例 ${instanceId} 的 registerSettingsPanel 已忽略`);
+      return () => {};
+    }
+    const dispose = registerCodexPlusExtension("settingsPanel", codexPlusRegistry.settingsPanels, id, instanceId ? { ...definition, instanceId } : definition, scriptKey);
     // 详情页宿主在 40-backend-settings.js；单独切出这一段测试时没有它。
     const changed = () => {
       if (typeof codexPlusSettingsPanelChanged === "function") codexPlusSettingsPanelChanged(scriptKey);

@@ -8,7 +8,7 @@ window.codexPlus
 
 本文档描述**当前已经可用**的接口。接口版本：`apiVersion = 1`（适配层 `1.2.0`）。
 
-- Claude Desktop 的 Code 本地会话使用独立的 `claudeDesktop` 声明接入按钮、后台工具和会话事件，见 [Claude 适配指南](docs/claude-desktop-extensions.md)。它不注入 `window.codexPlus`，不改变本文的 Codex 接口。
+- 同一个拓展包也能进 Claude Desktop：清单的 `claudeDesktop` 块里声明注入 Claude 页面的脚本和样式（脚本里用的是同名的 `window.codexPlus`，目前是本文接口的一个子集），以及 Code 本地会话里的按钮、后台工具和会话事件。见 [Claude 适配指南](docs/claude-desktop-extensions.md)。用 `codexPlus.host`（Codex 里是 `"codex"`）和 `codexPlus.supports("registerComposerAction")` 判断当前宿主、某个挂载点有没有。
 - 想了解设计取舍与已知限制的来龙去脉，见 [docs/specs/2026-09-30-ui-extension-api-design.md](docs/specs/2026-09-30-ui-extension-api-design.md)
 - 类型声明：起 `types/codex-plus-extensions.d.ts`，在脚本开头加 `/// <reference types="./codex-plus-extensions" />` 即可获得编辑器补全
 
@@ -278,6 +278,8 @@ codexPlus.extension((ctx) => {
   ```
 
   它挂在 app-server 客户端的 sendRequest 补丁上，覆盖范围与该补丁一致；`send` 抛错会原样抛给 Codex，包装时自己兜住。
+  **只在旧版 Codex 上有效**：Codex 26.1201 起请求在宿主进程里发出、不经过页面，这条链不会被调用，
+  第三方拓展在新版上注册它会在脚本状态里记一条错误；新版只能用 `codex/request` 改参数，拿不到返回值。
 - 这几项都直接面向 Codex 的内部协议，字段随 Codex 版本可能变化，拓展要容错。
 
 ### 步骤准入与模型请求
@@ -347,7 +349,7 @@ codexPlus.extension((ctx) => {
   打开这个页面（和[管理器面板](#管理器面板)同一套沙箱与 `codexPlusManager` 接口，拓展停用时也能打开）；Codex 里
   「拓展」页面选中这个拓展时，详情的「设置」页签显示 `ctx.registerSettingsPanel({ render({ container, config, saveConfig }) })` 画的面板
   （拓展停用、面板还没登记时退回按清单生成的通用表单），
-  `saveConfig(values)` 只存本拓展声明过的项、回生效配置，可返回清理函数。两边想用同一份界面，就把界面写成一个函数，
+  `saveConfig(values)` 只存本拓展声明过的项（只覆盖给出的项，其余保留）、回生效配置，可返回清理函数。两边想用同一份界面，就把界面写成一个函数，
   页面脚本里调一次、设置页里内联一份（官方的 Agent 桌宠拓展就是这样，见 `assets/extensions/agent-pet/settings.js`）。
 - 不重载地接住新配置：`ctx.onConfigUpdate((next, prev) => { 应用 next; return true; })`。管理器保存后先问页面，这个拓展的
   每个实例都返回 `true` 时 `ctx.config` 原地换成新值，不再热重载；有一个实例没接（没注册或返回别的）就照常整体热重载。
@@ -478,7 +480,8 @@ Codex++ 自己在发请求前也会做几件事（本地压缩、第三方推理
   `builtin:exec-adapt`（exec 工具适配）、`builtin:relay-rotation`（轮换失败后自动换下一个供应商；关掉后只用选中的那一个，
   配合 route 段自己决定顺序）、`builtin:gateway-failover`（网关模式里一个候选失败后换下一个；关掉后只试排第一的那个）。
   本地代理（中转与网关两种模式都经过）里还能关：
-  - `builtin:auto-retry`：「请求避震」。关掉后上游错误原样交回，不再退避重发；要不要重试交给 `gateway.error`。
+  - `builtin:auto-retry`：「请求避震」（「本地服务设置 → 请求避震」，默认关闭）。用户打开时它在本地对当前模型退避重发；
+    拓展关掉后上游错误原样交回，不再退避重发，要不要重试交给 `gateway.error`。用户没打开时关不关都一样。
   - `builtin:foreign-reasoning`：别家签发的加密推理内容的剥离与拒收后重发。关掉后加密项原样发出，被拒也不重发。
   - `builtin:unlisted-model-mapping`：目录外模型名映射到默认模型。关掉后模型名原样转发，映射在 request 段自己做。
 
@@ -501,6 +504,8 @@ Codex++ 自己在发请求前也会做几件事（本地压缩、第三方推理
     转给 Codex++ 本机网关那一跳的令牌仍由 Codex++ 带；网关模式的 Anthropic 原生直通改走协议代理链路（直通不经过 upstream 段）。
   - `builtin:official-shaping`：官方登录 / ChatGPT 后端的请求整理（请求体改成 Codex CLI 的样子、UA 与版本头、ChatGPT API 账号的
     请求整理、官方请求自动补 web_search 声明）。关掉后由拓展在 upstream 段整理（上下文 `official: true`）；会话头与官方凭据仍由 Codex++ 处理。
+  - 上面三项（请求转换、鉴权头、官方整理）只在请求一跳到上游时由拓展接手。Codex 经启动器再转给本机网关（两跳）时，
+    拓展的 upstream 段只在外层那一跳跑、拿不到真实上游的 Key，网关这一层仍由 Codex++ 自己做转换和带鉴权头。
   - `builtin:request-log`：请求日志与用量统计。关掉后经代理的请求不再写请求日志、不计入用量，「请求状态条」也看不到进行中的请求；
     要记就在响应流中间件里自己记（`response.completed` 事件带 usage）。
 
@@ -602,7 +607,7 @@ codexPlus.extension({ inject: ["sessionQuery"], async apply(ctx) {
 | `listSessions({ archived?, limit?, offset? })` | 会话数组，新到旧 |
 | `filterSessions({ id?, cwd?, archived?, createdAfter?, createdBefore?, limit? })` | 会话数组 |
 | `readSession(id)` | `{ session, events }` 完整事件日志 |
-| `readTitle(id)` | 标题 |
+| `readTitle(id)` | 标题，优先使用侧栏的最新会话名称，无名称时使用数据库标题 |
 | `listEvents(id, { types?, offset?, limit?, fromEnd? })` | 轻量事件（长文本截到 200 字） |
 | `filterEvents(id, { types?, text?, limit? })` | 匹配的事件（文本不分大小写） |
 | `readEvent({ sessionId, seq, before?, after? })` | 以 seq 为中心的事件窗口 |
@@ -819,7 +824,7 @@ Codex++ 自带的功能全部是内置拓展：管理器「Codex → 内置拓�
   子选项（删除不再确认、建议直接发送、重试间隔、对话宽度……）作为所属内置拓展的参数，开关打开后在它下面显示。
 - 「启用内置拓展」总开关关闭时暂停全部内置拓展；「独立模式」里的补丁不受它控制。
 - 页面里跑的内置拓展每个都只是一个 `apply(ctx)`，只用公开的 ctx 接口：多开身份提示挂在 `overlay` 插槽给的容器里，
-  侧聊保存挂在 `codex/exchange` 中间件上，
+  侧聊保存在旧版挂在 `codex/exchange` 中间件上（新版请求不经过页面，改在旁支标签出现时补采），
   粘贴修复的监听经 `ctx.listen` 挂上；Codex 重建界面后要补回去的（语音听写、轮次回退、梦皮、会话 ID 角标、
   滚动位置恢复、对话宽度、已删会话的行过滤……）经 `ctx.onScan` 登记扫描步骤；跟着设置走的订阅 `settings/loaded`、`settings/changed`。
   它们的共同写法是「装上时对齐一次、卸下时再对齐一次（这时功能读到的已是停用，自己撤下）」，第三方顶替时照抄即可。
@@ -890,7 +895,8 @@ Codex++ 自带的功能全部是内置拓展：管理器「Codex → 内置拓�
 - `launch.before` / `launch.after`：启动 Codex 之前 / Codex 退出之后各跑一次（Node，默认导出函数），拿到
   `{ event, extension, codexHome, stateDir, appDir, platform, config }`，不含任何凭据。超时 `timeout` 秒（1~30，默认 10）；
   出错、超时只记诊断日志，不挡 Codex 启动。
-- 都只在用户脚本总开关与增强都开着时生效；「下次启动跳过拓展」开着时也跳过。
+- 都只在用户脚本总开关与增强都开着时生效；「下次启动跳过拓展」开着时也跳过。Codex++ 重启后只补回桥接（Codex 没重启）时
+  不跑启动前后脚本、也不为 preload 刷新页面。
 
 ### 悬浮球页签、工具调用视图、设置页分区
 
@@ -906,7 +912,7 @@ codexPlus.extension((ctx) => {
     container.textContent = `${call.name} 输出 ${String(call.output ?? "").length} 字`;
   } });
   ctx.registerToolView({ kinds: ["plan"], render: ({ container }) => { container.textContent = "计划条目"; } });
-  // Codex 设置页左侧导航末尾加一项，点开是自己画的页面
+  // Codex++ 设置页左栏加一组（排在内置分组之后、「工具与关于」之前），选中时画右边内容；可返回清理函数，切走或关页时调用
   ctx.registerSettingsSection({ title: "我的拓展", icon: "⚙", render: ({ container }) => {
     container.textContent = "设置内容";
   } });
@@ -965,6 +971,27 @@ codexPlus.extension({ inject: ["metrics"], apply(ctx) { ctx.metrics.record("open
 - 内置服务：`sessionQuery`、`locale`；官方拓展包的数据也是服务：`codexpp.usage`（用量状态栏提供，`cached(threadId?)` 取它算好的速度、缓存命中、上下文占用）、
   `codexpp.proxyStatus`（请求状态条提供，`requests()` 最近的代理请求、`fetch()` 立即问一次）。这两个服务随提供它的拓展包启停，
   要自己画界面又不想依赖它们，可以直接调白名单路由 `/thread-usage-live`、`/proxy-status`。`codexPlus.services()` 列出当前已提供的服务与提供方。
+
+#### 会话上下文窗口
+
+页面拓展可通过 `inject: { sessionContext: { required: false } }` 和
+`ctx.get("sessionContext")` 使用此内置服务。旧版宿主不提供它。
+
+- `read()` 同步读当前所选的本地模型和窗口；`refresh()` 先刷新受管模型目录，读取失败时抛错。当前通过原生模型选择器的
+  显示标签匹配模型；Codex 界面改版后可能暂时无法识别。远端会话、目录外模型或无法唯一识别的选项返回 `null`。
+  快照中的 `model` 是完整的模型 ID，不是显示标签 `label`；新会话尚无 `threadId` 时只能读。
+- `defaultWindow` 是目录配置的窗口，`override` 是本会话和模型的覆盖值（默认 `null`），`config` 是实际用于启动会话的窗口与压缩阈值，
+  `effectiveWindow` 是按模型可用比例计算的 token 数，可用于用量展示；目录未给比例时显示配置窗口。
+- `set(threadId, model, tokens)` 只允许写当前本机会话所选模型。无固定上限的受管目录接受 8,000 至 2,000,000 的整数
+  token 数，传 `null` 恢复默认。仍声明 `max_context_window` 固定上限的旧目录不支持写入，不尝试绕过原生上限。
+  不更改供应商配置或其它会话。返回 `{ status: "deferred" }` 表示已保存，`read()` 立即返回新值，
+  当前轮次不变。下一次真正开始新轮次前才校验原生模型并应用；不支持自定义窗口的临时会话或原生恢复失败时，
+  会拒绝发送以免沿用旧配置，并保留已保存的设置以便重试或恢复默认。
+- `ctx.on("sessionContext/changed", handler)` 在目录变化、保存或重置时通知拓展重读。切换模型后应重新读取所选模型。
+- 覆盖保存在当前 Codex 页面配置的 `localStorage` 中，按会话 ID 和完整模型 ID 隔离，随该页面配置保留，不同步到其他设备。
+  恢复默认时删除对应项；从最后一次保存起保留 90 天，使用会话不会自动续期。到期后回到供应商默认窗口，再次保存可续期。
+  保存或重置时清理过期和无效项，最多保留最近保存的 256 项。
+  停用拓展不会清除已有覆盖；需要恢复默认时先重置，或清除对应页面配置的本地存储。
 
 #### 后台提供的服务（跨进程）
 
@@ -1072,7 +1099,7 @@ codexPlus.extension((ctx) => {
 
 | `codexPlusManager` 成员 | 说明 |
 | --- | --- |
-| `config.get()` / `config.set(values)` / `config.onChange(fn)` | 读写本拓展的配置（只能写清单 `config` 里声明过的项，类型要对）；保存后和设置表单一样热更新到 Codex 页面 |
+| `config.get()` / `config.set(values)` / `config.onChange(fn)` | 读写本拓展的配置（只能写清单 `config` 里声明过的项，类型要对）；`set` 只覆盖给出的项，其余已存的值保留；保存后和设置表单一样热更新到 Codex 页面 |
 | `backend.call(method, params)` | 调本拓展的常驻后台（`backend.script` 导出的方法），超时 30 秒 |
 | `asset(path)` | 本拓展 `assets/` 里资源的 data URL |
 | `toast(text)` | 在管理器里弹一条提示 |
@@ -1098,9 +1125,11 @@ codexPlus.extension((ctx) => {
   `icon` 可选 `app-window`、`bar-chart`、`list`、`server`、`store`、`palette`、`network`、`book`、`waypoints`、`plug`、`split`、
   `messages`、`paw`、`git-branch`、`wrench`、`settings`、`code`、`layers`，其余用默认图标。
 - `replaces`：顶替的管理器页面（路由 id：`hub`、`gatewayProviders`、`gateway`、`gatewayRouting`、`gatewayUsage`、`gatewaySettings`、
-  `requestLog`、`overview`、`relay`、`multiLaunch`、`relayEnvironment`、`claude`、`sessions`、`context`、`skills`、`weixin`、`dreamSkin`、
-  `pluginMarket`、`recommendations`、`agentCache`、`agentCollaboration`、`computerUse`）。打开这些页面时显示拓展页面，
-  上方有「查看内置页面」随时切回。「万物皆拓展」「内置拓展」「设置」三页是停用拓展的入口，不能顶替。
+  `requestLog`、`overview`、`relay`、`multiLaunch`、`claude`、`sessions`、`context`、`skills`、`weixin`、
+  `pluginMarket`、`agentCache`、`agentCollaboration`、`computerUse`）。打开这些页面时显示拓展页面，
+  上方有「查看内置页面」随时切回。「万物皆拓展」「启动急救」「设置」三页是停用拓展的入口，不能顶替；首页、Claude 的供应商与补丁页、
+  远程控制、Codex 设置也不开放。旧 id `relayEnvironment`、`recommendations`、`dreamSkin` 对应的页面已经并进别处，
+  写在清单里不报错，但不再顶替任何页面。
 - `data`：页面经 `codexPlusManager.data(name, params)` 能读的只读数据，要先在这里声明：`requestFlow`（最近的请求，`{ limit }`）、
   `requestLogs`（请求日志，`{ limit, sinceMs, agent, relayId, model }`）、`gatewayUsage`（用量统计，`{ range }`）、
   `localSessions`（本机会话，`{ offset, limit }`）。都不含 Key。
@@ -1186,6 +1215,7 @@ user_scripts/
 | `gateway` | 网关请求中间件声明，见上文「网关请求中间件」 |
 | `tools` | 给模型的工具声明，见上文「给模型加工具」 |
 | `config` | 配置项声明，见上文「拓展配置」 |
+| `claudeDesktop` | 这个包在 Claude Desktop 里的部分：`renderer` / `styles` / `methods`（注入 Claude 页面）和 `buttons` / `events` / `tools`（Code 本地会话），见 [Claude 适配指南](docs/claude-desktop-extensions.md)。只写这一项的包也是合法的包 |
 | `permissions.routes` | `ctx.call` 能调的路由，需在[路由白名单](#后端调用与路由白名单)内。这是声明约束而不是安全边界 |
 
 包根目录放一个 `README.md`（也认 `README.zh-CN.md` / `README.zh.md`，中文版优先，不分大小写），Codex「拓展」页面的详情
@@ -1460,6 +1490,10 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 | --- | --- |
 | `/diagnostics/log` | 写一条诊断日志 |
 | `/thread-usage-history` | 读会话用量历史 |
+| `/usage/history` | 读本机用量历史（要先在设置里开启用量历史，没开时返回 `{ status: "unavailable" }`） |
+| `/usage/executions` | 分页、搜索已采集的工具、Skill/MCP 元数据及时间轴，不返回输入输出正文；需要开启本机用量历史。 |
+| `/usage/execution-detail` | 按工具列表中的一次调用回读本机日志里的输入、输出和内嵌图片；由「本机用量历史」授权。 |
+| `/usage/archive` | 用量历史的封存接口，给按日固定 schema 的消费者用；写入只影响它自己的独立数据库（同样要求开启用量历史） |
 | `/archived-thread` | 读归档会话 |
 | `/export-markdown` | 导出 Markdown |
 | `/user-scripts/list` | 读拓展清单 |
@@ -1467,14 +1501,35 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 | `/cdp/evaluate` | 在匹配的 Codex 页面执行 JS 表达式 |
 | `/system/cursor-position` | 系统鼠标位置 `{ x, y }`（与 `window.screenX` 同一坐标系，只读；Windows、macOS） |
 | `/agent-pet/catalog`、`/agent-pet/image`、`/agent-pet/sound`、`/agent-pet/import-sound` | Agent 桌宠的图库、图片、音效与导入自定义音效（拓展要在清单 `permissions.routes` 里声明，且启用中才干活） |
+| `/whale/media`、`/whale/full`、`/whale/history`、`/whale/session` | 大肥鱼（Agent 桌宠的一种）的素材、挂件数据与本机用量；条件同 `/agent-pet/*` |
+| `/image-overlay/image` | 读背景图拓展自己配置里的那张本机图片（只读） |
 | `/request-log/recent` | 最近已完成的模型请求 `{ entries }`，按开始时间倒序；`limit` 默认 20、最多 100。每条有 `id`、`model` / `upstreamModel`、`relayName`、`durationMs`、`success`、`statusCode`、`usage.inputTokens` / `outputTokens`、`timestampMs` 等（只读，与托盘「实时请求」同源） |
 | `/proxy-status` | 进行中的模型请求 `{ requests }`，每条有 `id`、`model`、`threadId`、`relayName`、`startedAtMs`、`phase`、`firstTokenMs`、`attempts`、`autoRetries`、`retryReasons`、`estimatedOutputTokens`（只读，与官方拓展包「请求状态条」同源） |
 | `/thread-usage-live` | 会话最近的 token 事件 `{ session_id, events }`，参数同 `/thread-usage-history`。只读 rollout 尾部，可以秒级轮询（只读，与官方拓展包「用量状态栏」同源） |
 | `/backend/status` | Codex++ 版本与连接状态 `{ status, message, version }`（只读） |
 | `/settings/public` | 设置的公开子集：`codexPlusVersion`、`codexAppVersion`、`enhancementsEnabled`、`relayProfilesEnabled`、`modelCatalogFingerprint`，以及 `activeProfile { id, name, relayMode, protocol, model, contextWindow, autoCompactLimit, aggregate }`。不含地址、Key 与 config / auth 内容（只读） |
+| `/provider-prices/public` | 网关中已配置供应商的配置价 `{ providers: [{ id, name, price, modelPrices }] }`，包含停用的供应商；不含地址、Key 或其他设置（只读） |
 | `/model-catalog/public` | 当前供应商的模型目录：`models`、`modelMetadata`（每模型的 `contextWindow` 等）、`model`、`default_model`、`provider_name`、`model_provider`、`service_tier`。去掉了来源地址与本机路径（只读） |
 
 **写能力没有开放**：`/settings/set`、`/delete`、`/undo` 等都不在名单内。如果你确实需要某个路由，去 Codex++ 仓库提 issue 说明用途，不要在脚本里绕过白名单直接调底层桥接（见下方「限制」第 1 条）。
+
+`/usage/history` 的 `days[].breakdowns[]` 中，`usage` 与 `recordCount` 仍统计整组。当 `usage.cachedKnown` 为 `false` 且组内有缓存已知的记录时，`priceableUsage` 单列这些记录的 `inputTokens`、`cachedInputTokens` 和 `outputTokens`，供估算部分费用。明确的零缓存属于已知；字段缺失则不计价。不要将子集加到 `usage`，也不要把部分费用当作完整费用。整组缓存均已知或均未知时，不返回该字段。
+
+`/usage/executions` 接收毫秒时间范围 `[startAt,endAt)`，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、`kind`（`tool`、`skill`、`mcp`）、`search` 和 `includeActivitySummary`。结果含 `items`、`summary`、`coverage`、`revision` 和 `nextCursor`；搜索仅影响分页与 `summary.matched`。后续页传回同一查询的版本和游标，遇到 `stale` 重读第一页。普通工具名称列表覆盖最近 7 天，更早调用仍计入最近 60 个本地日期的已采集总数；Skill/MCP 列表及时间轴覆盖这个计数范围。`classificationComplete: false` 时计数仅为已采集下限，`null` 不代表零。工具原文及图片读取不属于此接口。
+
+`/usage/execution-detail` 只接受工具列表中的 `{ sessionId, id, revision }`，须有启用中的拓展在清单里声明该路由。「设置 → 拓展权限 → 本机用量历史」包含原文授权，无单独开关。这是全局授权，不隔离同页脚本，终端输出、文件原文和图片不做脱敏。撤回后不再返回新原文。返回 `detail.input`、按日志顺序的 `detail.output` 数组和已确认的 `detail.durationMs`。`partial` 表示输出尚未完成或受单次读取预算限制；`stale` 时重查工具列表；原文超过 24 小时返回 `not_found`，不影响列表或用量统计，也不删除原会话。日志没有原文时不会重建。
+
+日志中已有的图片仍在原输出结构中，例如 Responses 内容块的 `image_url` 或 MCP 图片内容块的 `mimeType` / `data`。消费方可从这些字段读取内嵌栅格数据用于预览，避免把正文作为 HTML，也不要把外部 URL、任意文件路径或 SVG 当作可直接预览的数据。接口不访问图片路径、不下载 URL，也不在索引中保存正文或图片。
+
+`items[].status` 区分 `pending`、`running`、`completed`、`success`、`failed` 与 `unknown`；`completed` 只表示收到完成回执，不能当作成功。`items[].durationMs` 只在匹配到完成回执时返回，从调用时间起算，缺失为 `null`。
+
+`/provider-prices/public` 返回的是 Codex++ 配置价，不是上游实时报价或实际账单，也不会请求上游。`price` 是供应商默认价，未设置时为 `null`；`modelPrices` 按原始上游模型名保存逐模型价，缺项时为空对象。价格包含 `currency`、`input`、`cachedInput`、`output`，单位是每百万 Token。宿主现有配置不能区分价格字段中的未填写和明确免费，两者都可能为 `0`；通过管理器保存的全零价格会被视为未填写，不能据此断言免费或价格完整。
+
+查找模型价格时，宿主先将模型名及配置键两端去空白，剥去末尾合法的窗口后缀（例如 `[1M]`），按 ASCII 大小写不敏感比较。命中逐模型价时使用整条价格，不能用默认价填补其中的字段；未命中才使用 `price`。多个配置键归一化后匹配同一模型时，宿主按原始键的 UTF-8 字节顺序取第一条，不优先精确大小写。返回值保留全部原始键，调用方应维持同样规则；无价格和非目标币种均不等于零费用。
+
+```ts
+const result = await window.codexPlus.call<CodexPlusProviderPrices>("/provider-prices/public");
+```
 
 `/cdp/evaluate` 是显式开放的底层注入能力，用来把脚本打进宠物 overlay 这类独立窗口。它**不是**任意 CDP 协议：只能 `Runtime.evaluate`，只能打到 `app://-/index.html` 的 Codex 页面，返回值里也不带 WebSocket URL。调用时必须提供 `kind` 或 `target_id` 其一：
 

@@ -5,6 +5,8 @@ import "./flow-provider-colors.css";
  * 光点动画画在 HubTopology 上（HubOverview.tsx），这里只读取请求列表。
  */
 import { useEffect, useState } from "react";
+import { keepIfSame } from "./use-polling";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 import { invoke } from "@tauri-apps/api/core";
 import { t, tf } from "./i18n";
 import { agentName, formatElapsed, formatTokens, groupDisplayName, maskAccountName, relativeTime, type GatewayPayload } from "./gateway-model";
@@ -16,35 +18,65 @@ import "./RequestFlow.css";
  * 按间隔轮询 `load_request_flow`，窗口不可见时不读。
  * 返回最近的请求（开始时间倒序），动画直接使用当前进行中的状态。
  */
-export function useRequestFlow(intervalMs: number, limit = 30): { entries: FlowEntry[]; loaded: boolean } {
+export function useRequestFlow(intervalMs: number, limit = 30, includeThreadTitles = false): { entries: FlowEntry[]; loaded: boolean; failed: boolean } {
   const [entries, setEntries] = useState<FlowEntry[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
+    let running = false;
     let timer: number | undefined;
-    const tick = async () => {
-      if (document.visibilityState === "visible") {
-        try {
-          const result = await invoke<{ entries?: FlowEntry[] }>("load_request_flow", { limit });
-          if (cancelled) return;
-          const next = result.entries ?? [];
-          setEntries(next);
-          setLoaded(true);
-        } catch {
-          // 读不到时保持上一轮的列表。
-        }
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
       }
-      if (!cancelled) timer = window.setTimeout(() => void tick(), intervalMs);
     };
-    void tick();
+    const schedule = () => {
+      clearTimer();
+      if (cancelled || !isWindowVisible()) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void tick();
+      }, intervalMs);
+    };
+    const tick = async () => {
+      if (cancelled || running || !isWindowVisible()) return;
+      running = true;
+      try {
+        const result = await invoke<{ status?: string; entries?: FlowEntry[] }>("load_request_flow", includeThreadTitles ? { limit, includeThreadTitles } : { limit });
+        if (cancelled) return;
+        if (result.status === "failed") { setFailed(true); return; }
+        const next = result.entries ?? [];
+        // 列表没变（没有新请求、状态也没动）就沿用旧数组，总览不用每 1.5 秒整页重渲染。
+        setEntries((previous) => keepIfSame(previous, next));
+        setLoaded(true);
+        setFailed(false);
+      } catch {
+        if (!cancelled) setFailed(true);
+      } finally {
+        running = false;
+        if (!cancelled) schedule();
+      }
+    };
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) {
+        clearTimer();
+        void tick();
+      } else {
+        clearTimer();
+      }
+    });
+    if (isWindowVisible()) void tick();
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      clearTimer();
+      unsubscribe();
     };
-  }, [intervalMs, limit]);
+  }, [intervalMs, limit, includeThreadTitles]);
 
-  return { entries, loaded };
+  return { entries, loaded, failed };
 }
 
 /**
@@ -78,7 +110,7 @@ export function FlowRequestRow({ entry, payload, now = Date.now() }: { entry: Fl
         <span className="rf-sub">
           <AgentIcon agent={agent} className="rf-agent-icon" />
           <span>{agentName(agent)}</span>
-          {relay ? <><i>/</i><i className="flow-provider-mark" data-flow-provider={flowProviderSlot(entry.relayId ?? "")} aria-hidden="true" /><span>{relay}</span></> : null}
+          {relay ? <><i>/</i><i className="flow-provider-mark" data-flow-provider={flowProviderSlot(entry.relayId ?? "")} aria-hidden="true" /><span title={relay}>{relay}</span></> : null}
           {tokens ? <><i>/</i><span className="rf-tokens">{tokens}</span></> : null}
         </span>
         {failure ? <span className="rf-error" title={failure}>{failure}</span> : null}

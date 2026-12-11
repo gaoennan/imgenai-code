@@ -73,6 +73,10 @@ pub trait BridgeSettingsService: Send + Sync {
     async fn get_settings(&self) -> anyhow::Result<BackendSettings>;
     async fn set_settings(&self, payload: Value) -> anyhow::Result<BackendSettings>;
 
+    async fn usage_history_enabled(&self) -> anyhow::Result<bool> {
+        Ok(self.get_settings().await?.usage_history_enabled)
+    }
+
     fn codex_home_dir(&self) -> PathBuf {
         crate::relay_config::default_codex_home_dir()
     }
@@ -94,6 +98,10 @@ pub trait BridgeSettingsService: Send + Sync {
     fn whale_ledger_path(&self) -> PathBuf {
         // 账本固定在状态目录：迁移设置文件路径后不能跟着换位置，否则余额历史看似清空。
         crate::paths::default_app_state_dir().join("whale-balance.sqlite3")
+    }
+
+    fn gateway_store(&self) -> crate::gateway::store::GatewayStore {
+        crate::gateway::store::GatewayStore::default()
     }
 
     /// 有没有启用中的拓展包在清单里声明了这条路由。桌宠 / 大肥鱼的数据路由（图片、音效、用量、余额）
@@ -164,6 +172,12 @@ pub trait BridgeRuntimeService: Send + Sync {
         let config = crate::user_scripts::default_user_script_manager().set_extension_config(&key, &values)?;
         Ok(json!({ "status": "ok", "config": config }))
     }
+    /// 同上，但只覆盖给出的项、其余已存的值保留。拓展自己调的 `saveConfig(values)` 走这个：
+    /// 拓展常常只传改动的那一项，整份替换会把别的项（含密钥）悄悄打回默认值。
+    async fn merge_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
+        let config = crate::user_scripts::default_user_script_manager().update_extension_config(&key, &values)?;
+        Ok(json!({ "status": "ok", "config": config }))
+    }
     /// 拓展的 README（Codex 里「拓展」详情页的「细节」页签用），见 [`crate::user_scripts::UserScriptManager::extension_readme`]。
     async fn extension_readme(&self, key: String) -> anyhow::Result<Value> {
         crate::user_scripts::default_user_script_manager().extension_readme(&key)
@@ -193,6 +207,10 @@ pub trait BridgeRuntimeService: Send + Sync {
     }
     /// 按 id 从市场安装脚本。
     async fn script_market_install(&self, _payload: Value) -> anyhow::Result<Value> {
+        anyhow::bail!("script market is unavailable")
+    }
+    /// 精选 / 官方拓展包的安装步骤（prepare / install / discard）。
+    async fn script_market_package(&self, _action: &str, _payload: Value) -> anyhow::Result<Value> {
         anyhow::bail!("script market is unavailable")
     }
     /// 独立插件市场只读取索引，安装时才获取目标插件。
@@ -267,6 +285,15 @@ pub trait BridgeDataService: Send + Sync {
     async fn delete(&self, session: SessionRef) -> anyhow::Result<DeleteResult>;
     async fn undo(&self, undo_token: String) -> anyhow::Result<DeleteResult>;
     async fn export_markdown(&self, session: SessionRef) -> anyhow::Result<ExportResult>;
+    /// Codex 设置页「会话维护」：立即检查一次会话索引，补回可从 rollout 确认的缺失消息。
+    /// 和管理器「会话 → 修复会话索引」同一套实现；修复本身带文件锁，和启动时 / 定时的自动检查不会撞上。
+    async fn repair_session_index(&self) -> anyhow::Result<Value> {
+        Ok(json!({"status": "unavailable", "message": "会话索引修复暂不可用"}))
+    }
+    /// 最近一次会话索引修复报告（含历史轮次补载状态），没修过时 `report` 为 null。
+    async fn session_index_repair_report(&self) -> anyhow::Result<Value> {
+        Ok(json!({"status": "unavailable", "message": "会话索引修复报告暂不可用"}))
+    }
     async fn thread_usage_history(&self, session: SessionRef) -> anyhow::Result<Value>;
     /// Codex 输入框下方状态栏的轻量用量快照：只给最近的 token 事件，不返回全量历史。
     /// 内置状态栏和拓展（路由白名单里的只读项）共用。
@@ -281,9 +308,20 @@ pub trait BridgeDataService: Send + Sync {
             "message": "结构化用量历史服务未接入",
         }))
     }
+    /// 本机工具分类元数据，不读取原会话正文。
+    async fn usage_executions(&self, _query: Value) -> anyhow::Result<Value> {
+        Ok(json!({"status":"unavailable","complete":false}))
+    }
+    /// 按调用读取已索引的本机工具原文，不接受路径或 URL。
+    async fn usage_execution_detail(&self, _query: Value) -> anyhow::Result<Value> {
+        Ok(json!({"status":"unavailable"}))
+    }
     /// 独立消费者封存，不是原生账单或归属验证，不参与 usage_history。
     async fn usage_archive(&self, _request: Value) -> anyhow::Result<Value> {
         Ok(json!({"status":"unavailable","code":"archive-unavailable"}))
+    }
+    async fn usage_history_storage_info(&self) -> anyhow::Result<Value> {
+        Ok(json!({"status": "unavailable"}))
     }
     /// 关闭查询时释放本进程的只读缓存，默认实现兼容其他数据服务。
     async fn clear_usage_history(&self) {}
@@ -353,6 +391,32 @@ pub async fn evaluate_extension_cdp(debug_port: u16, payload: &Value) -> anyhow:
     Ok(json!({ "status": "ok", "results": results }))
 }
 
+/// 宿主路由返回的 future。
+pub type HostRouteFuture = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send>>;
+/// 宿主（管理器进程）登记的桥接路由处理函数，入参是页面传来的整份 payload。
+pub type HostRouteHandler = Arc<dyn Fn(Value) -> HostRouteFuture + Send + Sync>;
+
+/// 宿主登记的桥接路由。实现依赖管理器里的状态（Skills、托管 MCP 事务、gh 发布），core 拿不到，
+/// 只负责分发：管理器启动时登记，桥接收到同名路径就交给它；没登记（独立 helper、测试）时按未知路径处理。
+static HOST_ROUTES: std::sync::RwLock<std::collections::BTreeMap<String, HostRouteHandler>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// 登记（或替换）一条宿主路由。
+pub fn register_host_route(path: &str, handler: HostRouteHandler) {
+    HOST_ROUTES
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_string(), handler);
+}
+
+fn host_route(path: &str) -> Option<HostRouteHandler> {
+    HOST_ROUTES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(path)
+        .cloned()
+}
+
 pub async fn handle_bridge_request(
     ctx: BridgeContext,
     path: &str,
@@ -404,6 +468,28 @@ pub async fn handle_bridge_request(
         "/dictation/cancel" => {
             crate::dictation::cancel_bridge(&payload).map_err(anyhow::Error::from)
         }
+        // Codex 设置页「语音输入」一节（46-service-settings.js）。都不在拓展路由白名单里。
+        // 本地模型状态只读缓存与下载任务，不触发下载。
+        "/dictation/local-model/status" => Ok(crate::dictation::local_model_status()),
+        // 下载约 229 MiB，桥接请求等不了这么久：放到后台跑，页面轮询上面的状态看进度。
+        "/dictation/local-model/download" => Ok(start_local_dictation_model_download()),
+        "/dictation/global-hotkey" => {
+            serde_json::to_value(crate::global_dictation::load_config()).map_err(anyhow::Error::from)
+        }
+        "/dictation/global-hotkey/set" => global_dictation_hotkey_set_value(&payload),
+        // Codex 设置页「原生 Edge / Chrome 请求标识兼容」下面的只读状态（以前在管理器里）。
+        // 补丁状态要读文件，放到阻塞线程池；连接检测本身是异步的。
+        "/native-browser/status" => {
+            let compatibility =
+                tokio::task::spawn_blocking(crate::native_browser::read_status)
+                    .await
+                    .unwrap_or_else(|_| crate::native_browser::BrowserStatus {
+                        state: "unavailable".into(),
+                        detail: String::new(),
+                    });
+            let connection = crate::native_browser_connection::check_connection().await;
+            Ok(json!({ "compatibility": compatibility, "connection": connection }))
+        }
         "/settings/set" => {
             let result = ctx.settings.set_settings(payload.clone()).await;
             if let Ok(settings) = &result
@@ -419,6 +505,96 @@ pub async fn handle_bridge_request(
         }
         // 只读：设置项清单（标题、说明、分组等），注入页据此生成设置行。
         "/settings/catalog" => crate::settings_catalog::enhancement_settings_catalog(),
+        "/settings/usage-history-storage" => ctx.data.usage_history_storage_info().await,
+        // 只读：Codex 自定义 prompt（<CODEX_HOME>/prompts/*.md），给「prompt 参数展开」发送前展开占位符。
+        "/custom-prompts/list" => Ok(json!({
+            "status": "ok",
+            "prompts": crate::custom_prompts::list_custom_prompts(&crate::codex_home::default_codex_home_dir()),
+        })),
+        // Codex++ 设置页「Hooks 编辑器」（96-hooks-editor.js）。不在拓展路由白名单里：能写 hooks.json、能执行命令。
+        "/hooks/files" => {
+            let payload = payload.clone();
+            let home = crate::codex_home::default_codex_home_dir();
+            tokio::task::spawn_blocking(move || crate::hooks_editor::list_files(&home, &payload))
+                .await
+                .map_err(anyhow::Error::from)
+        }
+        "/hooks/file/write" => {
+            let payload = payload.clone();
+            let home = crate::codex_home::default_codex_home_dir();
+            tokio::task::spawn_blocking(move || crate::hooks_editor::write_file(&home, &payload))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+        }
+        "/hooks/test-run" => {
+            crate::hooks_editor::test_run(&crate::codex_home::default_codex_home_dir(), &payload).await
+        }
+        // Codex++ 设置页「上下文与压缩」（96-context-tuning.js）：把压缩 / 精简系统提示等键同步进通用配置。
+        // 不在拓展路由白名单里：会改 Codex++ 设置。
+        "/session-tuning/read" => tokio::task::spawn_blocking(|| {
+            crate::session_tuning::read(&crate::settings::SettingsStore::default())
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result),
+        "/session-tuning/write" => {
+            let payload = payload.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::session_tuning::write(&crate::settings::SettingsStore::default(), &payload)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+        }
+        // Codex 页面里的「供应商」页（43-provider-page.js）。不在拓展路由白名单里：会改供应商、带 Key。
+        "/providers/list" => crate::provider_page::route_list(),
+        // 保存 / 切换走管理器的同步命令（文件锁、live 文件读写），放到阻塞线程池里跑。
+        "/providers/commit" => {
+            let payload = payload.clone();
+            tokio::task::spawn_blocking(move || crate::provider_page::route_commit(&payload))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+        }
+        // 网关共享供应商：分发到管理器的网关命令（同步命令里有文件锁、可能联网），放到阻塞线程池。
+        "/providers/gateway" => {
+            let payload = payload.clone();
+            tokio::task::spawn_blocking(move || crate::provider_page::route_gateway(&payload))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+        }
+        // Codex 页面里的「远程控制」页（46-remote-control-page.js）。不在拓展路由白名单里：能开关服务、管理设备。
+        // 启停要等监听线程就绪，放到阻塞线程池里跑。
+        "/remote-control" => {
+            let payload = payload.clone();
+            tokio::task::spawn_blocking(move || crate::remote_control::bridge_route(&payload))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+        }
+        // 同一页里的「钉钉与飞书通知」。不在拓展路由白名单里：能改机器人 Webhook、开关推送。
+        "/remote-control/robots" => crate::remote_control::robots_bridge_route(&payload).await,
+        // Codex 页面里的「微信连接」页（45-weixin-connect-page.js）。不在拓展路由白名单里：能扫码登录、启停连接、改微信设置。
+        // 扫码会话和运行中的连接都在管理器进程内存里，由管理器启动时登记成宿主路由（与它的 Tauri 命令共用实现）；
+        // bridge 不在管理器进程里时没有登记，照实提示，而不是报「未知路径」。
+        crate::connect::page::BRIDGE_ROUTE => match host_route(path) {
+            Some(handler) => handler(payload.clone()).await,
+            None => Err(anyhow::anyhow!(
+                "Codex++ 管理器未运行，暂时不能在 Codex 里操作微信连接；请先打开 Codex++。"
+            )),
+        },
+        // Codex 页面里的「任务面板」（47-task-board-page.js）。不在拓展路由白名单里：能新建、改、删任务文件。
+        "/task-board" => {
+            let payload = payload.clone();
+            tokio::task::spawn_blocking(move || crate::task_board::bridge_route(&payload))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+        }
+        "/providers/test" => crate::provider_page::route_test(&payload).await,
+        "/providers/models" => crate::provider_page::route_models(&payload).await,
         // 开放给拓展的设置只读子集：当前供应商的名称、模式、模型与上下文窗口。整份设置（/settings/get）仍不开放。
         "/settings/public" => match ctx.settings.get_settings().await {
             Ok(settings) => {
@@ -427,6 +603,10 @@ pub async fn handle_bridge_request(
             }
             Err(error) => Err(error),
         },
+        // 供应商配置价只读投影；读取失败仍返回失败，但不向页面暴露状态文件路径。
+        "/provider-prices/public" => ctx.settings.gateway_store().load()
+            .map(|gateway| crate::extension_manager_data::gateway_provider_prices(&gateway))
+            .map_err(|_| anyhow::anyhow!("无法读取供应商配置价")),
         "/user-scripts/list" => {
             ctx.runtime
                 .user_script_inventory_with_runtime_status(payload.clone())
@@ -467,7 +647,13 @@ pub async fn handle_bridge_request(
             if key.is_empty() {
                 Ok(json!({ "status": "failed", "message": "拓展 key 不能为空" }))
             } else {
-                match ctx.runtime.set_extension_config(key, values).await {
+                // merge：拓展自己的设置面板保存（只覆盖给出的项）；通用表单逐项保存时传的是整份，照旧整份替换。
+                let saved = if payload.get("merge").and_then(Value::as_bool).unwrap_or(false) {
+                    ctx.runtime.merge_extension_config(key, values).await
+                } else {
+                    ctx.runtime.set_extension_config(key, values).await
+                };
+                match saved {
                     Ok(value) => Ok(value),
                     Err(error) => Ok(json!({ "status": "failed", "message": format!("{error:#}") })),
                 }
@@ -524,11 +710,19 @@ pub async fn handle_bridge_request(
         "/devtools/open" => ctx.runtime.open_devtools().await,
         "/manager/open" => ctx.runtime.open_manager(payload.clone()).await,
         "/manager/open-transient" => ctx.runtime.open_transient_manager(payload.clone()).await,
-        "/backend/status" => backend_status_value(
-            ctx.runtime.backend_status().await,
-            ctx.settings.get_settings().await,
-            &ctx.settings.codex_home_dir(),
-        ),
+        "/backend/status" => {
+            let status = ctx.runtime.backend_status().await;
+            let settings = ctx.settings.get_settings().await;
+            let home = ctx.settings.codex_home_dir();
+            let is_multi_instance = std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+            tokio::task::spawn_blocking(move || {
+                backend_status_value(status, settings, &home, is_multi_instance)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(std::convert::identity)
+        }
         "/codex-model-catalog" | "/codex-config-model" => ctx.runtime.codex_model_catalog().await,
         // 开放给拓展的模型目录：只给模型列表与每模型元数据（含上下文窗口），去掉来源地址、config 路径。
         "/model-catalog/public" => ctx.runtime.codex_model_catalog().await.map(public_model_catalog_value),
@@ -537,6 +731,10 @@ pub async fn handle_bridge_request(
         "/ads" => ctx.runtime.ads().await,
         "/script-market/list" => ctx.runtime.script_market_list().await,
         "/script-market/install" => ctx.runtime.script_market_install(payload.clone()).await,
+        // 精选 / 官方拓展包：prepare（下载校验、返回权限）→ install（用户确认后放进拓展目录）/ discard。
+        "/script-market/package/prepare" => ctx.runtime.script_market_package("prepare", payload.clone()).await,
+        "/script-market/package/install" => ctx.runtime.script_market_package("install", payload.clone()).await,
+        "/script-market/package/discard" => ctx.runtime.script_market_package("discard", payload.clone()).await,
         "/plugin-market/list" => ctx.runtime.plugin_market_list(payload.clone()).await,
         "/plugin-market/install" => ctx.runtime.plugin_market_install(payload.clone()).await,
         "/plugin-market/install-status" => {
@@ -552,6 +750,18 @@ pub async fn handle_bridge_request(
         "/stepwise/test" => {
             stepwise_test_value(ctx.settings.get_settings().await, payload.clone()).await
         }
+        "/prompt/enhance" => match ctx.settings.get_settings().await {
+            Ok(settings) => {
+                let prompt = payload.get("prompt").and_then(Value::as_str).unwrap_or_default().to_string();
+                let locale = payload.get("locale").and_then(Value::as_str).unwrap_or_default().to_string();
+                match crate::stepwise::enhance_prompt(&prompt, &locale, &settings).await {
+                    Ok(value) => Ok(value),
+                    Err(error) => Ok(json!({ "status": "failed", "message": error.to_string() })),
+                }
+            }
+            Err(error) => Err(error),
+        },
+        "/skills/quick-list" => Ok(quick_list_skills_value()),
         "/delete" => {
             let session = session_from_payload(&payload);
             match session.require_local_delete() {
@@ -567,6 +777,9 @@ pub async fn handle_bridge_request(
                 .to_string();
             result_value(ctx.data.undo(undo_token).await)
         }
+        // 会话维护（Codex 设置页「会话」分组）：会改会话库，只给内置页面用，不在拓展白名单里。
+        "/session-index/repair" => ctx.data.repair_session_index().await,
+        "/session-index/report" => ctx.data.session_index_repair_report().await,
         "/export-markdown" => result_value(
             ctx.data
                 .export_markdown(session_from_payload(&payload))
@@ -588,8 +801,8 @@ pub async fn handle_bridge_request(
             }
             _ => Ok(json!({"status":"unavailable","enabled":false})),
         },
-        "/usage/history" => match ctx.settings.get_settings().await {
-            Ok(settings) if settings.usage_history_enabled => {
+        "/usage/history" => match ctx.settings.usage_history_enabled().await {
+            Ok(true) => {
                 ctx.data.usage_history(payload.clone()).await
             }
             _ => {
@@ -601,6 +814,35 @@ pub async fn handle_bridge_request(
                     "records": [],
                     "message": "本机用量历史未开启或设置不可用",
                 }))
+            }
+        },
+        "/usage/executions" => match ctx.settings.usage_history_enabled().await {
+            Ok(true) => ctx.data.usage_executions(payload.clone()).await,
+            _ => {
+                ctx.data.clear_usage_history().await;
+                Ok(
+                    json!({"status":"unavailable","enabled":false,"complete":false,
+                    "message":"本机用量历史未开启或设置不可用"}),
+                )
+            }
+        },
+        "/usage/execution-detail" => match ctx.settings.usage_history_enabled().await {
+            Ok(true) => {
+                if !ctx.settings.extension_route_declared(path) {
+                    return json!({"status":"unavailable","reason":"extension-route-not-declared"});
+                }
+                ctx.data.usage_execution_detail(payload.clone()).await
+            }
+            Ok(false) => {
+                ctx.data.clear_usage_history().await;
+                Ok(json!({
+                    "status":"unavailable","enabled":false,"permission":"history",
+                    "message":"请在「设置 → 拓展权限」开启「本机用量历史」",
+                }))
+            }
+            Err(error) => {
+                ctx.data.clear_usage_history().await;
+                Ok(json!({"status":"unavailable","message":error.to_string()}))
             }
         },
         // 大肥鱼（Agent 桌宠拓展）的数据路由：拓展白名单里开放，但只有启用中的拓展在清单里声明了它才干活。
@@ -785,6 +1027,10 @@ pub async fn handle_bridge_request(
                 })),
             }
         }
+        _ if host_route(path).is_some() => match host_route(path) {
+            Some(handler) => handler(payload.clone()).await,
+            None => Err(anyhow::anyhow!("宿主路由 {path} 已撤销")),
+        },
         _ => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "bridge.unknown_path",
@@ -836,7 +1082,13 @@ impl CoreSettingsService {
 #[async_trait]
 impl BridgeSettingsService for CoreSettingsService {
     async fn get_settings(&self) -> anyhow::Result<BackendSettings> {
-        self.store.load()
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.load()).await?
+    }
+
+    async fn usage_history_enabled(&self) -> anyhow::Result<bool> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.usage_history_enabled()).await?
     }
 
     async fn set_settings(&self, payload: Value) -> anyhow::Result<BackendSettings> {
@@ -997,6 +1249,13 @@ impl BridgeRuntimeService for CoreRuntimeService {
             anyhow::bail!("脚本 id 不能为空");
         }
         crate::script_market::install_market_script_by_id(user_scripts, id).await
+    }
+
+    async fn script_market_package(&self, action: &str, payload: Value) -> anyhow::Result<Value> {
+        let Some(user_scripts) = &self.user_scripts else {
+            anyhow::bail!("用户脚本目录不可用");
+        };
+        crate::script_market::market_package_request(user_scripts, action, &payload).await
     }
 
     async fn reload_user_scripts(&self) -> anyhow::Result<Value> {
@@ -1180,6 +1439,7 @@ fn settings_payload_value(
         match value {
             Value::Object(object) => {
                 object.remove("apiKeys");
+                object.remove("inactiveMixedApi");
                 for child in object.values_mut() {
                     remove_named_keys(child);
                 }
@@ -1198,7 +1458,15 @@ fn settings_payload_value(
             "weixinDesktopSync".to_string(),
             serde_json::to_value(crate::connect::desktop_sync::pending())?,
         );
-        object.remove("codexAppStepwiseApiKey");
+        // Key 本身不回给页面，只告诉它「已配置」，设置页据此显示「已配置（留空不改）」。
+        let stepwise_key_configured = object
+            .remove("codexAppStepwiseApiKey")
+            .and_then(|value| value.as_str().map(|value| !value.trim().is_empty()))
+            .unwrap_or(false);
+        object.insert(
+            "codexAppStepwiseApiKeyConfigured".to_string(),
+            json!(stepwise_key_configured),
+        );
         if let Some(dictation) = object.get_mut("dictation").and_then(Value::as_object_mut) {
             let configured = dictation
                 .remove("apiKey")
@@ -1283,7 +1551,9 @@ fn model_catalog_fingerprint(settings: &BackendSettings) -> String {
     };
     settings.relay_profiles_enabled.hash(&mut hasher);
     hash_profile(&profile, &mut hasher);
-    if profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
+    if profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        || std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
         crate::model_catalog::gateway_catalog_revision(&crate::codex_home::default_codex_home_dir())
             .hash(&mut hasher);
     }
@@ -1322,6 +1592,7 @@ fn model_catalog_source_identity(settings: &BackendSettings) -> String {
             crate::settings::RelayProtocol::Responses => "responses",
             crate::settings::RelayProtocol::ChatCompletions => "chatCompletions",
             crate::settings::RelayProtocol::AnthropicMessages => "anthropicMessages",
+            crate::settings::RelayProtocol::Gemini => "gemini",
         },
         match profile.relay_mode {
             crate::settings::RelayMode::Official => "official",
@@ -1343,6 +1614,7 @@ fn public_settings_value(settings: &BackendSettings, codex_app_version: String) 
         "codexPlusVersion": crate::version::VERSION,
         "codexAppVersion": codex_app_version,
         "enhancementsEnabled": settings.enhancements_enabled,
+        "uiLanguage": settings.ui_language,
         "relayProfilesEnabled": settings.relay_profiles_enabled,
         "activeProfile": public_active_relay_profile(settings),
         "modelCatalogFingerprint": model_catalog_fingerprint(settings),
@@ -1422,6 +1694,11 @@ mod dictation_privacy_tests {
                 default_relay_id: String::new(),
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
             }],
             ..BackendSettings::default()
         };
@@ -1463,6 +1740,28 @@ mod dictation_privacy_tests {
     }
 
     #[test]
+    fn stepwise_settings_bridge_reports_key_configured_without_the_key() {
+        // Codex 设置页的「下一步建议服务」只拿到「已配置」，Key 本身不回页面。
+        let mut settings = BackendSettings::default();
+        settings.codex_app_stepwise_api_key = "fake-stepwise-private-key".to_string();
+        let result = settings_payload_value(settings, String::new(), false).unwrap();
+        assert!(result.get("codexAppStepwiseApiKey").is_none());
+        assert_eq!(result["codexAppStepwiseApiKeyConfigured"], true);
+        assert!(!result.to_string().contains("fake-stepwise-private-key"));
+        let empty = settings_payload_value(BackendSettings::default(), String::new(), false).unwrap();
+        assert_eq!(empty["codexAppStepwiseApiKeyConfigured"], false);
+    }
+
+    #[test]
+    fn global_hotkey_route_rejects_invalid_hotkeys_before_reaching_the_manager() {
+        // 热键先在 core 里校验，非法值不会交给管理器去注册。
+        let error = global_dictation_hotkey_set_value(&json!({ "enabled": true, "hotkey": "" }))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("更新全局听写热键失败"), "{error}");
+    }
+
+    #[test]
     fn settings_bridge_never_returns_named_key_lists() {
         let mut settings = BackendSettings::default();
         settings.relay_profiles[0].api_keys = vec![crate::settings::RelayApiKey {
@@ -1494,20 +1793,25 @@ mod dictation_privacy_tests {
         std::fs::write(home.path().join("config.toml"),
             "model_catalog_json = 'model-catalogs/codex-plus-gateway.json'\n").unwrap();
         let mut settings = BackendSettings::default();
-        settings.active_relay_id = crate::gateway::apply::CODEX_GATEWAY_RELAY_ID.into();
+        settings.active_relay_id = "previous-direct-provider".into();
+        settings.relay_profiles_enabled = false;
         settings.settings_revision = "worker-snapshot".into();
-        let status = || backend_status_value(Ok(json!({"status":"ok"})), Ok(settings.clone()), home.path()).unwrap();
+        let status = |is_multi_instance| {
+            backend_status_value(Ok(json!({"status":"ok"})), Ok(settings.clone()), home.path(), is_multi_instance).unwrap()
+        };
         std::fs::write(&path, r#"{"models":[{"slug":"old"}]}"#).unwrap();
-        let before = status();
+        let before = status(true);
+        assert_eq!(status(false)["settingsRevision"], "worker-snapshot");
         let metadata = std::fs::metadata(&path).unwrap();
         let modified = metadata.modified().unwrap();
-        assert_eq!(status(), before);
+        assert_eq!(status(true), before);
         std::fs::write(&path, r#"{"models":[{"slug":"new"}]}"#).unwrap();
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
         let updated = std::fs::metadata(&path).unwrap();
         assert_eq!(updated.modified().unwrap(), modified);
         assert_eq!(updated.len(), metadata.len());
-        assert_ne!(status()["settingsRevision"], before["settingsRevision"]);
+        assert_ne!(status(true)["settingsRevision"], before["settingsRevision"]);
+        assert_eq!(status(false)["settingsRevision"], "worker-snapshot");
     }
 
     #[test]
@@ -1541,6 +1845,7 @@ fn backend_status_value(
     status: anyhow::Result<Value>,
     settings: anyhow::Result<BackendSettings>,
     home: &std::path::Path,
+    is_multi_instance: bool,
 ) -> anyhow::Result<Value> {
     let mut status = status?;
     if let Some(object) = status.as_object_mut() {
@@ -1556,7 +1861,7 @@ fn backend_status_value(
             .as_ref()
             .map(|settings| {
                 // 多开实例的设置独立保存，但 Agent 发布的网关目录仍可更新。
-                if settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+                if (settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID || is_multi_instance)
                     && let Some(catalog_revision) = crate::model_catalog::gateway_catalog_revision(home)
                 {
                     return format!("{}:{catalog_revision:016x}", settings.settings_revision);
@@ -1565,6 +1870,18 @@ fn backend_status_value(
             })
             .unwrap_or_default();
         object.insert("settingsRevision".to_string(), Value::from(revision));
+        match crate::connect::desktop_sync::revision(home) {
+            Ok(Some(revision)) => {
+                object.insert("weixinDesktopSyncRevision".to_string(), Value::from(revision));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "weixin.desktop_sync_revision_failed",
+                    json!({"error": error.to_string()}),
+                );
+            }
+        }
     }
     Ok(status)
 }
@@ -1574,6 +1891,44 @@ where
     T: serde::Serialize,
 {
     Ok(serde_json::to_value(result?)?)
+}
+
+/// 在后台开始下载本地 SenseVoice 模型，立即返回当前状态（phase 记为 downloading）。
+/// 结果（ready / failed 与原因）写进 `local_model_status()`，由页面轮询读取；
+/// 已经在下载时后台那次会因为拿不到锁直接返回，不影响正在进行的下载。
+fn start_local_dictation_model_download() -> Value {
+    tokio::spawn(async {
+        let _ = crate::dictation::prepare_local_model().await;
+    });
+    let mut status = crate::dictation::local_model_status();
+    if status["phase"].as_str() != Some("downloading") {
+        status["phase"] = json!("downloading");
+        status["completedBytes"] = json!(0);
+        if let Some(object) = status.as_object_mut() {
+            object.remove("message");
+        }
+    }
+    status["status"] = json!("ok");
+    status
+}
+
+/// Codex 设置页保存全局听写热键：校验后交给管理器保存并重新注册。
+fn global_dictation_hotkey_set_value(payload: &Value) -> anyhow::Result<Value> {
+    let config = crate::global_dictation::GlobalDictationConfig {
+        enabled: payload.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        hotkey: payload
+            .get("hotkey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    };
+    crate::global_dictation::apply_config(&config)
+        .map_err(|error| anyhow::anyhow!("更新全局听写热键失败：{error:#}"))?;
+    let mut value = serde_json::to_value(&config)?;
+    value["status"] = json!("ok");
+    value["message"] = json!(if config.enabled { "全局听写热键已开启。" } else { "全局听写热键已关闭。" });
+    Ok(value)
 }
 
 fn stepwise_settings_value(result: anyhow::Result<BackendSettings>) -> anyhow::Result<Value> {
@@ -1601,6 +1956,71 @@ async fn stepwise_test_value(
 ) -> anyhow::Result<Value> {
     let settings = crate::stepwise::settings_with_payload(result?, &payload);
     crate::stepwise::test_connection(&settings).await
+}
+
+/// 轻量只读接口（#3232）：列出当前 `$CODEX_HOME/skills` 与 `~/.agents/skills` 下可用的 Skill 名称与说明，
+/// 供 Codex 输入框 `/` 斜杠触发条使用。
+fn quick_list_skills_value() -> Value {
+    let mut roots = vec![crate::codex_home::default_codex_home_dir().join("skills")];
+    if let Some(base) = crate::user_dirs::BaseDirs::new() {
+        roots.push(base.home_dir().join(".agents").join("skills"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut skills = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let id = entry.file_name().to_string_lossy().to_string();
+            if id.starts_with('.') || !path.is_dir() || !seen.insert(id.clone()) {
+                continue;
+            }
+            let manifest = path.join("SKILL.md");
+            if !manifest.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&manifest).unwrap_or_default();
+            let (name, description) = parse_skill_frontmatter_brief(&text, &id);
+            skills.push(json!({
+                "id": id,
+                "name": name,
+                "description": description,
+            }));
+        }
+    }
+    skills.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    json!({
+        "status": "ok",
+        "skills": skills,
+    })
+}
+
+fn parse_skill_frontmatter_brief(text: &str, fallback_id: &str) -> (String, String) {
+    let mut name = fallback_id.to_string();
+    let mut description = String::new();
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) == Some("---") {
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("name:") {
+                let v = rest.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if !v.is_empty() {
+                    name = v.to_string();
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("description:") {
+                let v = rest.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if !v.is_empty() {
+                    description = v.to_string();
+                }
+            }
+        }
+    }
+    (name, description)
 }
 
 async fn llm_proxy_value(payload: Value) -> anyhow::Result<Value> {

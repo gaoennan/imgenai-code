@@ -17,9 +17,33 @@ fn main() {
         }
         return;
     }
+    // 加加（远程控制里的聊天机器人）的工具：只做转发，由侧车 app-server 给加加的会话拉起。
+    if args.get(1).is_some_and(|arg| arg == codex_plus_core::remote_control::jiajia::MCP_FLAG) {
+        if let Err(error) = codex_plus_core::remote_control::jiajia::mcp::serve() {
+            eprintln!("加加 MCP 退出：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).is_some_and(|arg| arg == codex_plus_core::extension_claude::MCP_FLAG) {
         if let Err(error) = run_claude_extension_mcp(&args[2..]) {
             eprintln!("Claude 拓展 MCP 退出：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // DeepSeek 工具（联网搜索 / 网页读取）的 MCP：由 Codex、Claude Code 等客户端拉起。
+    if args.get(1).is_some_and(|arg| arg == codex_plus_core::deepseek_tools::MCP_FLAG) {
+        if let Err(error) = codex_plus_core::deepseek_tools::run_mcp(&args[2..]) {
+            eprintln!("DeepSeek 工具 MCP 退出：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // 生图 MCP：把本地服务里的生图模型交给 Claude Code 等客户端，由它们按 MCP 配置拉起。
+    if args.get(1).is_some_and(|arg| arg == codex_plus_core::image_mcp::MCP_FLAG) {
+        if let Err(error) = codex_plus_core::image_mcp::run_mcp(&args[2..]) {
+            eprintln!("生图 MCP 退出：{error:#}");
             std::process::exit(1);
         }
         return;
@@ -156,6 +180,8 @@ fn main() {
             if codex_plus_manager_lib::handle_dream_skin_url(&arg) {
                 codex_plus_manager_lib::focus_existing_manager_window();
             }
+        } else if codex_plus_manager_lib::handle_extension_install_url(&arg) {
+            codex_plus_manager_lib::focus_existing_manager_window();
         } else if codex_plus_manager_lib::handle_provider_import_url(&arg) {
             codex_plus_manager_lib::focus_existing_manager_window();
         }
@@ -265,4 +291,11 @@ mod tests {
             false
         ));
     }
+}
+
+/// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。
+#[cfg(test)]
+#[ctor::ctor]
+fn enter_test_sandbox() {
+    codex_plus_core::test_sandbox::enter();
 }

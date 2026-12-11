@@ -5,11 +5,12 @@ import test from "node:test";
 
 const read = (relative: string) => fs.readFileSync(path.join(import.meta.dirname, relative), "utf8");
 
-test("侧栏「聚合网关」分组紧挨 Codex 接入放置 Antigravity 接入入口并挂载专属页面", () => {
+test("侧栏紧挨本地服务放置 Antigravity 接入入口并挂载专属页面", () => {
+  const sidebar = read("AppSidebar.tsx");
   const app = read("App.tsx");
   assert.match(
-    app,
-    /key: "gateway"[\s\S]*?\n\s*\{ key: "antigravity", route: "antigravity", label: .*?"Antigravity 接入", icon: Plug, match: \["antigravity"\] \},/,
+    sidebar,
+    /key: "localService"[\s\S]*?\n\s*\{ key: "antigravity", route: "antigravity", label: .*?"Antigravity 接入", icon: Plug, match: \["antigravity"\] \},/,
   );
   assert.match(app, /\{route === "antigravity" \? \(\s*<ImgenaiAntigravityPage/);
 });

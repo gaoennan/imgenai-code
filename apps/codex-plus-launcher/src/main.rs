@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 type NavigationHandler = Arc<dyn Fn(Value) -> Result<()> + Send + Sync>;
 static NAVIGATION_HANDLER: OnceLock<Mutex<Option<NavigationHandler>>> = OnceLock::new();
@@ -29,6 +30,21 @@ pub fn set_navigation_handler(handler: impl Fn(Value) -> Result<()> + Send + Syn
 pub fn clear_usage_history() {
     let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
     codex_plus_data::usage_history::clear_history(&home);
+}
+
+/// 管理器启动和设置变更时接续证据采集，关闭面板不停止记录。
+pub fn sync_usage_history_capture() {
+    let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+    let settings = codex_plus_core::paths::default_settings_path();
+    if let Err(error) = codex_plus_data::usage_history::sync_provider_capture(&home, &settings) {
+        let message = format!("{error:#}");
+        if let Err(log_error) = codex_plus_core::diagnostic_log::append_diagnostic_log(
+            "usage.provider_capture.start_failed",
+            json!({"message":message}),
+        ) {
+            eprintln!("usage capture failed: {message}; diagnostic log failed: {log_error}");
+        }
+    }
 }
 
 fn show_gui(payload: Value) -> Result<()> {
@@ -53,12 +69,14 @@ impl StartupReply {
     fn send(self, result: Result<()>) -> std::result::Result<(), mpsc::SendError<Result<()>>> {
         if result.is_ok() {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.ready = true;
-            record_session_probe(
-                &state.options,
-                state.status_started_at_ms,
-                state.launch_extra_args.clone(),
-            );
+            if !state.closing {
+                state.ready = true;
+                record_session_probe(
+                    &state.options,
+                    state.status_started_at_ms,
+                    state.launch_extra_args.clone(),
+                );
+            }
         }
         self.reply.send(result)
     }
@@ -183,20 +201,19 @@ enum RuntimeCommand {
     Shutdown(SessionReply),
 }
 
+const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct EmbeddedSession {
-    stop: tokio::sync::oneshot::Sender<()>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: std::thread::JoinHandle<()>,
-    finished: tokio::sync::oneshot::Receiver<()>,
+    finished: Option<tokio::sync::oneshot::Receiver<()>>,
     state: Arc<Mutex<SessionState>>,
 }
 
 impl EmbeddedSession {
-    fn is_finished(&mut self) -> bool {
+    fn is_finished(&self) -> bool {
         self.thread.is_finished()
-            || !matches!(
-                self.finished.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            )
     }
 
     fn spawn(
@@ -231,9 +248,13 @@ impl EmbeddedSession {
                     Ok(runtime) => {
                         tokio::task::LocalSet::new()
                             .block_on(&runtime, runner(options, cancelled, ready));
+                        let backend_shutdown = runtime.block_on(
+                            codex_plus_core::extension_backend::stop_current_runtime_backends(),
+                        );
                         // 核心 helper/CDP 会 spawn 附属任务。销毁 session runtime 后再通知完成，
                         // 避免它们在 GUI 留存期间跨到下次启动。
                         drop(runtime);
+                        drop(backend_shutdown);
                     }
                     Err(error) => {
                         let _ = ready.send(Err(error.into()));
@@ -242,25 +263,46 @@ impl EmbeddedSession {
                 let _ = done.send(());
             })?;
         Ok(Self {
-            stop,
+            stop: Some(stop),
             thread,
-            finished,
+            finished: Some(finished),
             state,
         })
     }
 
-    async fn join(self) -> Result<()> {
-        tokio::task::spawn_blocking(move || self.thread.join())
-            .await?
-            .map_err(|_| anyhow::anyhow!("Codex session 运行时异常退出"))
+    fn request_stop(&mut self) {
+        mark_session_closing(&self.state);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
     }
+}
 
-    async fn stop(self) -> Result<()> {
-        let _ = self.stop.send(());
-        tokio::task::spawn_blocking(move || self.thread.join())
-            .await?
-            .map_err(|_| anyhow::anyhow!("Codex session 运行时异常退出"))
+async fn finish_session(session: &mut Option<EmbeddedSession>, timeout: Duration) -> Result<()> {
+    let Some(current) = session.as_ref() else {
+        return Ok(());
+    };
+    // Keep ownership on timeout. A later Start must not overlap this session.
+    tokio::time::timeout(timeout, async {
+        while !current.is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("旧 Codex 会话在 {} 秒内未完成清理", timeout.as_secs_f32()))?;
+    let current = session.take().expect("finished session is still owned");
+    clear_session_probe();
+    current
+        .thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("Codex session 运行时异常退出"))
+}
+
+async fn stop_session(session: &mut Option<EmbeddedSession>, timeout: Duration) -> Result<()> {
+    if let Some(current) = session.as_mut() {
+        current.request_stop();
     }
+    finish_session(session, timeout).await
 }
 
 struct RuntimeWorker {
@@ -270,6 +312,14 @@ struct RuntimeWorker {
 
 impl RuntimeWorker {
     fn spawn(runner: SessionRunner, activate: ActivationRunner) -> Result<Self> {
+        Self::spawn_with_stop_timeout(runner, activate, SESSION_STOP_TIMEOUT)
+    }
+
+    fn spawn_with_stop_timeout(
+        runner: SessionRunner,
+        activate: ActivationRunner,
+        stop_timeout: Duration,
+    ) -> Result<Self> {
         let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
         let (ready, initialized) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -288,7 +338,7 @@ impl RuntimeWorker {
                 let _ = ready.send(Ok(()));
                 // LaunchHooks 的 future 不要求 Send，始终留在专用线程的 LocalSet。
                 tokio::task::LocalSet::new()
-                    .block_on(&runtime, runtime_commands(receiver, runner, activate));
+                    .block_on(&runtime, runtime_commands(receiver, runner, activate, stop_timeout));
             })?;
         if let Err(error) = initialized.recv().context("Codex++ 后台运行时初始化失败")? {
             let _ = thread.join();
@@ -353,10 +403,18 @@ fn runtime_commands_sender() -> Result<tokio::sync::mpsc::UnboundedSender<Runtim
 
 fn send_runtime_command(command: impl FnOnce(SessionReply) -> RuntimeCommand) -> Result<()> {
     let (reply, result) = mpsc::channel();
+    let command = command(reply);
+    let is_stop = matches!(&command, RuntimeCommand::Stop(_));
     runtime_commands_sender()?
-        .send(command(reply))
+        .send(command)
         .map_err(|_| anyhow::anyhow!("Codex++ 后台运行时已退出"))?;
-    result.recv().context("Codex++ 后台运行时未返回结果")?
+    if is_stop {
+        result
+            .recv_timeout(SESSION_STOP_TIMEOUT + Duration::from_secs(3))
+            .context("等待 Codex++ 后台停止命令返回超时或连接已断开")?
+    } else {
+        result.recv().context("Codex++ 后台运行时未返回结果")?
+    }
 }
 
 /// 启动官方 Codex 并等待增强初始化完成；宿主应从 blocking 工作线程调用。
@@ -400,7 +458,10 @@ pub fn start_with_receipt(options: LaunchOptions) -> Result<LaunchReceipt> {
 
 /// 只恢复已有 Codex 的后台服务。调试端点不存在时不启动或重启官方应用。
 pub fn resume_if_running(options: LaunchOptions) -> Result<bool> {
-    if !codex_plus_core::cdp::endpoint_available(options.debug_port) {
+    if !codex_plus_core::cdp::endpoint_available_with_timeout(
+        options.debug_port,
+        std::time::Duration::from_secs(3),
+    ) {
         return Ok(false);
     }
     let requested_at_ms = requested_launch_timestamp(&options);
@@ -420,9 +481,12 @@ pub fn shutdown() -> Result<()> {
         .lock()
         .map_err(|_| anyhow::anyhow!("Codex++ 后台运行时锁已损坏"))?;
     let Some(current) = worker.begin_shutdown() else {
+        clear_usage_history();
         return Ok(());
     };
-    shutdown_worker(current)
+    let result = shutdown_worker(current);
+    clear_usage_history();
+    result
 }
 
 /// 读会话快照。纯内存读 + 一次状态文件读，无副作用、不会启动任何东西。
@@ -465,7 +529,9 @@ fn shutdown_worker(current: RuntimeWorker) -> Result<()> {
         .send(RuntimeCommand::Shutdown(reply))
         .is_ok();
     let cleanup = if sent {
-        result.recv().context("Codex++ 后台运行时未返回退出结果")?
+        result
+            .recv_timeout(SESSION_SHUTDOWN_TIMEOUT + Duration::from_secs(2))
+            .context("等待 Codex++ 后台退出结果超时或连接已断开")?
     } else {
         Ok(())
     };
@@ -480,6 +546,7 @@ async fn runtime_commands(
     mut commands: tokio::sync::mpsc::UnboundedReceiver<RuntimeCommand>,
     runner: SessionRunner,
     activate: ActivationRunner,
+    stop_timeout: Duration,
 ) {
     let mut session: Option<EmbeddedSession> = None;
     loop {
@@ -488,9 +555,8 @@ async fn runtime_commands(
             command = commands.recv() => {
                 match command {
                     Some(RuntimeCommand::Start(options, requested_at_ms, attach_only, ready)) => {
-                        if session.as_mut().is_some_and(EmbeddedSession::is_finished) {
-                            if let Some(previous) = session.take() { let _ = previous.join().await; }
-                            clear_session_probe();
+                        if session.as_ref().is_some_and(EmbeddedSession::is_finished) {
+                            let _ = finish_session(&mut session, stop_timeout).await;
                         }
                         if let Some(current) = &session {
                             let current_options = {
@@ -499,7 +565,7 @@ async fn runtime_commands(
                                     let _ = ready.send(Err(StartupBusy.into()));
                                     continue;
                                 }
-                                state.ready.then(|| (state.options.clone(), state.status_started_at_ms, state.launch_extra_args.clone()))
+                                (state.ready && !state.closing).then(|| (state.options.clone(), state.status_started_at_ms, state.launch_extra_args.clone()))
                             };
                             if let Some((current_options, started_at_ms, launch_extra_args)) = current_options {
                                 let result = if attach_only { Ok(()) } else { activate(current_options.clone(), started_at_ms, current.state.clone()).await };
@@ -513,9 +579,11 @@ async fn runtime_commands(
                             }
                         }
                         // 先等退出中的会话释放 helper/runtime，再走完整启动；不取消已开始的恢复事务。
-                        if let Some(previous) = session.take() {
-                            let _ = previous.join().await;
-                            clear_session_probe();
+                        if let Err(error) = finish_session(&mut session, stop_timeout).await
+                            && session.is_some()
+                        {
+                            let _ = ready.send(Err(error));
+                            continue;
                         }
                         match EmbeddedSession::spawn(options, requested_at_ms, attach_only, ready.clone(), runner.clone()) {
                             Ok(current) => session = Some(current),
@@ -523,29 +591,29 @@ async fn runtime_commands(
                         }
                     }
                     Some(RuntimeCommand::Stop(reply)) => {
-                        let result = match session.take() { Some(current) => current.stop().await, None => Ok(()) };
-                        clear_session_probe();
+                        let result = stop_session(&mut session, stop_timeout).await;
                         let _ = reply.send(result);
                     }
                     Some(RuntimeCommand::Shutdown(reply)) => {
-                        let result = match session.take() { Some(current) => current.stop().await, None => Ok(()) };
-                        clear_session_probe();
+                        let result = stop_session(&mut session, stop_timeout.min(SESSION_SHUTDOWN_TIMEOUT)).await;
                         let _ = reply.send(result);
                         break;
                     }
                     None => {
-                        if let Some(current) = session.take() { let _ = current.stop().await; }
-                        clear_session_probe();
+                        let _ = stop_session(&mut session, stop_timeout.min(SESSION_SHUTDOWN_TIMEOUT)).await;
                         break;
                     }
                 }
             }
             _ = async {
-                if let Some(current) = &mut session { let _ = (&mut current.finished).await; }
+                if let Some(finished) = session.as_mut().and_then(|current| current.finished.as_mut()) { let _ = finished.await; }
                 else { std::future::pending::<()>().await; }
             } => {
-                if let Some(current) = session.take() { let _ = current.join().await; }
-                clear_session_probe();
+                if let Some(current) = session.as_mut() {
+                    current.finished = None;
+                    mark_session_closing(&current.state);
+                }
+                let _ = finish_session(&mut session, stop_timeout).await;
             }
         }
     }
@@ -669,6 +737,7 @@ async fn run_embedded_session(
             return;
         }
     };
+    sync_usage_history_capture();
     // 启动包含 spawn_blocking 的数据库/系统浏览器事务；停止请求要等它们完成，
     // 再销毁 monitor owner，不能直接取消 future 让已开始的系统改写失去恢复句柄。
     let result = match launcher_session(options.clone(), &hooks, &mut ready, guard.is_some()).await
@@ -1059,6 +1128,13 @@ async fn activate_existing_codex_app(options: &LaunchOptions) -> anyhow::Result<
     // 于是「切换登录方式后 model_provider 没跟着切换」「历史会话没被自动修复」，
     // 只有管理工具的「重启」才生效（issue #2080）。失败不阻断激活，只记日志。
     run_activation_provider_sync(&hooks, &settings).await;
+    if settings.chatgpt_compat_enabled {
+        codex_plus_core::launcher::ensure_chatgpt_compat_reconciled(
+            &codex_plus_core::relay_config::default_codex_home_dir(),
+            &settings,
+        )
+        .await;
+    }
     if let Err(error) = codex_plus_core::relay_config::ensure_managed_session_provider_in_home(
         &codex_plus_core::relay_config::default_codex_home_dir(),
         &settings,
@@ -1077,10 +1153,12 @@ async fn activate_existing_codex_app(options: &LaunchOptions) -> anyhow::Result<
             &codex_plus_core::launcher::LaunchInstance::from_options(&options),
         )
         .await;
-    // 复用后台服务也属于用户主动启动；已有资源补丁由原服务持有，
-    // 这里只执行与完整启动相同的首次应用检查，不能重新创建 helper 或 watchdog。
-    if settings.enhancements_enabled
-        && (settings.codex_app_native_fast_unlock || settings.codex_app_native_predictions)
+    if settings.enhancements_enabled && let Ok(launch) = &launch_result {
+        anyhow::ensure!(codex_plus_core::ports::can_connect_loopback_port(options.helper_port),
+            "Codex 已打开，原后台增强服务不可用，请重启 Codex++ 后重试。");
+        wait_for_existing_bridge(launch.debug_port().unwrap_or(options.debug_port)).await?;
+    }
+    if settings.native_model_modules_requested()
         && let Ok(launch) = &launch_result
         && let Err(error) = hooks
             .apply_native_module_patches_on_launch(launch.debug_port().unwrap_or(options.debug_port))
@@ -1123,6 +1201,19 @@ fn should_finalize_pending_remote_control_recovery(
     blocking_process_ids: &[u32],
 ) -> bool {
     has_pending_recovery && blocking_process_ids.is_empty()
+}
+
+async fn wait_for_existing_bridge(debug_port: u16) -> anyhow::Result<()> {
+    let wait = async {
+        loop {
+            if codex_plus_core::launcher::bridge_health_ok(debug_port).await.unwrap_or(false) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), wait).await
+        .context("Codex 已打开，但后台增强桥接尚未恢复。请稍后重试，或重启持有该实例的 Codex++。")
 }
 
 fn log_launcher_already_running(debug_port: u16) {
@@ -1432,7 +1523,10 @@ impl LaunchHooks for LauncherHooks {
     ) -> anyhow::Result<codex_plus_core::launcher::CodexLaunch> {
         if self.attach_only {
             anyhow::ensure!(
-                codex_plus_core::cdp::endpoint_available(debug_port),
+                codex_plus_core::cdp::endpoint_available_with_timeout(
+                    debug_port,
+                    std::time::Duration::from_secs(3),
+                ),
                 "恢复后台服务时 Codex 调试连接已断开"
             );
             return Ok(codex_plus_core::launcher::CodexLaunch::Process {
@@ -1478,11 +1572,45 @@ impl LaunchHooks for LauncherHooks {
         helper_port: u16,
         ctx: BridgeContext,
     ) -> anyhow::Result<()> {
-        inject_with_context(debug_port, helper_port, ctx, self.runtime.clone()).await
+        try_inject_with_context(debug_port, helper_port, ctx, self.runtime.clone()).await
     }
 
     async fn inject(&self, debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
         self.core.inject(debug_port, helper_port).await
+    }
+
+    fn begin_extension_session(&self) {
+        // 只补回桥接时页面还是原来那个：它要是带着「跳过拓展」启动的，现在仍然没有拓展。
+        if !self.attach_only {
+            self.core.begin_extension_session();
+        }
+    }
+
+    // 下面三个是拓展在页面之外生效的入口（见 codex_plus_core::builtin_takeover / extension_launch）。
+    // LaunchHooks 给它们留了「什么都不做」的默认实现（测试钩子用），这里不转发的话发布版里就悄悄不生效：
+    // 清单里的 launch、preload 不执行，被 replaces 顶替的内置功能在启动期也不让位。
+    fn effective_settings(
+        &self,
+        settings: codex_plus_core::settings::BackendSettings,
+    ) -> codex_plus_core::settings::BackendSettings {
+        self.core.effective_settings(settings)
+    }
+
+    fn extension_launches(&self) -> Vec<(String, Value, codex_plus_core::extension_launch::ExtensionLaunch)> {
+        // 只补回桥接时 Codex 早就起来了：不再跑启动前脚本，也没有启动参数可加；
+        // 它退出时也不跑退出后脚本（那一场的启动前脚本不是这个会话跑的）。
+        if self.attach_only {
+            return Vec::new();
+        }
+        self.core.extension_launches()
+    }
+
+    async fn reload_for_extension_preloads(&self, debug_port: u16) -> anyhow::Result<()> {
+        // 恢复后台服务只补回桥接，不刷新用户正在使用的页面。
+        if self.attach_only {
+            return Ok(());
+        }
+        self.core.reload_for_extension_preloads(debug_port).await
     }
 
     async fn apply_native_module_patches_on_launch(&self, debug_port: u16) -> anyhow::Result<()> {
@@ -1603,6 +1731,54 @@ impl BridgeDataService for LauncherDataService {
         .map_err(|error| anyhow::anyhow!("export markdown task failed: {error}"))
     }
 
+    /// Codex 设置页「会话维护」的「修复会话索引」：和管理器的 `repair_session_index` 命令同一流程，
+    /// 修完照样触发历史轮次补载（当前页面里已打开的会话补齐消息）。
+    async fn repair_session_index(&self) -> anyhow::Result<Value> {
+        let report = tokio::task::spawn_blocking(|| codex_plus_data::repair_session_index(None))
+            .await
+            .map_err(|error| anyhow::anyhow!("session index repair task failed: {error}"))??;
+        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+            "bridge.session_index_repair.completed",
+            json!({
+                "elapsed_ms": report.elapsed_ms,
+                "scanned_files": report.scanned_files,
+                "repaired_items": report.repaired_items,
+                "aborted": report.aborted_reason.is_some(),
+            }),
+        );
+        codex_plus_core::history_turn_recovery::after_index_repair(
+            session_snapshot().debug_port,
+            report.aborted_reason.is_some(),
+            report.checked_at_ms,
+        );
+        let mut payload = json!(report);
+        payload["frontendRecovery"] = json!({ "status": "pending", "loadedPages": 0, "metadataPages": 0 });
+        Ok(json!({
+            "status": "ok",
+            "message": format!("会话索引检查完成，恢复 {} 条消息。", report.repaired_items),
+            "report": payload,
+        }))
+    }
+
+    async fn session_index_repair_report(&self) -> anyhow::Result<Value> {
+        let report = tokio::task::spawn_blocking(|| {
+            codex_plus_data::load_session_index_repair_report(None).map(|report| {
+                report.map(|report| {
+                    let frontend = codex_plus_core::history_turn_recovery::load_report(
+                        &codex_plus_core::relay_config::default_codex_home_dir(),
+                        report.checked_at_ms,
+                    );
+                    let mut payload = json!(report);
+                    payload["frontendRecovery"] = json!(frontend);
+                    payload
+                })
+            })
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("session index report task failed: {error}"))??;
+        Ok(json!({ "status": "ok", "report": report }))
+    }
+
     async fn thread_usage_history(&self, session: SessionRef) -> anyhow::Result<Value> {
         let adapter = self.storage_adapter();
         tokio::task::spawn_blocking(move || adapter.codex_thread_usage_history(&session))
@@ -1626,6 +1802,29 @@ impl BridgeDataService for LauncherDataService {
         .map_err(|error| anyhow::anyhow!("structured usage history task failed: {error}"))
     }
 
+    async fn usage_executions(&self, query: Value) -> anyhow::Result<Value> {
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        tokio::task::spawn_blocking(move || {
+            codex_plus_data::usage_history::query_executions(&home, &query)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("usage executions task failed: {error}"))
+    }
+
+    async fn usage_execution_detail(&self, query: Value) -> anyhow::Result<Value> {
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let Ok(permit) = READS.try_acquire() else {
+            return Ok(json!({"status":"unavailable","reason":"busy","message":"工具详情正在读取，请稍后重试"}));
+        };
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            codex_plus_data::usage_history::query_execution_detail(&home, &query)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("usage execution detail task failed: {error}"))
+    }
+
     async fn usage_archive(&self, request: Value) -> anyhow::Result<Value> {
         let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
         let settings = codex_plus_core::paths::default_settings_path();
@@ -1634,6 +1833,16 @@ impl BridgeDataService for LauncherDataService {
         })
         .await
         .unwrap_or_else(|_| json!({"status":"failed","code":"archive-task-failed"})))
+    }
+
+    async fn usage_history_storage_info(&self) -> anyhow::Result<Value> {
+        tokio::task::spawn_blocking(|| {
+            codex_plus_data::usage_history::storage_info(
+                &codex_plus_core::codex_sqlite::default_codex_home_dir(),
+                &codex_plus_core::paths::default_settings_path(),
+            )
+        })
+        .await?
     }
 
     async fn clear_usage_history(&self) {
@@ -1894,6 +2103,10 @@ impl BridgeRuntimeService for LauncherRuntimeService {
         codex_plus_core::script_market::install_market_script_by_id(&self.user_scripts, id).await
     }
 
+    async fn script_market_package(&self, action: &str, payload: Value) -> anyhow::Result<Value> {
+        codex_plus_core::script_market::market_package_request(&self.user_scripts, action, &payload).await
+    }
+
     async fn open_devtools(&self) -> anyhow::Result<Value> {
         let debug_port = *self.debug_port.lock().unwrap();
         let targets = codex_plus_core::cdp::list_targets(debug_port).await?;
@@ -1988,14 +2201,10 @@ async fn try_inject_with_context(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("selected CDP target has no websocket URL"))?;
     runtime.set_websocket_url(websocket_url);
-    let settings = codex_plus_core::settings::SettingsStore::default()
-        .load()
-        .unwrap_or_default();
-    let script = codex_plus_core::assets::injection_script_with_settings(helper_port, &settings);
-    let new_document_scripts = vec![
-        script,
-        codex_plus_core::user_scripts::BOOTSTRAP_SCRIPT.to_string(),
-    ];
+    // 页面脚本与拓展的 preload 和 core 的注入共用一份（被顶替的内置功能在里面按「关」处理），
+    // 再加上本启动器才有的用户脚本启动器。
+    let mut new_document_scripts = codex_plus_core::launcher::injection_document_scripts(helper_port);
+    new_document_scripts.push(codex_plus_core::user_scripts::BOOTSTRAP_SCRIPT.to_string());
     codex_plus_core::bridge::install_bridge(
         websocket_url,
         codex_plus_core::bridge::BRIDGE_BINDING_NAME,
@@ -2131,6 +2340,48 @@ mod tests {
                 .to_string()
                 .contains("process monitoring failed")
         );
+    }
+
+    /// `LaunchHooks` 给不少方法留了「什么都不做」的默认实现（给测试钩子用）。真实启动走的是这里的 `LauncherHooks`，
+    /// 它包着 `DefaultLaunchHooks`：`DefaultLaunchHooks` 实现了、这里却没转发的方法，在发布版里会悄悄落到那个默认实现上。
+    /// 拓展的 launch、preload、启动期顶替就这样漏过一次（测试都用 `DefaultLaunchHooks`，发现不了）。
+    #[test]
+    fn production_hooks_forward_every_method_the_default_hooks_implement() {
+        fn methods(source: &str, header: &str) -> std::collections::BTreeSet<String> {
+            let start = source.find(header).unwrap_or_else(|| panic!("找不到 {header}"));
+            let end = source[start..].find("\n}\n").unwrap() + start;
+            source[start..end]
+                .lines()
+                .filter_map(|line| {
+                    let line = line.strip_prefix("    ")?;
+                    let line = line.strip_prefix("async ").unwrap_or(line);
+                    let name = line.strip_prefix("fn ")?;
+                    Some(name.split(['(', '<']).next().unwrap().to_string())
+                })
+                .collect()
+        }
+        let core = include_str!("../../../crates/codex-plus-core/src/launcher.rs");
+        let default = methods(core, "impl LaunchHooks for DefaultLaunchHooks {");
+        let production = methods(include_str!("main.rs"), "impl LaunchHooks for LauncherHooks {");
+        assert!(default.len() >= 20 && production.len() >= 20, "解析方式失效了：{} / {}", default.len(), production.len());
+        let missing = default.difference(&production).collect::<Vec<_>>();
+        assert!(missing.is_empty(), "LauncherHooks 没有转发这些方法，发布版里它们不生效：{missing:?}");
+        for name in ["effective_settings", "extension_launches", "reload_for_extension_preloads", "begin_extension_session"] {
+            assert!(production.contains(name), "{name}");
+        }
+    }
+
+    /// 发布版的注入和 core 的注入登记同一份新文档脚本（页面脚本 + 拓展的 preload，顶替在里面处理），再加用户脚本启动器。
+    #[test]
+    fn production_injection_registers_the_shared_document_scripts() {
+        let source = include_str!("main.rs");
+        let start = source.find("async fn try_inject_with_context(").unwrap();
+        let end = source[start..].find("codex_plus_core::bridge::install_bridge(").unwrap() + start;
+        let body = &source[start..end];
+        assert!(body.contains("codex_plus_core::launcher::injection_document_scripts(helper_port)"));
+        assert!(body.contains("new_document_scripts.push(codex_plus_core::user_scripts::BOOTSTRAP_SCRIPT.to_string());"));
+        // 不再自己读设置拼页面脚本：那样拿到的是没按顶替处理过的设置。
+        assert!(!body.contains("injection_script_with_settings"));
     }
 
     #[test]
@@ -2362,6 +2613,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0; 1024];
             stream.read(&mut request).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(450));
             let body = format!(
                 r#"[{{"id":"codex","type":"page","title":"Codex","url":"app://-/index.html","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/page/1"}}]"#
             );
@@ -2633,12 +2885,65 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(std::fs::read(fixture.path().join("completed")).unwrap(), b"ok");
+            if cfg!(windows) {
+                print!("{}", String::from_utf8_lossy(&output.stdout));
+            }
             return;
         }
         let launched = Arc::new(AtomicUsize::new(0));
         let cleaned = Arc::new(AtomicUsize::new(0));
         let activations = Arc::new(AtomicUsize::new(0));
         let connections_dropped = Arc::new(AtomicUsize::new(0));
+        #[cfg(windows)]
+        let node_fixture = codex_plus_core::extension_node::require_node()
+            .ok()
+            .map(|node| {
+                let root = PathBuf::from(child_root.as_ref().unwrap());
+                let user = root.join("user");
+                let extension = user.join("restart-probe");
+                std::fs::create_dir_all(&extension).unwrap();
+                std::fs::write(
+                    extension.join("codexpp.json"),
+                    r#"{"id":"restart-probe","name":"Restart probe","backend":{"script":"backend.mjs"}}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    extension.join("backend.mjs"),
+                    "export default () => ({ pid: () => process.pid });",
+                )
+                .unwrap();
+                let manager = UserScriptManager::new(
+                    root.join("builtin"),
+                    user,
+                    root.join("user_scripts.json"),
+                );
+                (node, manager, Arc::new(Mutex::new(Vec::<u32>::new())))
+            });
+        #[cfg(windows)]
+        let assert_backend_exited = |index: usize| {
+            use std::os::windows::process::CommandExt;
+            let Some((node, _, processes)) = &node_fixture else {
+                println!("Node unavailable; skipped the launcher child-process check");
+                return;
+            };
+            let pid = processes.lock().unwrap()[index];
+            let result = std::process::Command::new(node)
+                .args(["-e", r#"
+                  const deadline = Date.now() + 1500;
+                  const poll = () => {
+                    try { process.kill(Number(process.argv[1]), 0); }
+                    catch (error) { if (error.code === 'ESRCH') return; throw error; }
+                    if (Date.now() >= deadline) process.exit(1);
+                    else setTimeout(poll, 25);
+                  };
+                  poll();
+                "#, &pid.to_string()])
+                .creation_flags(codex_plus_core::windows_create_no_window())
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "Node backend PID {pid} remained after session cleanup");
+            println!("Node backend PID {pid} exited");
+        };
         struct ConnectionGuard(Arc<AtomicUsize>);
         impl Drop for ConnectionGuard {
             fn drop(&mut self) {
@@ -2649,10 +2954,14 @@ mod tests {
             let launched = launched.clone();
             let cleaned = cleaned.clone();
             let connections_dropped = connections_dropped.clone();
+            #[cfg(windows)]
+            let node_fixture = node_fixture.clone();
             Arc::new(move |_, stop, ready| {
                 let launched = launched.clone();
                 let cleaned = cleaned.clone();
                 let connections_dropped = connections_dropped.clone();
+                #[cfg(windows)]
+                let node_fixture = node_fixture.clone();
                 Box::pin(async move {
                     // Rc 横跨 await，验证宿主无需把 ?Send hook future 送进多线程 executor。
                     let local = std::rc::Rc::new(1);
@@ -2662,6 +2971,21 @@ mod tests {
                         std::future::pending::<()>().await;
                     });
                     tokio::task::yield_now().await;
+                    #[cfg(windows)]
+                    if let Some((_, manager, processes)) = node_fixture {
+                        let reply = codex_plus_core::extension_backend::call(
+                            &manager,
+                            "user:restart-probe",
+                            "pid",
+                            Value::Null,
+                            Duration::from_secs(3),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                        let pid = u32::try_from(reply.as_u64().unwrap()).unwrap();
+                        processes.lock().unwrap().push(pid);
+                    }
                     ready.state.lock().unwrap().launch_extra_args =
                         Some(vec!["--user-data-dir=C:\\test\\started-instance".to_string()]);
                     ready.send(Ok(())).unwrap();
@@ -2709,6 +3033,8 @@ mod tests {
         send_test_command(&worker, RuntimeCommand::Stop).unwrap();
         assert_eq!(cleaned.load(Ordering::SeqCst), 1);
         assert_eq!(connections_dropped.load(Ordering::SeqCst), 1);
+        #[cfg(windows)]
+        assert_backend_exited(0);
         send_test_command(&worker, |reply| {
             test_start_command(LaunchOptions::default(), reply)
         })
@@ -2718,6 +3044,8 @@ mod tests {
         worker.thread.join().unwrap();
         assert_eq!(cleaned.load(Ordering::SeqCst), 2);
         assert_eq!(connections_dropped.load(Ordering::SeqCst), 2);
+        #[cfg(windows)]
+        assert_backend_exited(1);
         std::fs::write(PathBuf::from(child_root.unwrap()).join("completed"), b"ok").unwrap();
     }
 
@@ -2745,6 +3073,55 @@ mod tests {
         send_test_command(&worker, RuntimeCommand::Stop).unwrap();
         send_test_command(&worker, RuntimeCommand::Shutdown).unwrap();
         worker.thread.join().unwrap();
+    }
+
+    #[test]
+    fn stop_timeout_preserves_the_old_session_until_its_blocking_work_finishes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (release, blocked) = mpsc::channel();
+        let blocked = Mutex::new(Some(blocked));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let count = launches.clone();
+        let runner: SessionRunner = Arc::new(move |_, stop, ready| {
+            let wait = blocked.lock().unwrap().take();
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let blocking_task = wait.map(|wait| {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = wait.recv();
+                    })
+                });
+                ready.send(Ok(())).unwrap();
+                let _ = stop.await;
+                if let Some(task) = blocking_task {
+                    task.await.unwrap();
+                }
+            })
+        });
+        let worker = RuntimeWorker::spawn_with_stop_timeout(
+            runner,
+            Arc::new(|_, _, _| panic!("a stopping session must not be activated")),
+            Duration::from_millis(250),
+        )
+        .unwrap();
+        let start = |reply| test_start_command(LaunchOptions::default(), reply);
+        send_test_command(&worker, start).unwrap();
+
+        let stopped = send_test_command(&worker, RuntimeCommand::Stop);
+        let premature_start = send_test_command(&worker, start);
+        let launches_while_stopping = launches.load(Ordering::SeqCst);
+        release.send(()).unwrap();
+        send_test_command(&worker, RuntimeCommand::Stop).unwrap();
+        send_test_command(&worker, start).unwrap();
+        let launches_after_cleanup = launches.load(Ordering::SeqCst);
+        send_test_command(&worker, RuntimeCommand::Shutdown).unwrap();
+        worker.thread.join().unwrap();
+
+        assert!(stopped.unwrap_err().to_string().contains("未完成清理"));
+        assert!(premature_start.unwrap_err().to_string().contains("未完成清理"));
+        assert_eq!(launches_while_stopping, 1);
+        assert_eq!(launches_after_cleanup, 2);
     }
 
     #[test]
@@ -2989,9 +3366,7 @@ mod tests {
             "Fast must be applied after Codex activation"
         );
         let guard = &body[launch..patch];
-        assert!(guard.contains("settings.enhancements_enabled"));
-        assert!(guard.contains("settings.codex_app_native_fast_unlock"));
-        assert!(guard.contains("settings.codex_app_native_predictions"));
+        assert!(guard.contains("settings.native_model_modules_requested()"));
         assert!(guard.contains("let Ok(launch) = &launch_result"));
         assert!(body[patch..].contains("launch.debug_port().unwrap_or(options.debug_port)"));
         assert!(body[patch..].contains("launcher.native_module_patch_failed"));
@@ -3152,3 +3527,10 @@ mod tests {
     }
 }
 
+
+/// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。
+#[cfg(test)]
+#[ctor::ctor]
+fn enter_test_sandbox() {
+    codex_plus_core::test_sandbox::enter();
+}

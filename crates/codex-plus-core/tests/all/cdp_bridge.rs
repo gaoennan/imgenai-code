@@ -64,6 +64,45 @@ fn dictation_renderer_contract_harness() {
     );
 }
 
+/// Codex++ 设置页的分组导航（40-backend-settings.js）：左栏列哪些分组、切换与记住选择。
+#[test]
+fn settings_groups_renderer_harness() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("core crate should live under crates/codex-plus-core");
+    let output = Command::new("node")
+        .arg("--test")
+        .arg(repo.join("assets/inject/settings-groups.test.cjs"))
+        .output()
+        .expect("node should run the settings groups harness");
+    assert!(
+        output.status.success(),
+        "settings groups harness failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Codex++ 设置页里的语音输入 / 下一步建议服务配置与原生浏览器状态（46-service-settings.js）。
+#[test]
+fn service_settings_renderer_harness() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("core crate should live under crates/codex-plus-core");
+    let output = Command::new("node")
+        .arg(repo.join("assets/inject/service-settings.test.cjs"))
+        .output()
+        .expect("node should run the service settings harness");
+    assert!(
+        output.status.success(),
+        "service settings harness failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn screenshot_command_uses_png_from_surface() {
     assert_eq!(
@@ -502,7 +541,8 @@ fn injection_script_no_longer_carries_the_image_overlay() {
     let script = assets::injection_script_with_settings(57321, &settings);
 
     assert!(!script.contains("__CODEX_PLUS_IMAGE_OVERLAY__"));
-    assert!(!script.contains("data:image/png;base64,iVBORw0KGgo"));
+    // 只查这张叠加图本身：脚本里另有 Codex++ 自己的 logo（也是 PNG data URL），不能按前缀一刀切。
+    assert!(!script.contains("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"));
     assert!(!script.contains("/overlay/image"));
     assert!(!script.contains("function installCodexPlusImageOverlay"));
 }
@@ -823,12 +863,22 @@ fn image_overlay_extension_installs_from_data_uri() {
         .split("function installCodexPlusImageOverlay(config = {}, report = null)")
         .nth(1)
         .expect("image overlay entry point should be in the extension engine");
-    assert!(overlay_script.contains("data-codex-plus-image-native"));
-    assert!(overlay_script.contains("root.insertBefore(overlay, document.body"));
-    assert!(!overlay_script.contains("maskImage"));
+    let (modern_script, legacy_script) = overlay_script
+        .split_once("    const imageBackdropSelector =")
+        .expect("modern shell and legacy fallback should both be embedded");
+    assert!(modern_script.contains("root.insertBefore(wallpaper, document.body)"));
+    assert!(!modern_script.contains("maskImage"));
+    assert!(!modern_script.contains("mask-image:"));
+    assert!(legacy_script.contains("data-codex-plus-image-native"));
+    assert!(legacy_script.contains("root.insertBefore(overlay, document.body"));
+    // Only the legacy composer fade uses a mask; preserve any native mask it already has.
+    assert!(legacy_script.contains("native.maskImage === \"none\""));
+    assert!(legacy_script.contains("mask-image:linear-gradient(to bottom,transparent,black"));
     assert!(!overlay_script.contains("ScrollTimeline"));
     assert!(!overlay_script.contains("cloneNode"));
-    assert!(script.contains("URL.createObjectURL(new Blob([bytes], { type: data[1] }))"));
+    assert!(modern_script.contains("URL.createObjectURL(new Blob(["));
+    assert!(modern_script.contains("Uint8Array.fromBase64?.(data[2])"));
+    assert!(modern_script.contains("], { type: data[1] }))"));
     assert!(script.contains("image.src = resource.imageSource"));
     assert!(!script.contains("JSON.stringify(source)"));
     assert!(overlay_script.contains("zIndex: String(wallpaperLayer)"));
@@ -1427,12 +1477,13 @@ fn stepwise_records_only_real_bridge_generation_requests() {
 }
 
 #[test]
-fn stepwise_opens_manager_as_transient_window() {
+fn stepwise_config_opens_codex_settings_page_not_manager() {
     let script = assets::stepwise_script();
 
-    assert!(script.contains("bridgeCall(\"/manager/open-transient\", {"));
-    assert!(script.contains("page: \"enhance\""));
-    assert!(script.contains("section: \"stepwise\""));
+    // 服务配置已搬进 Codex 里的 Codex++ 设置页，「配置」不再打开管理器。
+    assert!(script.contains("window.__codexPlusOpenServiceSettings"));
+    assert!(script.contains("open(\"stepwise\")"));
+    assert!(!script.contains("/manager/open-transient"));
 }
 
 #[test]
@@ -3378,7 +3429,7 @@ fn injection_script_unlocks_custom_model_catalog() {
     assert!(script.contains("loadAppServerRequestCandidates"));
     assert!(script.contains("appServerFallbackAssetUrls"));
     assert!(script.contains("collectAppServerRequestCandidatesFromModule"));
-    assert!(script.contains("codexAppServerModelRequestPatchVersion = \"48\""));
+    assert!(script.contains("codexAppServerModelRequestPatchVersion = \"51\""));
 
     assert!(script.contains("list-models-for-host"));
     assert!(script.contains("appServerModelRequestMethod"));
@@ -4769,7 +4820,7 @@ fn manager_ui_exposes_pure_api_relay_mode_button() {
         .parent()
         .and_then(std::path::Path::parent)
         .expect("core crate should live under crates/codex-plus-core");
-    let source = std::fs::read_to_string(repo.join("apps/codex-plus-manager/src/App.tsx")).unwrap();
+    let source = read_manager_app_source(repo);
     let commands =
         std::fs::read_to_string(repo.join("apps/codex-plus-manager/src-tauri/src/lib.rs")).unwrap();
 
@@ -4787,7 +4838,7 @@ fn manager_ui_omits_plugin_auto_expand() {
         .parent()
         .and_then(std::path::Path::parent)
         .expect("core crate should live under crates/codex-plus-core");
-    let source = std::fs::read_to_string(repo.join("apps/codex-plus-manager/src/App.tsx")).unwrap();
+    let source = read_manager_app_source(repo);
 
     assert!(!source.contains("codexAppPluginAutoExpand"));
     assert!(!source.contains("插件列表全量展示"));
@@ -5358,6 +5409,7 @@ async fn install_bridge_routes_binding_while_waiting_for_command_response() {
     let log_path = temp.path().join("codex-plus.log");
     codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests(Some(log_path.clone()));
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
+        acknowledge_page_enable(&mut socket).await;
         for expected_id in 1..=4 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
@@ -5429,6 +5481,7 @@ async fn install_bridge_routes_binding_while_waiting_for_command_response() {
 #[tokio::test]
 async fn install_bridge_immediately_evaluates_new_document_scripts() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
+        acknowledge_page_enable(&mut socket).await;
         for expected_id in 1..=5 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
@@ -5488,6 +5541,7 @@ async fn install_bridge_immediately_evaluates_new_document_scripts() {
 #[tokio::test]
 async fn install_bridge_returns_after_installing_and_keeps_message_pump_alive() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
+        acknowledge_page_enable(&mut socket).await;
         for expected_id in 1..=5 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
@@ -5569,6 +5623,7 @@ async fn install_bridge_returns_after_installing_and_keeps_message_pump_alive() 
 #[tokio::test]
 async fn install_bridge_command_error_mentions_method_and_id() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
+        acknowledge_page_enable(&mut socket).await;
         let command = recv_json(&mut socket).await;
         assert_eq!(command["method"], "Runtime.enable");
         send_json(
@@ -5604,6 +5659,7 @@ async fn install_bridge_command_error_mentions_method_and_id() {
 #[tokio::test]
 async fn install_bridge_rejects_bad_payload_with_id_and_continues_after_unparseable_payload() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
+        acknowledge_page_enable(&mut socket).await;
         for expected_id in 1..=5 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
@@ -5681,6 +5737,7 @@ async fn install_bridge_rejects_bad_payload_with_id_and_continues_after_unparsea
 #[tokio::test]
 async fn install_bridge_queues_consecutive_bindings_without_recursive_dispatch() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
+        acknowledge_page_enable(&mut socket).await;
         for expected_id in 1..=5 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
@@ -5742,6 +5799,7 @@ async fn install_bridge_queues_consecutive_bindings_without_recursive_dispatch()
 #[tokio::test]
 async fn install_bridge_does_not_wait_for_resolve_runtime_evaluate_ack() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
+        acknowledge_page_enable(&mut socket).await;
         for expected_id in 1..=5 {
             let command = recv_json(&mut socket).await;
             assert_eq!(command["id"], expected_id);
@@ -6125,6 +6183,7 @@ async fn spawn_failed_reinstall_cdp_server(
         let mut failed = accept_async(failed_stream)
             .await
             .expect("failed websocket should upgrade");
+        acknowledge_page_enable(&mut failed).await;
         for expected_id in 1..=2 {
             let command = recv_json(&mut failed).await;
             assert_eq!(command["id"], expected_id);
@@ -6174,7 +6233,15 @@ async fn spawn_failed_reinstall_cdp_server(
     (websocket_url(address), active_rx, failed_rx)
 }
 
+/// 安装桥接的第一条命令：本连接先启用 Page 域，后面登记的新文档脚本在页面刷新后才会执行。
+async fn acknowledge_page_enable(socket: &mut TestSocket) {
+    let command = recv_json(socket).await;
+    assert_eq!(command["method"], "Page.enable", "桥接安装必须先发 Page.enable：{command}");
+    send_json(socket, json!({ "id": command["id"], "result": {} })).await;
+}
+
 async fn acknowledge_bridge_install(socket: &mut TestSocket) {
+    acknowledge_page_enable(socket).await;
     for expected_id in 1..=5 {
         let command = recv_json(socket).await;
         assert_eq!(command["id"], expected_id);
@@ -6415,4 +6482,22 @@ fn injection_script_preserves_native_menu_placement_without_language_rewrites() 
     assert!(!script.contains("codexMenuLocalizationMap"));
     assert!(!script.contains("function localizeCodexMenus"));
     assert!(!script.contains("localizeCodexMenus();"));
+}
+
+/// 管理器主界面按页面拆成了多个文件，清单登记在 `src/app-source.test-helper.ts` 的 `APP_SOURCE_FILES`；
+/// 这里按清单读出来拼在一起。
+fn read_manager_app_source(repo: &std::path::Path) -> String {
+    let src = repo.join("apps/codex-plus-manager/src");
+    let helper = std::fs::read_to_string(src.join("app-source.test-helper.ts")).unwrap();
+    let list = helper
+        .split_once("APP_SOURCE_FILES = [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(list, _)| list)
+        .expect("APP_SOURCE_FILES list");
+    list.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|name| std::fs::read_to_string(src.join(name)).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
 }

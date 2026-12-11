@@ -2,8 +2,10 @@ pub mod app_server;
 pub mod controls;
 pub mod desktop_sync;
 mod inbox;
+pub mod jiajia_bridge;
 pub mod media;
 pub mod outbound;
+pub mod page;
 pub mod projects;
 pub mod session_store;
 pub mod weixin;
@@ -55,6 +57,15 @@ pub struct WeixinConnectConfig {
     pub sandbox: String,
     #[serde(default)]
     pub codex_path: String,
+    /// 扫码绑定的本人（只有本人能在微信里用加加）。
+    #[serde(default)]
+    pub linked_user_id: String,
+    /// 联系人没自己选过时的模式：`jiajia`（默认）/ `direct`。
+    #[serde(default = "default_mode")]
+    pub default_mode: String,
+    /// 加加的卡片和提醒在没在对话时也推到微信（默认关）。
+    #[serde(default)]
+    pub push_to_weixin: bool,
 }
 
 impl Default for WeixinConnectConfig {
@@ -72,6 +83,9 @@ impl Default for WeixinConnectConfig {
             project_id: String::new(),
             sandbox: default_sandbox(),
             codex_path: String::new(),
+            linked_user_id: String::new(),
+            default_mode: default_mode(),
+            push_to_weixin: false,
         }
     }
 }
@@ -92,9 +106,30 @@ impl WeixinConnectConfig {
         self.project_id = self.project_id.trim().to_string();
         self.sandbox = normalize_sandbox(&self.sandbox);
         self.codex_path = self.codex_path.trim().to_string();
+        self.linked_user_id = self.linked_user_id.trim().to_string();
+        self.default_mode = jiajia_bridge::PeerMode::parse(&self.default_mode).as_str().to_string();
         self
     }
 
+    fn bridge_settings(&self) -> jiajia_bridge::BridgeSettings {
+        jiajia_bridge::BridgeSettings {
+            default_mode: jiajia_bridge::PeerMode::parse(&self.default_mode),
+            push: self.push_to_weixin,
+        }
+    }
+
+}
+
+/// 微信连接保留的最近失败消息记录上限（#3278）。
+const MAX_RECENT_FAILURES: usize = 50;
+
+/// 单条失败微信消息的脱敏摘要（绝不存储聊天正文）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WeixinMessageFailure {
+    pub peer_id: String,
+    pub failed_at_ms: u64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -107,6 +142,24 @@ pub struct WeixinConnectStatus {
     pub last_peer_id: String,
     pub last_message_at_ms: u64,
     pub processed_messages: u64,
+    pub failed_messages: u64,
+    pub recent_failures: Vec<WeixinMessageFailure>,
+}
+
+impl WeixinConnectStatus {
+    /// 记录一次处理失败：后续消息成功刷新 `message` 后，计数与失败记录仍保留供查看（#3278）。
+    pub fn record_failure(&mut self, peer_id: String, failed_at_ms: u64, reason: String) {
+        self.failed_messages = self.failed_messages.saturating_add(1);
+        self.recent_failures.insert(
+            0,
+            WeixinMessageFailure {
+                peer_id,
+                failed_at_ms,
+                reason,
+            },
+        );
+        self.recent_failures.truncate(MAX_RECENT_FAILURES);
+    }
 }
 
 impl Default for WeixinConnectStatus {
@@ -119,6 +172,8 @@ impl Default for WeixinConnectStatus {
             last_peer_id: String::new(),
             last_message_at_ms: 0,
             processed_messages: 0,
+            failed_messages: 0,
+            recent_failures: Vec::new(),
         }
     }
 }
@@ -136,6 +191,9 @@ pub struct SessionDefaults {
     pub project_id: String,
     pub work_dir: String,
     pub sandbox: String,
+    /// 微信默认模式（`jiajia` / `direct`）和「推送到微信」：管理器保存设置后即时生效。
+    pub default_mode: String,
+    pub push_to_weixin: bool,
 }
 
 impl WeixinCodexPath {
@@ -161,7 +219,24 @@ impl WeixinCodexPath {
             config.project_id.clone_from(&defaults.project_id);
             config.work_dir.clone_from(&defaults.work_dir);
             config.sandbox = normalize_sandbox(&defaults.sandbox);
+            config.default_mode = jiajia_bridge::PeerMode::parse(&defaults.default_mode).as_str().to_string();
+            config.push_to_weixin = defaults.push_to_weixin;
         }
+    }
+
+    /// 管理器保存过的加加设置；还没保存过（刚启动）时 None，用启动时的配置。
+    fn bridge_settings(&self) -> Option<jiajia_bridge::BridgeSettings> {
+        let saved = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        saved.1.as_ref().map(|defaults| jiajia_bridge::BridgeSettings {
+            default_mode: jiajia_bridge::PeerMode::parse(&defaults.default_mode),
+            push: defaults.push_to_weixin,
+        })
+    }
+
+    /// 专注模式使用同一次保存的目录和项目归属；没保存过时用启动配置。
+    fn focus_workspace(&self) -> Option<(String, String)> {
+        let saved = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        saved.1.as_ref().map(|defaults| (defaults.work_dir.trim().to_string(), defaults.project_id.clone()))
     }
 
     fn apply(&self, config: &mut AppServerConfig) -> bool {
@@ -216,6 +291,39 @@ async fn run_weixin_connect_with_store(
     outbound: outbound::OutboundPolicy,
     store: ConnectSessionStore,
 ) -> anyhow::Result<()> {
+    run_weixin_connect_with_jiajia(
+        config,
+        stop,
+        status,
+        codex_path,
+        outbound,
+        store,
+        Arc::new(jiajia_bridge::LiveJiajia),
+        jiajia_bridge::diagnostic_push_log(),
+    )
+    .await
+}
+
+/// 后台任务的句柄：连接循环不管怎么退出（含 `?` 提前返回）都把它停掉。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_weixin_connect_with_jiajia(
+    config: WeixinConnectConfig,
+    stop: Arc<AtomicBool>,
+    status: SharedWeixinConnectStatus,
+    codex_path: WeixinCodexPath,
+    outbound: outbound::OutboundPolicy,
+    store: ConnectSessionStore,
+    jiajia: Arc<dyn jiajia_bridge::JiajiaPort>,
+    push_log: jiajia_bridge::PushLog,
+) -> anyhow::Result<()> {
     let mut config = config.normalized();
     if config.token.is_empty() {
         bail!("请先扫码登录微信");
@@ -231,6 +339,19 @@ async fn run_weixin_connect_with_store(
 
     let client = WeixinClient::new(&config.base_url, &config.token, &config.route_tag)?;
     let mut state = store.load()?;
+    // 微信里的加加：模式、命令、审批在消息进直连流程前处理；加加的回复由后台任务转发。
+    let bridge = Arc::new(jiajia_bridge::JiajiaBridge::new(
+        jiajia,
+        client.clone(),
+        store.sibling_path("jiajia"),
+        jiajia_bridge::owner_peer(&config.linked_user_id, &config.allow_from),
+        codex_path.clone(),
+        config.bridge_settings(),
+        push_log,
+    )
+    .with_focus(Arc::new(jiajia_bridge::LiveSessions), &config.work_dir, &config.project_id, outbound.clone()));
+    bridge.seed_tokens(&state.context_tokens);
+    let _forwarder = AbortOnDrop(tokio::spawn(Arc::clone(&bridge).run_forwarder(Arc::clone(&stop))));
     let mut app_config = AppServerConfig {
         executable: config.codex_path.clone(),
         work_dir,
@@ -333,6 +454,22 @@ async fn run_weixin_connect_with_store(
                 .context_tokens
                 .insert(message.from_user_id.clone(), message.context_token.clone());
             codex_path.apply_defaults(&mut config);
+            let routed = tokio::select! {
+                routed = bridge.handle_inbound(&message, &text) => routed,
+                _ = wait_for_stop(&stop) => break,
+            };
+            if routed == jiajia_bridge::Inbound::Handled {
+                state.mark_processed(&message_key);
+                update_status(&status, &config, |current| {
+                    current.state = "running".to_string();
+                    current.message = outbound.status_message("最近一条微信消息已处理。");
+                    current.last_peer_id = message.from_user_id.clone();
+                    current.last_message_at_ms = now_ms();
+                    current.processed_messages = current.processed_messages.saturating_add(1);
+                });
+                store.save(&state)?;
+                continue;
+            }
             app_config.model.clone_from(&config.model);
             app_config
                 .reasoning_effort
@@ -396,11 +533,22 @@ async fn run_weixin_connect_with_store(
                                 &message.context_token,
                             )
                             .await;
+                        let sanitized_reason = sanitize_failure_reason(&error.to_string());
                         update_status(&status, &config, |current| {
+                            let failed_at = now_ms();
                             current.state = "running".to_string();
                             current.message = format!("处理微信消息失败，等待下一条消息重试：{error}");
                             current.last_peer_id = message.from_user_id.clone();
-                            current.last_message_at_ms = now_ms();
+                            current.last_message_at_ms = failed_at;
+                            current.record_failure(
+                                message.from_user_id.clone(),
+                                failed_at,
+                                if sanitized_reason.is_empty() {
+                                    "处理失败".to_string()
+                                } else {
+                                    sanitized_reason.clone()
+                                },
+                            );
                         });
                     }
                 }
@@ -801,10 +949,8 @@ fn compact_work_dir(work_dir: &std::path::Path) -> String {
     path.into_owned()
 }
 
-/// 微信端收到的失败回复要带上原因：过去只有一句「处理失败」，用户必须回到电脑上
-/// 打开管理器才知道是 CLI 路径、登录态还是上游错误（#2349）。
-/// 只取首行、隐去用户目录并截断，避免把长堆栈或本机路径整段发到聊天里。
-fn weixin_failure_reply(error: &str) -> String {
+/// 提取脱敏后的单行失败原因：隐去用户家目录并截断，不包含聊天正文或长堆栈（#2349、#3278）。
+fn sanitize_failure_reason(error: &str) -> String {
     const MAX_REASON_CHARS: usize = 160;
     let mut reason = error
         .lines()
@@ -823,6 +969,14 @@ fn weixin_failure_reply(error: &str) -> String {
     if reason.chars().count() > MAX_REASON_CHARS {
         reason = reason.chars().take(MAX_REASON_CHARS).collect::<String>() + "…";
     }
+    reason
+}
+
+/// 微信端收到的失败回复要带上原因：过去只有一句「处理失败」，用户必须回到电脑上
+/// 打开管理器才知道是 CLI 路径、登录态还是上游错误（#2349）。
+/// 只取首行、隐去用户目录并截断，避免把长堆栈或本机路径整段发到聊天里。
+fn weixin_failure_reply(error: &str) -> String {
+    let reason = sanitize_failure_reason(error);
     if reason.is_empty() {
         "Codex 处理失败，请在 Codex++ 管理器中查看连接状态。".to_string()
     } else {
@@ -891,6 +1045,10 @@ fn default_weixin_base_url() -> String {
 
 fn default_sandbox() -> String {
     "read-only".to_string()
+}
+
+fn default_mode() -> String {
+    "jiajia".to_string()
 }
 
 fn update_status(
@@ -1048,6 +1206,8 @@ mod tests {
             project_id: "project-2".into(),
             work_dir: "next-workspace".into(),
             sandbox: "workspace-write".into(),
+            default_mode: "direct".into(),
+            push_to_weixin: true,
         });
         assert!(config.model.is_empty());
         runtime.apply_defaults(&mut config);
@@ -1056,6 +1216,8 @@ mod tests {
         assert_eq!(config.project_id, "project-2");
         assert_eq!(config.work_dir, "next-workspace");
         assert_eq!(config.sandbox, "workspace-write");
+        assert_eq!(config.default_mode, "direct");
+        assert!(config.push_to_weixin);
         let mut state = ConnectState::default();
         state.thread_ids.insert("peer".into(), "original".into());
         assert_eq!(saved_thread_id(&state, "peer").as_deref(), Some("original"));
@@ -1312,6 +1474,9 @@ mod tests {
             project_id: String::new(),
             sandbox: "read-only".to_string(),
             codex_path: String::new(),
+            linked_user_id: String::new(),
+            default_mode: "jiajia".to_string(),
+            push_to_weixin: false,
         };
         let status: SharedWeixinConnectStatus = Arc::new(Mutex::new(Default::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1592,5 +1757,34 @@ mod tests {
         let footer = append_reply_footer("done", &turn, std::path::Path::new("/tmp/work"));
         assert!(footer.contains("Codex · ctx --"));
         assert!(footer.ends_with("/tmp/work"));
+    }
+
+    #[test]
+    fn failure_records_survive_subsequent_success_and_stay_bounded() {
+        let mut status = WeixinConnectStatus::default();
+        status.record_failure(
+            "peer-a".to_string(),
+            1_700_000_000_000,
+            sanitize_failure_reason("app-server 启动超时\nstack trace line 2"),
+        );
+        // 后续另一条消息处理成功覆盖了 status.message，失败计数与记录必须保留（#3278）。
+        status.processed_messages += 1;
+        status.message = "最近一条微信消息已处理。".to_string();
+        assert_eq!(status.processed_messages, 1);
+        assert_eq!(status.failed_messages, 1);
+        assert_eq!(status.recent_failures.len(), 1);
+        assert_eq!(status.recent_failures[0].peer_id, "peer-a");
+        assert_eq!(status.recent_failures[0].reason, "app-server 启动超时");
+
+        // 超过上限时仅保留最新 MAX_RECENT_FAILURES 条，但累计失败计数准确。
+        for index in 0..(MAX_RECENT_FAILURES + 5) {
+            status.record_failure(format!("peer-{index}"), 1_700_000_000_001 + index as u64, "err".to_string());
+        }
+        assert_eq!(status.failed_messages as usize, MAX_RECENT_FAILURES + 6);
+        assert_eq!(status.recent_failures.len(), MAX_RECENT_FAILURES);
+        assert_eq!(
+            status.recent_failures[0].peer_id,
+            format!("peer-{}", MAX_RECENT_FAILURES + 4)
+        );
     }
 }

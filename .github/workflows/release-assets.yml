@@ -36,6 +36,8 @@ env:
 
 permissions:
   contents: write
+  # 发布后触发官网重新部署（gh workflow run pages.yml）。
+  actions: write
 
 # 同一个 tag 的两轮不要并发上传附件。
 concurrency:
@@ -97,9 +99,22 @@ jobs:
           esac
 
   windows-installer:
+    name: Windows installer (${{ matrix.windows_arch }})
     needs: prepare
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
+    # arm64 不参与发布门槛（同 Linux .deb）：失败只少 arm64 附件，x64 / macOS 照常发布，事后补跑。
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            windows_arch: x64
+            optional: false
+          - runner: windows-11-arm
+            windows_arch: arm64
+            optional: true
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
@@ -155,6 +170,14 @@ jobs:
         working-directory: apps/codex-plus-manager
         run: npm run vite:build
 
+      # 和 pr-build.yml 一样：缓存恢复出的 sherpa-onnx 预编译目录可能缺静态库（11-22 起链接时报找不到
+      # sherpa-onnx-c-api），缺了就挪走让构建脚本重新下载，并清掉这个包的 build-script 输出。
+      - name: Check sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --release --package sherpa-onnx-sys
+
       - name: Build application
         run: cargo build --release
 
@@ -170,7 +193,7 @@ jobs:
         run: |
           $version = ($env:RELEASE_TAG).TrimStart("v", "V")
           New-Item -ItemType Directory -Force dist/windows | Out-Null
-          Compress-Archive -Path dist/windows/app/* -DestinationPath "dist/windows/CodexPlusPlus-$version-windows-x64.zip" -Force
+          Compress-Archive -Path dist/windows/app/* -DestinationPath "dist/windows/CodexPlusPlus-$version-windows-${{ matrix.windows_arch }}.zip" -Force
 
       - name: Build Windows installer
         shell: pwsh
@@ -193,7 +216,7 @@ jobs:
           try {
             # 版本资源只收 X.X.X.X：去掉预发布后缀；手动在分支上跑（版本是分支名）时用 0.0.0.0。
             $viVersion = if ($version -match '^(\d+)\.(\d+)\.(\d+)') { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" } else { "0.0.0.0" }
-            & $makensis "/INPUTCHARSET" "UTF8" "/DVERSION=$version" "/DVI_VERSION=$viVersion" CodexPlusPlus.nsi
+            & $makensis "/INPUTCHARSET" "UTF8" "/DVERSION=$version" "/DVI_VERSION=$viVersion" "/DARCH=${{ matrix.windows_arch }}" CodexPlusPlus.nsi
             if ($LASTEXITCODE -ne 0) { throw "NSIS 打包失败，退出码 $LASTEXITCODE" }
           } finally {
             Pop-Location
@@ -250,6 +273,14 @@ jobs:
       - name: Build frontend
         working-directory: apps/codex-plus-manager
         run: npm run vite:build
+
+      # 和 pr-build.yml 一样：缓存恢复出的 sherpa-onnx 预编译目录可能缺静态库（11-22 起链接时报找不到
+      # sherpa-onnx-c-api），缺了就挪走让构建脚本重新下载，并清掉这个包的 build-script 输出。
+      - name: Check sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --release --package sherpa-onnx-sys --target ${{ matrix.target }}
 
       - name: Build ${{ matrix.target }}
         run: cargo build --release --target ${{ matrix.target }}
@@ -422,8 +453,16 @@ jobs:
   linux-deb:
     needs: prepare
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
-    name: Linux DEB (Ubuntu 24.04, amd64)
-    runs-on: ubuntu-24.04
+    name: Linux DEB (Ubuntu 24.04, ${{ matrix.deb_arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deb_arch: amd64
+            runner: ubuntu-24.04
+          - deb_arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
@@ -441,10 +480,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux
+          key: linux-${{ matrix.deb_arch }}
           save-if: false
 
-      # 与 pr-build.yml 相同：默认 Azure 镜像不通时限时失败并换官方源重试。
+      # 与 pr-build.yml 相同：默认 Azure 镜像不通时限时失败并换官方源重试（arm64 使用 ports.ubuntu.com）。
       - name: Install Linux build dependencies
         timeout-minutes: 20
         run: |
@@ -454,21 +493,31 @@ jobs:
             libayatana-appindicator3-dev libjavascriptcoregtk-4.1-dev \
             libwebkit2gtk-4.1-dev libsoup-3.0-dev libz3-dev"
           apt="sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15"
+          arch="$(dpkg --print-architecture)"
+          if [ "$arch" = "arm64" ]; then
+            azure_host="azure.ports.ubuntu.com"
+            azure_url="http://azure.ports.ubuntu.com/ubuntu-ports"
+            official_url="http://ports.ubuntu.com/ubuntu-ports"
+          else
+            azure_host="azure.archive.ubuntu.com"
+            azure_url="http://azure.archive.ubuntu.com/ubuntu"
+            official_url="http://archive.ubuntu.com/ubuntu"
+          fi
           try_install() {
             timeout 480 bash -c "$apt update -qq && $apt install -y --no-install-recommends $pkgs"
           }
           # 新版 runner 的源写成 mirror+file:/etc/apt/apt-mirrors.txt（里面是 azure 镜像），旧版直接写 azure 地址，两种都换。
           use_official_mirror() {
-            echo "::warning::默认 Ubuntu 镜像不可用，改用 archive.ubuntu.com"
+            echo "::warning::默认 Ubuntu 镜像不可用，改用 ${official_url}"
             for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
               if [ -f "$f" ]; then
-                sudo sed -i -e 's#mirror+file:/etc/apt/apt-mirrors.txt#http://archive.ubuntu.com/ubuntu#g' \
-                  -e 's#http://azure.archive.ubuntu.com/ubuntu#http://archive.ubuntu.com/ubuntu#g' "$f"
+                sudo sed -i -e "s#mirror+file:/etc/apt/apt-mirrors.txt#${official_url}#g" \
+                  -e "s#${azure_url}#${official_url}#g" "$f"
               fi
             done
           }
           # 域名都解析不了时 apt 要白等好几分钟才放弃（2026-11-11 实测），先探一下，不通直接换。
-          if ! getent hosts azure.archive.ubuntu.com >/dev/null; then
+          if ! getent hosts "$azure_host" >/dev/null; then
             use_official_mirror
           fi
           if ! try_install; then
@@ -494,6 +543,7 @@ jobs:
           root=target/sherpa-onnx-prebuilt
           [ -d "$root" ] || { echo "没有预编译缓存，构建时会下载"; exit 0; }
           ls -la "$root"
+          cleaned=0
           for extracted in "$root"/*/; do
             extracted="${extracted%/}"
             [ -d "$extracted" ] || continue
@@ -503,8 +553,12 @@ jobs:
               echo "缺 libsherpa-onnx-c-api.a，清掉 $extracted 和对应压缩包，构建时重新下载"
               rm -r -- "$extracted"
               rm -f -- "$extracted.tar.bz2"
+              cleaned=1
             fi
           done
+          if [ "$cleaned" -eq 1 ]; then
+            cargo clean --release --package sherpa-onnx-sys
+          fi
 
       - name: Build application
         run: cargo build --release -p codex-plus-manager
@@ -523,23 +577,208 @@ jobs:
           deb_file="$(find dist/linux -maxdepth 1 -name "*.deb" -print -quit)"
           test -n "$deb_file"
           version="${RELEASE_TAG#[vV]}"
+          deb_arch="${{ matrix.deb_arch }}"
           test "$(dpkg-deb -f "$deb_file" Package)" = "codex-plus-plus"
           test "$(dpkg-deb -f "$deb_file" Version)" = "$version"
+          test "$(dpkg-deb -f "$deb_file" Architecture)" = "$deb_arch"
           dpkg-deb -c "$deb_file" | grep -F "./usr/bin/codex-plus-plus"
           sudo apt-get install -y "./$deb_file"
           test -x /usr/bin/codex-plus-plus
           dpkg -V codex-plus-plus
           ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
           ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
-          # 统一成 CodexPlusPlus-<版本>-linux-amd64.deb：SHA256SUMS 按 CodexPlusPlus-* 收录，应用内更新按 .deb + amd64 识别。
+          # 统一成 CodexPlusPlus-<版本>-linux-<架构>.deb：SHA256SUMS 按 CodexPlusPlus-* 收录，应用内更新按 .deb + 架构识别。
           mkdir -p dist/release
-          cp "$deb_file" "dist/release/CodexPlusPlus-${version}-linux-amd64.deb"
+          cp "$deb_file" "dist/release/CodexPlusPlus-${version}-linux-${deb_arch}.deb"
 
       - name: Upload Linux DEB
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$RELEASE_TAG" dist/release/*.deb --clobber --repo "$GITHUB_REPOSITORY"
+
+  # Arch Linux pacman 包（#3344）。和 .deb 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
+  linux-pacman:
+    needs: prepare
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
+    name: Linux pacman (Arch Linux, x86_64)
+    timeout-minutes: 45
+    # makepkg 明确拒绝以 root 运行，步骤因此在官方 Arch 容器里建普通用户；
+    # 依赖安装、构建、打包、校验仍走本地同一个 build-pacman.sh，和本地流程完全一致。
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    env:
+      CARGO_HOME: /home/builder/.cargo
+    steps:
+      - name: Install container prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 滚动镜像里的包需要先同步数据库；git / sudo / gh 供 checkout、run-as-user 与上传使用。
+          pacman -Syu --noconfirm --needed git sudo rust nodejs npm github-cli
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-pacman
+
+      - name: Check sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=target/sherpa-onnx-prebuilt
+          [ -d "$root" ] || { echo "没有预编译缓存，构建时会下载"; exit 0; }
+          for extracted in "$root"/*/; do
+            extracted="${extracted%/}"
+            [ -d "$extracted" ] || continue
+            if [ ! -f "$extracted/lib/libsherpa-onnx-c-api.a" ]; then
+              echo "缺 libsherpa-onnx-c-api.a，清掉 $extracted 和对应压缩包，构建时重新下载"
+              rm -r -- "$extracted"
+              rm -f -- "$extracted.tar.bz2"
+            fi
+          done
+
+      - name: Prepare non-root build user
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd --create-home --shell /bin/bash builder
+          echo 'builder ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/builder
+          chmod 440 /etc/sudoers.d/builder
+          # 脚本里的 install_system_deps 用 sudo pacman，前端、cargo 缓存和产物都归 builder 所有。
+          mkdir -p /home/builder/.cargo
+          chown -R builder:builder /home/builder "$GITHUB_WORKSPACE"
+
+      - name: Build pacman package
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION#[vV]}"
+          # 与本地相同的一条命令：装依赖 → 构建前端 → cargo build → makepkg → 校验。
+          sudo -u builder -H bash -c "cd \"$GITHUB_WORKSPACE\" && bash scripts/installer/linux/build-pacman.sh \"$version\""
+
+      - name: Stage pacman package
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION#[vV]}"
+          pkg_file="$(find dist/linux -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          test -n "$pkg_file"
+          # 统一成 CodexPlusPlus-<版本>-linux-<arch>.pkg.tar.zst：SHA256SUMS 按 CodexPlusPlus-* 收录。
+          mkdir -p dist/release
+          cp "$pkg_file" "dist/release/CodexPlusPlus-${version}-linux-x86_64.pkg.tar.zst"
+          ls -l dist/release
+
+      - name: Install and verify package
+        shell: bash
+        # 真装一次：依赖名写错（例如 Arch 仓库里没有某个包）会在这里直接失败。
+        run: |
+          set -euo pipefail
+          pkg_file="$(find dist/linux -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          test -n "$pkg_file"
+          pacman -U --noconfirm "$pkg_file"
+          test -x /usr/bin/codex-plus-plus
+          test -f /usr/lib/codex-plus-plus/dist/index.html
+          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
+          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+
+      - name: Upload pacman package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/release/*.pkg.tar.zst --clobber --repo "$GITHUB_REPOSITORY"
+
+  # Fedora / RHEL .rpm 包（#3147）。与 .deb / pacman 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
+  linux-rpm:
+    needs: prepare
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
+    name: Linux RPM (Fedora, x86_64)
+    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:41
+    steps:
+      - name: Install container prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          dnf install -y git curl nodejs npm gh \
+            gcc gcc-c++ make pkgconf-pkg-config rpm-build desktop-file-utils \
+            openssl-devel sqlite-devel dbus-devel glib2-devel gtk3-devel \
+            webkit2gtk4.1-devel libsoup3-devel alsa-lib-devel libayatana-appindicator-gtk3-devel
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-rpm-fedora41
+
+      - name: Check sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=target/sherpa-onnx-prebuilt
+          [ -d "$root" ] || { echo "没有预编译缓存，构建时会下载"; exit 0; }
+          for extracted in "$root"/*/; do
+            extracted="${extracted%/}"
+            [ -d "$extracted" ] || continue
+            if [ ! -f "$extracted/lib/libsherpa-onnx-c-api.a" ]; then
+              rm -r -- "$extracted"
+              rm -f -- "$extracted.tar.bz2"
+            fi
+          done
+
+      - name: Build frontend and RPM
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION#[vV]}"
+          bash scripts/installer/linux/build-rpm.sh --frontend-only "$version"
+          bash scripts/installer/linux/build-rpm.sh --rust-only "$version"
+          bash scripts/installer/linux/build-rpm.sh --package-only "$version"
+
+      - name: Verify and stage RPM
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION#[vV]}"
+          rpm_file="$(find dist/linux -maxdepth 1 -name '*.rpm' -print -quit)"
+          test -n "$rpm_file"
+          rpm -qpi "$rpm_file"
+          rpm -qpl "$rpm_file" | grep -F "/usr/bin/codex-plus-plus"
+          dnf install -y "$rpm_file"
+          test -x /usr/bin/codex-plus-plus
+          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
+          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+          mkdir -p dist/release
+          cp "$rpm_file" "dist/release/CodexPlusPlus-${version}-linux-x86_64.rpm"
+
+      - name: Upload Linux RPM
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/release/*.rpm --clobber --repo "$GITHUB_REPOSITORY"
 
   latest-json:
     name: Upload checksums, latest.json and publish
@@ -552,8 +791,10 @@ jobs:
       - windows-installer
       - macos-build
       - macos-dmg
-      # Linux 只等它跑完、不卡发布：它失败时 Windows / macOS 照常发布，事后用 platform=linux 补跑。
+      # Linux 包只等它们跑完、不卡发布：失败时 Windows / macOS 照常发布，事后用 platform=linux 补跑。
       - linux-deb
+      - linux-pacman
+      - linux-rpm
     steps:
       - name: Upload SHA256SUMS.txt
         env:
@@ -595,9 +836,13 @@ jobs:
             }
           }
           const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
+          // arm64 附件排在最后：2.9.0 之前的客户端不分架构，取第一个 setup.exe；
+          // 按字母序 arm64 会排在 x64 前面，x64 机器会拿到 arm64 安装包（安装包的架构检查会直接中止），自动更新就失败了。
+          const isArm64 = (name) => /-arm64[-.]/i.test(name);
           const assets = (release.assets || [])
             .map((asset) => asset.name)
             .filter((name) => name !== "latest.json")
+            .sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)))
             .map((name) => ({ name, url: `${baseUrl}/${encodeURIComponent(name)}` }));
           const payload = {
             version: `v${version}`,
@@ -639,3 +884,12 @@ jobs:
             echo "::notice::已有更新的 v$newest，$TAG 发布但不标 Latest"
           fi
           gh release edit "$TAG" --draft=false --latest="$latest" --verify-tag --repo "$REPO"
+
+      - name: Refresh site
+        # 官网只列已发布的版本，发布后重跑一次官网部署把新版本放上去。
+        # GITHUB_TOKEN 做的发布不会触发其他工作流，workflow_dispatch 是例外。
+        if: needs.prepare.outputs.is_draft == 'true' && (github.event_name == 'push' || inputs.publish) && needs.windows-installer.result == 'success' && needs.macos-dmg.result == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: gh workflow run pages.yml --ref main --repo "$REPO"

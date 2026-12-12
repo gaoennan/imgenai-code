@@ -167,6 +167,42 @@ test("一键接入写的绑定和在选择器里点 imgenai 下的模型一样�
   assert.ok("error" in imgenaiCodexBinding(null));
 });
 
+test("老用户已手动添加 api.imgenai.net 供应商时，上手指引也能识别并一键接入", () => {
+  const legacy = payload();
+  legacy.pool = [
+    legacy.pool[0],
+    {
+      id: "custom-imgenai",
+      name: "手动 imgenai",
+      baseUrl: "https://api.imgenai.net/v1/",
+      protocol: "responses",
+      official: false,
+      models: ["gpt-6.2-sol", "gpt-6.3-astra"],
+      keyCount: 1,
+      source: "custom",
+    },
+  ];
+  legacy.agents[0].enabled = false;
+  legacy.gateway.bindings.codex = { ...blankBinding(), enabled: false, model: "" };
+
+  const progress = guideProgress(facts({ payload: legacy }));
+  assert.equal(progress.done.subscribe, true);
+  assert.equal(progress.current, "connect");
+
+  const plan = imgenaiCodexBinding(legacy);
+  assert.ok("binding" in plan);
+  assert.equal(plan.binding.model, "custom-imgenai/gpt-6.2-sol");
+
+  // 停用、无密钥或纯 Gemini 协议的手动条目不误判为可用 Codex 供应商。
+  const unusable = payload();
+  unusable.pool = [
+    { ...legacy.pool[1], enabled: false },
+    { ...legacy.pool[1], id: "no-key", keyCount: 0 },
+    { ...legacy.pool[1], id: "gem-only", protocol: "gemini" },
+  ];
+  assert.equal(guideProgress(facts({ payload: unusable })).current, "subscribe");
+});
+
 test("欢迎卡每次打开都弹，只有勾了「以后不再弹出」才不弹", async () => {
   const { readFileSync } = await import("node:fs");
   const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");

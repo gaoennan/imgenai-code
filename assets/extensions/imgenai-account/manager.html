@@ -480,7 +480,18 @@
     render();
     renderAccounts();
     show("account-view");
-    await Promise.all([renderKeys(), renderAntigravity()]);
+    // 已登录且有有效 GPT 订阅，但本地拓展还没写入密钥时（例如先登录客户端，后在微信/网页开通订阅），刷新时自动补同步一次。
+    const hasGptSub = !!state.sub?.active && (
+      (Number(state.sub?.daily_cap_usd) || 0) > 0
+      || (Number(state.sub?.pack_remaining_usd) || 0) > 0
+      || (Number(state.sub?.reset_cards) || 0) > 0
+      || !state.sub?.gemini_eligible
+    );
+    if (hasGptSub && !(await currentKey())) {
+      await Promise.all([syncKey({ quiet: true }), renderAntigravity()]);
+    } else {
+      await Promise.all([renderKeys(), renderAntigravity()]);
+    }
   }
 
   function planUpgradeOf(sub, key) {

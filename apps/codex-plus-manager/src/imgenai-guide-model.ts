@@ -72,9 +72,33 @@ export type GuideProgress = {
   count: number;
 };
 
-/** 供应商池里由 imgenai 账户写进来的那一家：登录且拿到密钥（有订阅）后才有。 */
+const IMGENAI_API_HOST = "api.imgenai.net";
+
+function isImgenaiUrl(baseUrl: string | undefined): boolean {
+  const raw = (baseUrl ?? "").trim();
+  if (!raw) return false;
+  try {
+    return new URL(raw).hostname.toLowerCase() === IMGENAI_API_HOST;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 供应商池里的 imgenai 条目：优先取由 imgenai 账户写进来的托管条目（登录且拿到密钥后才有）；
+ * 老用户若已手动或导入过同地址 api.imgenai.net 的 Codex 供应商（Rust 侧按同 URL 去重不会再建托管条目），
+ * 且该条目未停用、带密钥并有可用聊天模型，也一并识别，避免老用户卡在上手指引。
+ */
 export function imgenaiEntry(payload: GatewayPayload | null): GatewayPoolEntry | undefined {
-  return payload?.pool.find((entry) => entry.source === IMGENAI_POOL_SOURCE);
+  if (!payload) return undefined;
+  return payload.pool.find((entry) => entry.source === IMGENAI_POOL_SOURCE)
+    ?? payload.pool.find((entry) =>
+      entry.enabled !== false
+      && entry.keyCount > 0
+      && (entry.protocol === "responses" || entry.protocol === "chatCompletions")
+      && isImgenaiUrl(entry.baseUrl)
+      && Boolean(recommendedModel(entry))
+    );
 }
 
 function chatModel(entry: GatewayPoolEntry, model: string): boolean {

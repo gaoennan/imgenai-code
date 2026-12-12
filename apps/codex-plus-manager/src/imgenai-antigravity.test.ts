@@ -5,14 +5,13 @@ import test from "node:test";
 
 const read = (relative: string) => fs.readFileSync(path.join(import.meta.dirname, relative), "utf8");
 
-test("侧栏紧挨本地服务放置 Antigravity 接入入口并挂载专属页面", () => {
+test("侧栏 Agent 分组放置 Antigravity 入口（带快捷启动键）并挂载专属页面", () => {
   const sidebar = read("AppSidebar.tsx");
   const app = read("App.tsx");
-  assert.match(
-    sidebar,
-    /key: "localService"[\s\S]*?\n\s*\{ key: "antigravity", route: "antigravity", label: .*?"Antigravity 接入", icon: Plug, match: \["antigravity"\] \},/,
-  );
+  assert.doesNotMatch(sidebar, /\{ key: "antigravity", route: "antigravity"/);
+  assert.match(sidebar, /data-tour="agents"[\s\S]*?data-agent-row="antigravity"[\s\S]*?className="cx-side-run"/);
   assert.match(app, /\{route === "antigravity" \? \(\s*<ImgenaiAntigravityPage/);
+  assert.match(app, /antigravityRun=\{antigravityRun\}/);
 });
 
 test("Antigravity 接入页调用内置账户后台的探测与启动方法且不泄露明文密钥", () => {

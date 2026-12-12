@@ -341,6 +341,8 @@ pub fn run() {
             // imgenai 分发版：上次退出时 Codex 切成了直连 imgenai 的话，先改回网关，
             // 再走下面的网关接入、自动接管、启动 Codex。
             imgenai::switch_codex_back_on_startup();
+            // imgenai 分发版：主窗口创建前默认隐藏 Claude Code / Claude Desktop（暂不支持 Claude 线路）。
+            imgenai::hide_claude_agents_once();
             let url = if show_update {
                 "/index.html?showUpdate=1"
             } else {

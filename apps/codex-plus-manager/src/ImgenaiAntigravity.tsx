@@ -14,12 +14,90 @@ import "./ImgenaiAntigravity.css";
 
 const L = (zh: string, en: string) => (getLanguage() === "en" ? en : zh);
 
-export const antigravityLabel = () => L("Antigravity 接入", "Antigravity");
+export const antigravityLabel = () => L("Antigravity", "Antigravity");
 export const antigravitySubtitle = () =>
   L(
     "按 Google 官方企业网关模式启动 Antigravity 桌面版、VS Code（Antigravity 插件）或命令行 agy，不用登录 Google 账号，直接使用 Gemini 4 全系模型",
     "Launch Antigravity Desktop, VS Code (Antigravity extension), or agy CLI via the official enterprise gateway mode using your imgenai Gemini key",
   );
+
+export type AntigravitySidebarRun = {
+  hasGeminiKey: boolean;
+  running: boolean;
+  busy: boolean;
+  canLaunch: boolean;
+  hint: string;
+  onStart: () => void;
+};
+
+/** 侧栏 Agent 区 Antigravity 行的轻量状态与快捷启动（仅在初始化与切页时刷新，不增加后台轮询）。 */
+export function useAntigravitySidebarRun(
+  notify: (title: string, message: string, status?: Parameters<Notify>[2]) => void | Promise<void>,
+  route: string,
+): AntigravitySidebarRun {
+  const [status, setStatus] = useState<AntigravityStatusResult | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      const result = await callAccount<AntigravityStatusResult>("antigravityStatus");
+      setStatus(result);
+    } catch {
+      setStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (route === "home" || route === "antigravity" || route === "extension") {
+      void refresh();
+    }
+  }, [route, refresh]);
+
+  const env = status?.env ?? {};
+  const loggedIn = status?.ok === true && status.loggedIn === true;
+  const hasGeminiKey = loggedIn && status?.hasGeminiKey === true;
+  const desktopInstalled = Boolean(env.desktopInstalled);
+  const desktopSupported = Boolean(env.desktopVersionSupported);
+  const running = Boolean(env.desktopRunning);
+  const canLaunch = hasGeminiKey && desktopInstalled && desktopSupported;
+
+  const hint = !loggedIn
+    ? L("请先登录 imgenai 账号", "Sign in to imgenai first")
+    : !hasGeminiKey
+      ? L("当前账号未开通 Gemini 4 套餐", "Gemini 4 plan not active")
+      : !desktopInstalled
+        ? L("未检测到 Antigravity 桌面版，点此查看接入指引", "Antigravity Desktop not found — open setup")
+        : !desktopSupported
+          ? L("Antigravity 桌面版版本过低，请更新至 2.15.0+", "Update Antigravity Desktop to 2.15.0+")
+          : running
+            ? L("以独立窗口启动 Antigravity（imgenai 网关）", "Launch Antigravity in isolated window (imgenai gateway)")
+            : L("启动 Antigravity（imgenai 网关）", "Launch Antigravity (imgenai gateway)");
+
+  const onStart = useCallback(() => {
+    if (busy || !canLaunch) return;
+    setBusy(true);
+    void (async () => {
+      try {
+        const result = await callAccount<LaunchResult>("launchAntigravity", {
+          mode: "desktop",
+          isolated: running,
+        });
+        if (result?.ok) {
+          void notify("Antigravity", result.message || L("已启动", "Launched"), "ok");
+        } else {
+          void notify("Antigravity", result?.message || L("启动失败", "Failed to launch"), "failed");
+        }
+      } catch (error) {
+        void notify("Antigravity", String((error as Error)?.message || error), "failed");
+      } finally {
+        setBusy(false);
+        void refresh();
+      }
+    })();
+  }, [busy, canLaunch, running, notify, refresh]);
+
+  return { hasGeminiKey, running, busy, canLaunch, hint, onStart };
+}
 
 type AntigravityEnv = {
   desktopInstalled?: boolean;

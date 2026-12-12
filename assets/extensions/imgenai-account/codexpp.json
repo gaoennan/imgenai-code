@@ -34,6 +34,7 @@
       "fast": true,
       "models": [
         "gpt-6.2-sol",
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.1-sol",
         "gpt-6-astra",
@@ -47,6 +48,7 @@
       ],
       "discoverModels": true,
       "prices": {
+        "gpt-6.3-astra": { "input": 14, "cachedInput": 0.7, "output": 70 },
         "gpt-6.2-astra": { "input": 14, "cachedInput": 0.7, "output": 70 },
         "gpt-6.2-sol": { "input": 3.5, "cachedInput": 0.175, "output": 17.5 },
         "gpt-6-astra": { "input": 17.5, "cachedInput": 1.75, "output": 87.5 },

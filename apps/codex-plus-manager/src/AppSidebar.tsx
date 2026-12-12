@@ -55,6 +55,7 @@ import { useSideIndicator } from "./side-indicator";
 import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { guideLabel } from "./ImgenaiGuide";
 import { siteMessagesLabel } from "./ImgenaiSiteMessages";
+import type { AntigravitySidebarRun } from "./ImgenaiAntigravity";
 import {
   customizeRoutes,
   globalNavigationRoutes,
@@ -152,6 +153,7 @@ export function AppSidebar({
   onOpenUpdate,
   codexRun,
   claudeRun,
+  antigravityRun,
   extensionPages = [],
   activeExtensionKey = null,
   onOpenExtensionPage,
@@ -172,6 +174,8 @@ export function AppSidebar({
   /** Claude 行同样有播放 / 停止：Claude Desktop 本地模式可以在这里启动、停止本地服务。
       unavailableReason 非空（没装 Claude、Claude 正开着、缺 Node.js）时置灰，悬停显示原因。 */
   claudeRun: { running: boolean; busy: boolean; unavailableReason: string | null; onStart: () => void; onStop: () => void };
+  /** imgenai：Antigravity 行的状态与快捷启动按钮。 */
+  antigravityRun?: AntigravitySidebarRun;
   tools: ToolEntry[];
   activeTool: ToolId;
   route: Route;
@@ -309,7 +313,6 @@ export function AppSidebar({
     { key: "usage", route: "gatewayUsage", label: t("用量"), icon: BarChart3, match: ["gatewayUsage", "requestLog"] },
     // 本地服务（原「聚合网关」一整组）只占一个入口，页内两个页签（服务与接入、路由）。
     { key: "localService", route: "gateway", label: t("本地服务"), icon: Waypoints, match: ["gatewaySettings", ...localServiceRoutes] },
-    { key: "antigravity", route: "antigravity", label: getLanguage() === "en" ? "Antigravity" : "Antigravity 接入", icon: Plug, match: ["antigravity"] },
   ];
   // 本地服务只占第一组里一个入口；声明在 gateway 分组的拓展页面并进其余拓展页面那一节。
   // `gateway` 是已发布的清单分组名，照旧认。
@@ -514,6 +517,44 @@ export function AppSidebar({
               </Fragment>
             );
           })}
+          {/* imgenai：Antigravity 放在左下角 Agent 分组紧挨 Codex，带状态点与快捷启动键。 */}
+          <div className="cx-side-agent has-run" data-agent-row="antigravity">
+            <button
+              aria-current={route === "antigravity" ? "page" : undefined}
+              className={`cx-side-item ${route === "antigravity" ? "active" : ""}`.trim()}
+              data-nav="antigravity"
+              onClick={() => onNavigate("antigravity")}
+              title={antigravityRun?.hint ?? "Antigravity"}
+              type="button"
+            >
+              <svg aria-hidden="true" className="cx-side-icon" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" viewBox="0 0 24 24">
+                <path d="M4.5 19.5 12 4.5l7.5 15" />
+                <path d="M7.5 15c2.8-1.9 6.2-1.9 9 0" />
+              </svg>
+              <span className="cx-side-label">Antigravity</span>
+              {!gatewayInUse ? null : (
+                <i
+                  aria-hidden="true"
+                  className="side-dot"
+                  data-tone={antigravityRun?.hasGeminiKey ? "ok" : "off"}
+                />
+              )}
+            </button>
+            <button
+              aria-label={antigravityRun?.canLaunch ? (getLanguage() === "en" ? "Launch Antigravity" : "启动 Antigravity") : "Antigravity"}
+              className="cx-side-run"
+              data-running={Boolean(antigravityRun?.running)}
+              disabled={Boolean(antigravityRun?.busy)}
+              onClick={() => {
+                if (antigravityRun?.canLaunch) antigravityRun.onStart();
+                else onNavigate("antigravity");
+              }}
+              title={antigravityRun?.busy ? t("处理中…") : (antigravityRun?.hint ?? "Antigravity")}
+              type="button"
+            >
+              {antigravityRun?.busy ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Play aria-hidden="true" />}
+            </button>
+          </div>
         </div>
 
         {extensionItems.length ? (

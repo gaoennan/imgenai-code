@@ -95,7 +95,7 @@ export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: 
   { id: "hub", get label() { return t("本地服务总览"); }, icon: LayoutDashboard },
   { id: "gatewayProviders", get label() { return t("共享供应商"); }, icon: Server },
   { id: "gateway", get label() { return t("服务与接入"); }, icon: Plug },
-  { id: "antigravity", get label() { return getLanguage() === "en" ? "Antigravity" : "Antigravity 接入"; }, icon: Plug },
+  { id: "antigravity", get label() { return "Antigravity"; }, icon: Plug },
   { id: "gatewayRouting", get label() { return t("路由"); }, icon: Split },
   { id: "gatewayUsage", get label() { return t("用量"); }, icon: BarChart3 },
   { id: "gatewaySettings", get label() { return t("设置"); }, icon: SlidersHorizontal },

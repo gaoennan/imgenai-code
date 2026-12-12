@@ -170,25 +170,25 @@ const POST_FILE_RULES = {
       to: '"从 imgenai 下载站下载安装包更新": "Updates are downloaded from the imgenai mirror, with GitHub Releases as a fallback",',
     },
   ],
-  // macOS 菜单栏托盘图标：原版按「偏橙程度」从橙色 logo 抠出模板图；imgenai 图标是紫色，照原算法会整张透明、托盘里看不见。
-  // 改按「偏紫程度」（B - G）：紫色六边形保留，白色圆点与浅色底板抠空（取值见 brand/make-icons.py 生成的图标）。
+  // macOS 菜单栏托盘图标：原版按「偏橙程度」（R - B）从橙色 logo 抠出模板图；imgenai 正式图标是蓝靛青渐变丝带（#4F46E5 → #3B82F6 → #0EA5E9）。
+  // 改按「偏蓝程度」（B - R）：蓝靛青丝带保留（B - R >= 150），浅色底板与镂空中心抠空（B - R <= 15）。
   "apps/codex-plus-manager/src-tauri/src/lib.rs": [
     {
-      name: "托盘模板：按偏紫程度取 alpha",
+      name: "托盘模板：按偏蓝程度取 alpha",
       from: /let warmth = pixel\[0\]\.saturating_sub\(pixel\[2\]\) as u32;(\s*)let coverage = warmth\.saturating_sub\(40\)\.min\(60\) \* 255 \/ 60;/g,
-      to: "let purple = pixel[2].saturating_sub(pixel[1]) as u32;$1let coverage = purple.saturating_sub(60).min(60) * 255 / 60;",
+      to: "let blue = pixel[2].saturating_sub(pixel[0]) as u32;$1let coverage = blue.saturating_sub(40).min(60) * 255 / 60;",
     },
-    { name: "托盘模板：注释", from: /按「偏橙程度」（R - B）重算 alpha：橙色块保留，/g, to: "按「偏紫程度」（B - G）重算 alpha：紫色六边形保留，" },
-    { name: "托盘模板测试：坐标说明", from: /前方块正面左侧为橙色，前方十字中心为白色。/g, to: "六边形左侧为紫色，中心圆点为白色。" },
+    { name: "托盘模板：注释", from: /按「偏橙程度」（R - B）重算 alpha：橙色块保留，/g, to: "按「偏蓝程度」（B - R）重算 alpha：蓝青丝带保留，" },
+    { name: "托盘模板测试：坐标说明", from: /前方块正面左侧为橙色，前方十字中心为白色。/g, to: "丝带右侧为蓝青色，中心区域为白色镂空。" },
     {
       name: "托盘模板测试：不透明处",
       from: /assert_eq!\(alpha_at\(at\(0\.15\), at\(0\.5\)\), 255, "橙色方块应不透明"\);/g,
-      to: 'assert_eq!(alpha_at(at(0.30), at(0.5)), 255, "紫色六边形应不透明");',
+      to: 'assert_eq!(alpha_at(at(0.80), at(0.5)), 255, "蓝青丝带应不透明");',
     },
     {
       name: "托盘模板测试：抠空处",
       from: /assert_eq!\(alpha_at\(at\(0\.37\), at\(0\.64\)\), 0, "白十字应抠空"\);/g,
-      to: 'assert_eq!(alpha_at(at(0.5), at(0.5)), 0, "中心圆点应抠空");',
+      to: 'assert_eq!(alpha_at(at(0.5), at(0.5)), 0, "中心区域应抠空");',
     },
   ],
   "assets/inject/renderer-inject/40-backend-settings.js": ABOUT_INJECT_RULES,

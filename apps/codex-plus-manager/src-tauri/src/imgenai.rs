@@ -64,6 +64,37 @@ pub fn enable_native_fast_once() {
     log("imgenai.native_fast_default", json!({ "codexAppNativeFastUnlock": true }));
 }
 
+/// 默认隐藏 Claude Code / Claude Desktop 侧栏入口的标记（imgenai 暂不提供 Claude 线路，主打 Codex + Antigravity）。
+const HIDE_CLAUDE_MARKER: &str = "imgenai-hide-claude-v1";
+
+/// 首次启动（含从旧版升级）：在主窗口打开前默认把 Claude Code / Claude Desktop 从侧栏隐藏，
+/// 避免用户误以为平台支持 Claude。仅执行一次，用户若自行去「设置 → 通用 → 显示的 Agent」重新打开不会再覆写。
+pub fn hide_claude_agents_once() {
+    let marker = codex_plus_core::paths::default_app_state_dir().join(HIDE_CLAUDE_MARKER);
+    if marker.exists() {
+        return;
+    }
+    let store = codex_plus_core::settings::SettingsStore::default();
+    let mut hidden = store
+        .load()
+        .map(|s| s.hidden_sidebar_agents)
+        .unwrap_or_default();
+    for agent in ["claude", "claude-desktop"] {
+        if !hidden.iter().any(|existing| existing == agent) {
+            hidden.push(agent.to_string());
+        }
+    }
+    if let Err(error) = store.update(json!({ "hiddenSidebarAgents": hidden })) {
+        log("imgenai.hide_claude_failed", json!({ "message": error.to_string() }));
+        return;
+    }
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&marker, b"claude,claude-desktop\n");
+    log("imgenai.hide_claude_default", json!({ "hiddenSidebarAgents": ["claude", "claude-desktop"] }));
+}
+
 /// 启动时最先调用：退出时切成直连 imgenai 的 Codex 配置改回网关。
 pub fn switch_codex_back_on_startup() {
     let codex_home = codex_plus_core::gateway::apply::ApplyContext::default_paths(0).codex_home;

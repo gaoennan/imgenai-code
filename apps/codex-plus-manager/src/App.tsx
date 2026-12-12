@@ -28,7 +28,7 @@ import { useStableCallbacks } from "./use-stable-callbacks";
 import { isRouteAlias, resolveRouteAlias } from "./route-aliases";
 import { CodexLaunchButton, type CodexLaunchState } from "./CodexLaunchButton";
 import { ImgenaiGuideCard, ImgenaiGuidePanel, readGuideRecord, readNoAutoOpen, writeGuideRecord, type GuideActions } from "./ImgenaiGuide";
-import { ImgenaiAntigravityPage } from "./ImgenaiAntigravity";
+import { ImgenaiAntigravityPage, useAntigravitySidebarRun } from "./ImgenaiAntigravity";
 import { ImgenaiSiteMessages } from "./ImgenaiSiteMessages";
 import { IMGENAI_ACCOUNT_KEY, type GuideRecord } from "./imgenai-guide-model";
 import { AgentConfigDialog, OpenAgentConfig, type ConfigTarget } from "./AgentConfigEditor";
@@ -3795,6 +3795,7 @@ export function App() {
     restart: () => restart(),
     launchPending,
   };
+  const antigravityRun = useAntigravitySidebarRun(showNotice, route);
   const onboardingSetup = guideRecord === null ? (
     <ImgenaiGuideCard cardSlot={setupSlot} env={guideEnv} hidden={guidePanel !== null} onOpen={() => setGuidePanel("guide")} onRecord={recordGuide} />
   ) : null;
@@ -3836,6 +3837,7 @@ export function App() {
         onExitSettings={() => void navigate(safeReturnRoute(lastMainRoute.current, hiddenSidebarAgents))}
         codexRun={codexRun}
         claudeRun={claudeRun}
+        antigravityRun={antigravityRun}
       />
       <CommandPalette commands={paletteCommands} onClose={() => setPaletteOpen(false)} open={paletteOpen} />
       {onboardingSetup}

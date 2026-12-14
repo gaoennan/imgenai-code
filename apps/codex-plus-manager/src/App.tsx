@@ -29,6 +29,9 @@ import { isRouteAlias, resolveRouteAlias } from "./route-aliases";
 import { CodexLaunchButton, type CodexLaunchState } from "./CodexLaunchButton";
 import { ImgenaiGuideCard, ImgenaiGuidePanel, readGuideRecord, readNoAutoOpen, writeGuideRecord, type GuideActions } from "./ImgenaiGuide";
 import { ImgenaiAntigravityPage, useAntigravitySidebarRun } from "./ImgenaiAntigravity";
+import { ImgenaiCodexPage } from "./ImgenaiCodex";
+import { ImgenaiAccountScreen, imgenaiAccountTitle } from "./ImgenaiAccountScreen";
+import { useImgenaiAccountSummary } from "./ImgenaiAccountStore";
 import { ImgenaiSiteMessages } from "./ImgenaiSiteMessages";
 import { IMGENAI_ACCOUNT_KEY, type GuideRecord } from "./imgenai-guide-model";
 import { AgentConfigDialog, OpenAgentConfig, type ConfigTarget } from "./AgentConfigEditor";
@@ -912,13 +915,15 @@ export function App() {
 
   /// 保存拓展配置后热重载，页面侧的 ctx.config 才会读到新值。
   /// merge：拓展自己的面板保存（codexPlusManager.config.set），只覆盖给出的项；设置表单提交整份，照旧整份替换。
-  const setExtensionConfig = async (key: string, values: Record<string, unknown>, options: { silent?: boolean; merge?: boolean } = {}) => {
+  /// skipReload：配置仅用于后端供应商池（如 imgenai-account 的 apiKey），页面侧脚本不读 ctx.config 时跳过 Codex 热重载，避免退出/登录被 90 秒注入超时卡住。
+  const setExtensionConfig = async (key: string, values: Record<string, unknown>, options: { silent?: boolean; merge?: boolean; skipReload?: boolean } = {}) => {
     const result = await run(() => call<SettingsResult>("set_extension_config", { key, values, merge: options.merge === true }));
     if (!result) return false;
     setSettings(result);
     // 自动保存（Agent 桌宠页）成功时不弹提示，失败照常提示。
     showResultNotice(t("本地拓展"), result, { silentSuccess: options.silent === true });
     if (!isSuccessStatus(result.status)) return false;
+    if (options.skipReload) return true;
     // 拓展用 ctx.onConfigUpdate 接住新配置时原地生效，不必整体热重载。
     const live = await call<string>("update_extension_config_live", { key }).catch(() => "reload");
     if (live !== "applied") await reloadUserScripts(options.silent === true);
@@ -3234,6 +3239,11 @@ export function App() {
   // 两个拓展顶替同一页时先声明的生效：后者在本地拓展行上提示「顶替未生效」。
   const pageOverrideConflicts = useMemo(() => managerPageOverrideConflicts(extensionPages), [extensionPages]);
   const openExtensionPage = (key: string) => {
+    // imgenai 账户已升级为原生页面，兼容一切仍按拓展 key 打开的入口。
+    if (key === IMGENAI_ACCOUNT_KEY) {
+      void navigate("account");
+      return;
+    }
     setExtensionPageKey(key);
     void navigate("extension");
   };
@@ -3241,6 +3251,10 @@ export function App() {
   const navigateFromExtension = (target: string): boolean => {
     if (target.startsWith("ext:")) {
       const key = target.slice(4);
+      if (key === IMGENAI_ACCOUNT_KEY) {
+        void navigate("account");
+        return true;
+      }
       if (!extensionPages.some((page) => page.key === key)) return false;
       openExtensionPage(key);
       return true;
@@ -3742,7 +3756,15 @@ export function App() {
       },
     });
   }
-  extensionPages.filter((page) => page.nav).forEach((page) => paletteCommands.push({
+  paletteCommands.push({
+    id: "nav:account",
+    group: t("操作"),
+    label: imgenaiAccountTitle(),
+    keywords: "imgenai account login plan quota key 账户 登录 套餐 额度 续费 密钥",
+    icon: <AppWindow className="h-4 w-4" />,
+    run: () => void navigate("account"),
+  });
+  extensionPages.filter((page) => page.nav && page.key !== IMGENAI_ACCOUNT_KEY).forEach((page) => paletteCommands.push({
     id: `extension:${page.key}`,
     group: t("拓展"),
     label: page.title,
@@ -3784,10 +3806,7 @@ export function App() {
   const guideEnv = { focus: "codex" as const, codexInstalled: overview ? overview.codex_app.status === "found" : null, codexRunning: codexAppRunning };
   const guideActions: GuideActions = {
     notify: actions.showMessage,
-    openAccount: () => {
-      if (extensionPages.some((page) => page.key === IMGENAI_ACCOUNT_KEY)) openExtensionPage(IMGENAI_ACCOUNT_KEY);
-      else void navigate("userScripts");
-    },
+    openAccount: () => void navigate("account"),
     openGateway: () => void navigate("gateway"),
     openCodexSettings: () => void switchTool("codex", "agentSettings"),
     switchToCodexMode: () => {},
@@ -3795,7 +3814,12 @@ export function App() {
     restart: () => restart(),
     launchPending,
   };
-  const antigravityRun = useAntigravitySidebarRun(showNotice, route);
+  const imgenaiAccount = useImgenaiAccountSummary();
+  const imgenaiAccountScript = settings?.user_scripts?.scripts?.find((item) => item.key === IMGENAI_ACCOUNT_KEY);
+  const imgenaiApiKey = typeof imgenaiAccountScript?.package?.config?.apiKey === "string"
+    ? imgenaiAccountScript.package.config.apiKey
+    : "";
+  const antigravityRun = useAntigravitySidebarRun(showNotice, route, imgenaiAccount.revision);
   const onboardingSetup = guideRecord === null ? (
     <ImgenaiGuideCard cardSlot={setupSlot} env={guideEnv} hidden={guidePanel !== null} onOpen={() => setGuidePanel("guide")} onRecord={recordGuide} />
   ) : null;
@@ -3838,6 +3862,8 @@ export function App() {
         codexRun={codexRun}
         claudeRun={claudeRun}
         antigravityRun={antigravityRun}
+        imgenaiAccount={imgenaiAccount}
+        onOpenAccount={() => void navigate("account")}
       />
       <CommandPalette commands={paletteCommands} onClose={() => setPaletteOpen(false)} open={paletteOpen} />
       {onboardingSetup}
@@ -3905,7 +3931,7 @@ export function App() {
         onCloseInbox={() => setMessagesInboxOpen(false)}
         onOpenAccount={guideActions.openAccount}
         onUnreadCountChange={setUnreadMessageCount}
-        refreshKey={`${route}:${extensionPageKey ?? ""}`}
+        refreshKey={`${route}:${extensionPageKey ?? ""}:${imgenaiAccount.revision}`}
       />
       <main className="workspace">
         {relayCommonOpen ? (
@@ -4197,13 +4223,31 @@ export function App() {
               tab={gatewayTabByRoute[route]}
             />
           ) : null}
+          {route === "account" ? (
+            <ImgenaiAccountScreen
+              antigravityRun={antigravityRun}
+              apiKey={imgenaiApiKey}
+              codexRun={codexRun}
+              onNavigate={(next) => void navigate(next)}
+              onNotify={(title, message, status) => void showNotice(title, message, status ?? "ok")}
+              onSaveApiKey={(nextKey) => actions.setExtensionConfig(IMGENAI_ACCOUNT_KEY, { apiKey: nextKey }, { merge: true, silent: true, skipReload: true })}
+            />
+          ) : null}
+          {route === "codexConnect" ? (
+            <ImgenaiCodexPage
+              account={imgenaiAccount}
+              apiKey={imgenaiApiKey}
+              codexRun={codexRun}
+              notify={actions.showMessage}
+              onNavigate={(next) => void navigate(next)}
+              onOpenAccount={() => void navigate("account")}
+              overview={overview}
+            />
+          ) : null}
           {route === "antigravity" ? (
             <ImgenaiAntigravityPage
               notify={actions.showMessage}
-              onOpenAccount={() => {
-                if (extensionPages.some((page) => page.key === IMGENAI_ACCOUNT_KEY)) openExtensionPage(IMGENAI_ACCOUNT_KEY);
-                else void navigate("userScripts");
-              }}
+              onOpenAccount={() => void navigate("account")}
             />
           ) : null}
           {route === "agentSettings" ? (

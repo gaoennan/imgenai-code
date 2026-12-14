@@ -56,6 +56,9 @@ import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { guideLabel } from "./ImgenaiGuide";
 import { siteMessagesLabel } from "./ImgenaiSiteMessages";
 import type { AntigravitySidebarRun } from "./ImgenaiAntigravity";
+import { ImgenaiSidebarAccount } from "./ImgenaiAccountScreen";
+import type { ImgenaiAccountSnapshot } from "./ImgenaiAccountStore";
+import { IMGENAI_ACCOUNT_KEY } from "./imgenai-guide-model";
 import {
   customizeRoutes,
   globalNavigationRoutes,
@@ -154,6 +157,8 @@ export function AppSidebar({
   codexRun,
   claudeRun,
   antigravityRun,
+  imgenaiAccount,
+  onOpenAccount,
   extensionPages = [],
   activeExtensionKey = null,
   onOpenExtensionPage,
@@ -176,6 +181,9 @@ export function AppSidebar({
   claudeRun: { running: boolean; busy: boolean; unavailableReason: string | null; onStart: () => void; onStop: () => void };
   /** imgenai：Antigravity 行的状态与快捷启动按钮。 */
   antigravityRun?: AntigravitySidebarRun;
+  /** imgenai：侧栏底部原生账号胶囊状态与跳转。 */
+  imgenaiAccount?: ImgenaiAccountSnapshot;
+  onOpenAccount?: () => void;
   tools: ToolEntry[];
   activeTool: ToolId;
   route: Route;
@@ -286,7 +294,14 @@ export function AppSidebar({
           })}
           {!shown.length ? <p className="cx-side-empty">{t("没有匹配的设置")}</p> : null}
         </nav>
-        <footer className="cx-side-foot">
+        {imgenaiAccount && onOpenAccount ? (
+        <ImgenaiSidebarAccount
+          active={route === "account"}
+          onClick={onOpenAccount}
+          snapshot={imgenaiAccount}
+        />
+      ) : null}
+      <footer className="cx-side-foot">
           <span className="cx-side-version">{version ? `Codex++ ${version}` : "Codex++"}</span>
           <button aria-label={languageLabel} className="cx-icon-button" onClick={() => void toggleLanguage()} title={languageLabel} type="button">
             <Languages aria-hidden="true" />
@@ -315,8 +330,8 @@ export function AppSidebar({
     { key: "localService", route: "gateway", label: t("本地服务"), icon: Waypoints, match: ["gatewaySettings", ...localServiceRoutes] },
   ];
   // 本地服务只占第一组里一个入口；声明在 gateway 分组的拓展页面并进其余拓展页面那一节。
-  // `gateway` 是已发布的清单分组名，照旧认。
-  const extensionItems = (["gateway", "management", "tools"] as ManagerNavGroup[]).flatMap((group) => managerNavPages(extensionPages, group));
+  // `imgenai-account` 已升级为侧栏底部原生账号胶囊，不再作为「拓展页面」重复展示。
+  const extensionItems = (["gateway", "management", "tools"] as ManagerNavGroup[]).flatMap((group) => managerNavPages(extensionPages, group)).filter((page) => page.key !== IMGENAI_ACCOUNT_KEY);
   const renderEntry = (item: SideEntry) => {
     const Icon = item.icon;
     const selected = item.match.includes(route);
@@ -575,6 +590,13 @@ export function AppSidebar({
             {pendingUpdateReady ? t("点击安装") : pendingUpdateProgress !== null ? (pendingUpdateProgress >= 0 ? `${Math.round(pendingUpdateProgress)}%` : t("下载中…")) : t("查看更新")}
           </span>
         </button>
+      ) : null}
+      {imgenaiAccount && onOpenAccount ? (
+        <ImgenaiSidebarAccount
+          active={route === "account"}
+          onClick={onOpenAccount}
+          snapshot={imgenaiAccount}
+        />
       ) : null}
       <footer className="cx-side-foot">
         <img alt="" className="cx-side-logo" draggable={false} src={APP_LOGO_URL} />

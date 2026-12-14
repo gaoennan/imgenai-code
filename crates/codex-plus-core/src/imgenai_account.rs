@@ -65,6 +65,10 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
     let outcome = match method {
         "state" => Ok(account.state()),
         "login" => account.login(params).await,
+        "enterpriseLogin" => account.enterprise_login(params).await,
+        "sendCode" => account.send_code(params).await,
+        "register" => account.register(params).await,
+        "resetPassword" => account.reset_password(params).await,
         "logout" => account.logout(),
         "switchAccount" => account.switch_account(params),
         "overview" => account.overview().await,
@@ -83,6 +87,11 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "unreadMessages" => account.unread_messages().await,
         "messages" => account.messages().await,
         "readMessage" => account.read_message(params).await,
+        "wechatConfig" => account.wechat_config().await,
+        "wechatLoginQrcode" => account.wechat_login_qrcode().await,
+        "wechatLoginCheck" => account.wechat_login_check(params).await,
+        "wechatRegister" => account.wechat_register(params).await,
+        "wechatBindLogin" => account.wechat_bind_login(params).await,
         "wechatMe" => account.wechat_me().await,
         "wechatBindQrcode" => account.wechat_bind_qrcode().await,
         "wechatCheck" => account.wechat_check(params).await,
@@ -261,22 +270,14 @@ impl Account {
         })
     }
 
-    /// 登录并设为当前账号；已经保存过的账号（同一个用户）更新令牌，保留它选过的密钥。
-    async fn login(&self, params: &Value) -> ApiResult<Value> {
-        let phone = params.get("phone").and_then(text_value).unwrap_or_default().trim().to_string();
-        let password = params.get("password").and_then(text_value).unwrap_or_default();
-        if phone.is_empty() || password.is_empty() {
-            return Err(ApiError::code("请填写手机号和密码", "INVALID_INPUT"));
-        }
-        let json = self
-            .api(reqwest::Method::POST, "/api/auth/login", Some(json!({ "phone": phone, "password": password })), false)
-            .await?;
+    /// 把登录 / 注册响应里的令牌写入本机 `session.json`（保留该账号原先选过的密钥），绝不把原始令牌透传给前端。
+    fn save_login_session(&self, json: &Value, fallback_phone: &str) -> ApiResult<Value> {
         let token = json.get("token").and_then(Value::as_str).filter(|token| !token.is_empty());
         let Some(token) = token else {
             let message = text_of(json.get("message")).unwrap_or_else(|| "登录失败".into());
             return Err(ApiError::code(message, "LOGIN_FAILED"));
         };
-        let user = pick_user(json.get("user"), &phone);
+        let user = pick_user(json.get("user"), fallback_phone);
         let id = account_id(Some(&user));
         let mut sessions = self.read_sessions();
         let mut entry = json!({ "id": id, "token": token, "user": user, "savedAt": now_millis() });
@@ -289,7 +290,89 @@ impl Account {
         }
         sessions.active = Some(id);
         self.write_sessions(&sessions)?;
-        Ok(json!({ "user": user, "accounts": sessions.summary() }))
+        let message = text_of(json.get("message")).unwrap_or_default();
+        Ok(json!({ "user": user, "accounts": sessions.summary(), "message": message }))
+    }
+
+    /// 手机号 + 密码登录并设为当前账号；已经保存过的账号更新令牌，保留选过的密钥。
+    async fn login(&self, params: &Value) -> ApiResult<Value> {
+        let phone = params.get("phone").and_then(text_value).unwrap_or_default().trim().to_string();
+        let password = params.get("password").and_then(text_value).unwrap_or_default();
+        if phone.is_empty() || password.is_empty() {
+            return Err(ApiError::code("请填写手机号和密码", "INVALID_INPUT"));
+        }
+        let json = self
+            .api(reqwest::Method::POST, "/api/auth/login", Some(json!({ "phone": phone, "password": password })), false)
+            .await?;
+        self.save_login_session(&json, &phone)
+    }
+
+    /// 企业账号（用户名 + 密码）登录（`POST /api/auth/enterprise-login`）。
+    async fn enterprise_login(&self, params: &Value) -> ApiResult<Value> {
+        let username = params.get("username").and_then(text_value).unwrap_or_default().trim().to_string();
+        let password = params.get("password").and_then(text_value).unwrap_or_default();
+        if username.is_empty() || password.is_empty() {
+            return Err(ApiError::code("请填写企业用户名和密码", "INVALID_INPUT"));
+        }
+        let json = self
+            .api(
+                reqwest::Method::POST,
+                "/api/auth/enterprise-login",
+                Some(json!({ "username": username, "password": password })),
+                false,
+            )
+            .await?;
+        self.save_login_session(&json, "")
+    }
+
+    /// 发送短信验证码（用于注册、找回密码、首次微信扫码关联老账号）。
+    async fn send_code(&self, params: &Value) -> ApiResult<Value> {
+        let phone = params.get("phone").and_then(text_value).unwrap_or_default().trim().to_string();
+        if phone.is_empty() {
+            return Err(ApiError::code("请输入手机号", "INVALID_INPUT"));
+        }
+        let json = self
+            .api(reqwest::Method::POST, "/api/auth/send-code", Some(json!({ "phone": phone })), false)
+            .await?;
+        Ok(json!({ "message": text_of(json.get("message")).unwrap_or_else(|| "验证码已发送".into()) }))
+    }
+
+    /// 手机号 + 短信验证码 + 密码注册，成功后直接登录。
+    async fn register(&self, params: &Value) -> ApiResult<Value> {
+        let phone = params.get("phone").and_then(text_value).unwrap_or_default().trim().to_string();
+        let password = params.get("password").and_then(text_value).unwrap_or_default();
+        let sms_code = params.get("smsCode").and_then(text_value).unwrap_or_default().trim().to_string();
+        let invite_code = params.get("inviteCode").and_then(text_value).unwrap_or_default().trim().to_string();
+        if phone.is_empty() || password.is_empty() || sms_code.is_empty() {
+            return Err(ApiError::code("请填写手机号、验证码和密码", "INVALID_INPUT"));
+        }
+        let mut payload = json!({ "phone": phone, "password": password, "smsCode": sms_code });
+        if !invite_code.is_empty() {
+            payload["inviteCode"] = json!(invite_code);
+        }
+        let json = self
+            .api(reqwest::Method::POST, "/api/auth/register", Some(payload), false)
+            .await?;
+        self.save_login_session(&json, &phone)
+    }
+
+    /// 短信验证码重置密码（`POST /api/auth/reset-password`）。
+    async fn reset_password(&self, params: &Value) -> ApiResult<Value> {
+        let phone = params.get("phone").and_then(text_value).unwrap_or_default().trim().to_string();
+        let code = params.get("code").and_then(text_value).unwrap_or_default().trim().to_string();
+        let new_password = params.get("newPassword").and_then(text_value).unwrap_or_default();
+        if phone.is_empty() || code.is_empty() || new_password.is_empty() {
+            return Err(ApiError::code("请填写手机号、验证码和新密码", "INVALID_INPUT"));
+        }
+        let json = self
+            .api(
+                reqwest::Method::POST,
+                "/api/auth/reset-password",
+                Some(json!({ "phone": phone, "code": code, "newPassword": new_password })),
+                false,
+            )
+            .await?;
+        Ok(json!({ "message": text_of(json.get("message")).unwrap_or_else(|| "密码重置成功，请使用新密码登录".into()) }))
     }
 
     /// 退出当前账号；还保存着别的账号时换成第一个，页面接着给它配密钥。
@@ -630,6 +713,96 @@ impl Account {
         Ok(json!({ "id": id }))
     }
 
+    /// 查询服务端是否启用微信服务号扫码登录（`GET /api/wechat/config`）。
+    async fn wechat_config(&self) -> ApiResult<Value> {
+        let res = self.api(reqwest::Method::GET, "/api/wechat/config", None, false).await?;
+        Ok(json!({
+            "enabled": res.get("enabled").is_some_and(truthy),
+            "name": res.get("name").and_then(text_value).unwrap_or_default(),
+        }))
+    }
+
+    /// 申请微信扫码登录二维码（`GET /api/wechat/qrcode`），转为 data URL 供客户端原生显示。
+    async fn wechat_login_qrcode(&self) -> ApiResult<Value> {
+        let res = self.api(reqwest::Method::GET, "/api/wechat/qrcode", None, false).await?;
+        let scene = text_of(res.get("scene")).unwrap_or_default();
+        let qrcode_url = text_of(res.get("qrcodeUrl")).unwrap_or_default();
+        let expires_in = res.get("expiresIn").and_then(Value::as_u64).unwrap_or(300);
+        if scene.is_empty() || qrcode_url.is_empty() {
+            return Err(ApiError::new("未能生成微信登录二维码"));
+        }
+        let qr_data_url = image_data_url(&qrcode_url).await;
+        Ok(json!({
+            "scene": scene,
+            "qrcodeUrl": qrcode_url,
+            "qrDataUrl": qr_data_url,
+            "expiresIn": expires_in,
+        }))
+    }
+
+    /// 轮询微信登录扫码结果（`GET /api/wechat/check?scene=...`）；
+    /// 已绑定账号扫码后直接由 Rust 侧持久化令牌，不把原始 token 交给前端。
+    async fn wechat_login_check(&self, params: &Value) -> ApiResult<Value> {
+        let scene = params.get("scene").and_then(text_value).unwrap_or_default();
+        if !is_safe_token_param(&scene, 80) {
+            return Err(ApiError::code("二维码参数不合法", "INVALID_INPUT"));
+        }
+        let res = self.api(reqwest::Method::GET, &format!("/api/wechat/check?scene={scene}"), None, false).await?;
+        let status = text_of(res.get("status")).unwrap_or_else(|| "waiting".into());
+        if status == "confirmed" {
+            let saved = self.save_login_session(&res, "")?;
+            return Ok(json!({
+                "status": "confirmed",
+                "user": saved.get("user").cloned().unwrap_or(Value::Null),
+                "accounts": saved.get("accounts").cloned().unwrap_or(json!([])),
+            }));
+        }
+        Ok(json!({
+            "status": status,
+            "bindTicket": text_of(res.get("bindTicket")).unwrap_or_default(),
+            "expiresIn": res.get("expiresIn").and_then(Value::as_u64).unwrap_or(600),
+            "message": text_of(res.get("message")).unwrap_or_default(),
+        }))
+    }
+
+    /// 首次微信扫码选「直接进入」：免手机号用微信创建新账号并登录（`POST /api/wechat/register`）。
+    async fn wechat_register(&self, params: &Value) -> ApiResult<Value> {
+        let ticket = params.get("bindTicket").and_then(text_value).unwrap_or_default();
+        if !is_safe_token_param(&ticket, 160) {
+            return Err(ApiError::code("扫码凭证不合法或已过期，请重新扫码", "INVALID_INPUT"));
+        }
+        let invite_code = params.get("inviteCode").and_then(text_value).unwrap_or_default().trim().to_string();
+        let mut payload = json!({ "bindTicket": ticket });
+        if !invite_code.is_empty() {
+            payload["inviteCode"] = json!(invite_code);
+        }
+        let res = self.api(reqwest::Method::POST, "/api/wechat/register", Some(payload), false).await?;
+        self.save_login_session(&res, "")
+    }
+
+    /// 首次微信扫码选「关联原账号」：用手机号 + 密码或短信验证码验证并登录（`POST /api/wechat/bind`）。
+    async fn wechat_bind_login(&self, params: &Value) -> ApiResult<Value> {
+        let ticket = params.get("bindTicket").and_then(text_value).unwrap_or_default();
+        if !is_safe_token_param(&ticket, 160) {
+            return Err(ApiError::code("扫码凭证不合法或已过期，请重新扫码", "INVALID_INPUT"));
+        }
+        let phone = params.get("phone").and_then(text_value).unwrap_or_default().trim().to_string();
+        let password = params.get("password").and_then(text_value).unwrap_or_default();
+        let sms_code = params.get("smsCode").and_then(text_value).unwrap_or_default().trim().to_string();
+        if phone.is_empty() || (password.is_empty() && sms_code.is_empty()) {
+            return Err(ApiError::code("请填写手机号及密码或验证码", "INVALID_INPUT"));
+        }
+        let mut payload = json!({ "bindTicket": ticket, "phone": phone });
+        if !password.is_empty() {
+            payload["password"] = json!(password);
+        }
+        if !sms_code.is_empty() {
+            payload["smsCode"] = json!(sms_code);
+        }
+        let res = self.api(reqwest::Method::POST, "/api/wechat/bind", Some(payload), false).await?;
+        self.save_login_session(&res, &phone)
+    }
+
     /// 查询当前账号的微信服务号绑定状态（`GET /api/wechat/me`）。
     async fn wechat_me(&self) -> ApiResult<Value> {
         let sessions = self.read_sessions();
@@ -839,7 +1012,7 @@ fn pick_user(user: Option<&Value>, phone: &str) -> Value {
     json!({
         "id": user.and_then(|user| user.get("id")).cloned().unwrap_or(Value::Null),
         "phone": field(&["phone"]).unwrap_or_else(|| phone.to_string()),
-        "nickname": field(&["nickname", "username", "name"]).unwrap_or_default(),
+        "nickname": field(&["enterpriseName", "nickname", "username", "name"]).unwrap_or_default(),
     })
 }
 
@@ -1091,6 +1264,10 @@ mod tests {
     fn user_keeps_only_display_fields() {
         let user = pick_user(Some(&json!({ "id": 7, "username": "u", "email": "secret" })), "138");
         assert_eq!(user, json!({ "id": 7, "phone": "138", "nickname": "u" }));
+        let ent = pick_user(Some(&json!({ "id": 8, "phone": "", "username": "acme", "enterpriseName": "Acme 公司" })), "");
+        assert_eq!(ent, json!({ "id": 8, "phone": "", "nickname": "Acme 公司" }));
+        let wx = pick_user(Some(&json!({ "id": 9, "phone": null })), "");
+        assert_eq!(wx, json!({ "id": 9, "phone": "", "nickname": "" }));
         assert_eq!(pick_user(None, "139"), json!({ "id": null, "phone": "139", "nickname": "" }));
     }
 

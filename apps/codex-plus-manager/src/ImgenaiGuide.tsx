@@ -245,7 +245,7 @@ export function ImgenaiGuidePanel({ env, location, actions, welcome, onStart, on
   const [viewing, setViewing] = useState<GuideStepId | null>(null);
   const step = progress.current;
   const shown = viewing ?? step;
-  const onAccount = location.route === "extension" && location.extensionKey === IMGENAI_ACCOUNT_KEY;
+  const onAccount = location.route === "account" || (location.route === "extension" && location.extensionKey === IMGENAI_ACCOUNT_KEY);
   const onGateway = location.route === "gateway";
   const entry = imgenaiEntry(payload);
   const model = recommendedModel(entry);
@@ -309,8 +309,8 @@ export function ImgenaiGuidePanel({ env, location, actions, welcome, onStart, on
       ),
     }),
     login: () => onAccount ? {
-      body: L("在这一页输入 imgenai.net 的手机号和密码，点「登录」。还没有账号的话，点「注册账号」到官网注册，注册好回来登录。",
-        "Enter the phone number and password of your imgenai.net account and click Sign in. No account yet? Click Register, sign up on the website, then come back."),
+      body: L("在这一页用微信扫码，或切换手机号 / 企业账号直接登录；还没有账号也可以在这里一键新建或注册。",
+        "Scan with WeChat or switch to phone / enterprise sign-in on this page. New users can also create an account right here."),
       target: null,
       actions: null,
     } : {

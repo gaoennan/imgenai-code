@@ -953,7 +953,7 @@ export type Actions = {
   setUserScriptsEnabled: (enabled: boolean, host?: ExtensionHost) => Promise<void>;
   setUserScriptsSkipNextStart: (skip: boolean) => Promise<void>;
   setUserScriptEnabled: (key: string, enabled: boolean, host?: ExtensionHost) => Promise<void>;
-  setExtensionConfig: (key: string, values: Record<string, unknown>, options?: { silent?: boolean; merge?: boolean }) => Promise<boolean>;
+  setExtensionConfig: (key: string, values: Record<string, unknown>, options?: { silent?: boolean; merge?: boolean; skipReload?: boolean }) => Promise<boolean>;
   /** 拓展面板里的 codexPlusManager.navigate(target)：跳得过去返回 true。 */
   navigateFromExtension: (target: string) => boolean;
   showExtensionNotice: (title: string, message: string) => void;

@@ -36,6 +36,7 @@ import "./cx-pages-agents.css";
 import "./cx-pages-settings.css";
 import "./cx-tray.css";
 import "./display-preferences.css";
+import "./imgenai-theme.css";
 import { loadDisplayPreferences } from "./display-preferences";
 import { applyManagerDisplay } from "./DisplaySettings";
 import { installSwitchOnlyClicks } from "./switch-only";

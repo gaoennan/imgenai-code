@@ -34,6 +34,7 @@ export type AntigravitySidebarRun = {
 export function useAntigravitySidebarRun(
   notify: (title: string, message: string, status?: Parameters<Notify>[2]) => void | Promise<void>,
   route: string,
+  accountRevision = 0,
 ): AntigravitySidebarRun {
   const [status, setStatus] = useState<AntigravityStatusResult | null>(null);
   const [busy, setBusy] = useState(false);
@@ -48,10 +49,10 @@ export function useAntigravitySidebarRun(
   }, []);
 
   useEffect(() => {
-    if (route === "home" || route === "antigravity" || route === "extension") {
+    if (route === "home" || route === "account" || route === "antigravity" || route === "extension") {
       void refresh();
     }
-  }, [route, refresh]);
+  }, [route, accountRevision, refresh]);
 
   const env = status?.env ?? {};
   const loggedIn = status?.ok === true && status.loggedIn === true;

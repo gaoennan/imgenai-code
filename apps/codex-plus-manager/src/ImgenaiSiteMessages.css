@@ -31,19 +31,16 @@
 
 .imgenai-msg-head {
   padding: 16px 20px 14px;
-  border-top: 4px solid #2563eb;
   border-bottom: 1px solid hsl(var(--border));
-  background: rgb(37 99 235 / 0.08);
+  background: hsl(var(--card));
 }
 
 .imgenai-msg-head[data-level="important"] {
-  border-top-color: #dc2626;
-  background: rgb(220 38 38 / 0.09);
+  background: hsl(var(--status-error) / 0.06);
 }
 
 .imgenai-msg-head[data-level="warn"] {
-  border-top-color: #d97706;
-  background: rgb(217 119 6 / 0.1);
+  background: hsl(var(--status-warning) / 0.06);
 }
 
 .imgenai-msg-head.is-inbox-head {
@@ -68,18 +65,20 @@
   height: 20px;
   padding: 0 7px;
   border-radius: 5px;
-  background: #2563eb;
-  color: #fff;
+  background: hsl(var(--imgenai-brand) / 0.12);
+  color: hsl(var(--imgenai-brand-fg));
   font-size: 11px;
   font-weight: 600;
 }
 
 .imgenai-msg-tag[data-level="important"] {
-  background: #dc2626;
+  background: hsl(var(--status-error) / 0.14);
+  color: hsl(var(--status-error));
 }
 
 .imgenai-msg-tag[data-level="warn"] {
-  background: #d97706;
+  background: hsl(var(--status-warning) / 0.15);
+  color: hsl(var(--status-warning));
 }
 
 .imgenai-msg-date,
@@ -147,7 +146,7 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: #3b82f6;
+  color: hsl(var(--imgenai-brand-fg));
   font: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -177,9 +176,9 @@
   flex-direction: row;
   justify-content: center;
   padding: 10px 14px;
-  border-color: rgb(16 185 129 / 0.35);
-  background: rgb(16 185 129 / 0.08);
-  color: #059669;
+  border-color: hsl(var(--status-success) / 0.34);
+  background: hsl(var(--status-success) / 0.1);
+  color: hsl(var(--status-success));
   font-size: 13px;
   font-weight: 550;
 }
@@ -248,9 +247,9 @@
   width: 100%;
   padding: 8px 10px;
   border-radius: 8px;
-  border: 1px solid rgb(220 38 38 / 0.3);
-  background: rgb(220 38 38 / 0.08);
-  color: #dc2626;
+  border: 1px solid hsl(var(--status-error) / 0.3);
+  background: hsl(var(--status-error) / 0.09);
+  color: hsl(var(--status-error));
   font-size: 12px;
   text-align: left;
 }
@@ -282,12 +281,12 @@
 
 .imgenai-msg-btn-primary {
   border: 0;
-  background: linear-gradient(135deg, #3b82f6, #2563eb);
-  color: #fff;
+  background: hsl(var(--imgenai-brand));
+  color: #ffffff;
 }
 
 .imgenai-msg-btn-primary:hover:not(:disabled) {
-  filter: brightness(1.08);
+  background: hsl(var(--imgenai-brand-hover));
 }
 
 .imgenai-msg-btn-primary:disabled {
@@ -334,7 +333,7 @@
 }
 
 .imgenai-msg-item.is-unread {
-  border-color: rgb(37 99 235 / 0.42);
+  border-color: hsl(var(--imgenai-brand) / 0.38);
 }
 
 .imgenai-msg-item-head {
@@ -360,7 +359,7 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #ef4444;
+  background: hsl(var(--imgenai-brand));
 }
 
 .imgenai-msg-item-title {
@@ -389,14 +388,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 17px;
-  height: 17px;
+  min-width: 18px;
+  height: 18px;
   padding: 0 5px;
   margin-left: auto;
   border-radius: 999px;
-  background: #ef4444;
-  color: #fff;
-  font-size: 10.5px;
-  font-weight: 650;
+  background: hsl(var(--imgenai-brand) / 0.13);
+  color: hsl(var(--imgenai-brand-fg));
+  font-size: 11px;
+  font-weight: 600;
   line-height: 1;
 }

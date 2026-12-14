@@ -27,6 +27,7 @@ import {
   BarChart3,
   MessagesSquare,
   SlidersHorizontal,
+  User,
   type LucideIcon,
 } from "lucide-react";
 import type { GatewayTab } from "./GatewayPage";
@@ -34,12 +35,14 @@ import { agentTabGroups, agentTarget } from "./page-groups";
 import type { RouteAlias } from "./route-aliases";
 import { normalizeHiddenSidebarAgents, resolveVisibleActiveTool } from "./sidebar-agents";
 import { antigravitySubtitle } from "./ImgenaiAntigravity";
+import { imgenaiCodexSubtitle, imgenaiCodexTitle } from "./ImgenaiCodex";
+import { imgenaiAccountSubtitle, imgenaiAccountTitle } from "./ImgenaiAccountScreen";
 import { getLanguage, t } from "@/i18n";
 
 /** 左侧 Agent 切换栏的工具标识。后端 `list_tools` 返回同名字符串。 */
 export type ToolId = string;
 
-export type Route = "home" | "relay" | "claudeProviders" | "claudeDesktopProviders" | "multiLaunch" | "claude" | "claudePatch" | "requestLog" | "sessions" | "context" | "skills" | "weixin" | "enhance" | "dreamSkin" | "userScripts" | "claudeExtensions" | "pluginMarket" | "agentCache" | "agentCollaboration" | "computerUse" | "remoteControl" | "hub" | "gateway" | "antigravity" | "gatewayProviders" | "gatewayRouting" | "gatewayUsage" | "gatewaySettings" | "settings" | "agentSettings" | "extension";
+export type Route = "home" | "account" | "codexConnect" | "relay" | "claudeProviders" | "claudeDesktopProviders" | "multiLaunch" | "claude" | "claudePatch" | "requestLog" | "sessions" | "context" | "skills" | "weixin" | "enhance" | "dreamSkin" | "userScripts" | "claudeExtensions" | "pluginMarket" | "agentCache" | "agentCollaboration" | "computerUse" | "remoteControl" | "hub" | "gateway" | "antigravity" | "gatewayProviders" | "gatewayRouting" | "gatewayUsage" | "gatewaySettings" | "settings" | "agentSettings" | "extension";
 /** 进来的路由可以是旧 id（见 route-aliases.ts），由 `navigate` 换成现在的页面。 */
 export type RouteTarget = Route | RouteAlias;
 export const isKnownRoute = (target: string): target is Route => routes.some((item) => item.id === target);
@@ -57,6 +60,10 @@ export const isKnownRoute = (target: string): target is Route => routes.some((it
 export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: string; tools?: readonly string[] }> = [
   // 首页：整个程序的落脚页，呈现双 Agent 启动台、工作台状态概览与精选推荐。
   { id: "home", get label() { return t("首页"); }, icon: House },
+  // imgenai 原生账户中心（取代原先藏在拓展页面里的 iframe 网页）。
+  { id: "account", get label() { return imgenaiAccountTitle(); }, icon: User },
+  // imgenai Codex（GPT）专属接入页，与 Antigravity 接入页对称。
+  { id: "codexConnect", get label() { return imgenaiCodexTitle(); }, icon: Plug },
   // 「Codex 连接」：连接方式（经网关 / 直连）+ 直连供应商 + 高级；原「旧版供应商配置」「旧版代理设置」合成这一页。
   { id: "relay", get label() { return t("连接与供应商"); }, icon: Cable, tool: "codex" },
   // Claude Code（命令行）与 Claude Desktop 拆成两个独立 Agent：各自管自己的供应商开关、默认模型与连接方式。
@@ -131,7 +138,7 @@ export const lastAgentRoute = new Map<string, Route>();
  * Computer Use 同时接入 Claude Code / Claude Desktop / DSH 等多个客户端，不属于任何一个 Agent，
  * 所以和「MCP 与 Skills」一样是侧栏第一组里的一项，而不是重复出现在每个 Agent 的页面里。
  */
-export const globalNavigationRoutes: Route[] = ["home", "extension", "hub", "gatewayProviders", "gateway", "antigravity", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "computerUse", "agentCollaboration", "agentCache", "settings"];
+export const globalNavigationRoutes: Route[] = ["home", "account", "codexConnect", "extension", "hub", "gatewayProviders", "gateway", "antigravity", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "computerUse", "agentCollaboration", "agentCache", "settings"];
 /** 本地服务的几页：⌘K 里的顺序（供应商在各 Agent 页管理，服务设置已并入「服务与接入」）。 */
 // 「用量」并进全局管理：统计（gatewayUsage）与请求日志（requestLog）是同一页的两个页签。
 export const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayRouting"];
@@ -212,6 +219,8 @@ export function routeTitle(route: Route) {
 export function routeSubtitle(route: Route) {
   const subtitles: Record<Route, string> = {
     home: t("Codex 与 Claude 启动台、本地服务与今日状态概览"),
+    account: imgenaiAccountSubtitle(),
+    codexConnect: imgenaiCodexSubtitle(),
     relay: t("管理 API 供应商、协议、Key 与配置文件"),
     claudeProviders: t("Claude Code 的连接方式（聚合 / 直连）、供应商开关与默认模型"),
     claudeDesktopProviders: t("Claude Desktop 经本地服务使用的供应商、模型组与默认模型"),

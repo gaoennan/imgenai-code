@@ -1,0 +1,37 @@
+/*
+ * imgenai 统一品牌配色令牌（与宿主 styles.css / cursor-ui.css 中性灰阶无缝融合）。
+ *
+ * 原则：
+ * - 表面、卡片、边框、文字、状态语义 100% 沿用宿主中性色板；
+ * - 品牌单点强调提炼自官方蓝青丝带 Logo：
+ *     - --imgenai-brand：钴蓝（主操作、GPT 额度条、上手指引高亮、未读标识）
+ *     - --imgenai-gem：清透青蓝（Gemini 独立额度池、Antigravity 通道）
+ * - 彻底淘汰散落在各处的电光紫（250 84% 64%）与硬编码粗色条。
+ */
+
+:root,
+:root.dark,
+:root .dark,
+.dark {
+  --imgenai-brand: 217 91% 64%;
+  --imgenai-brand-hover: 217 92% 70%;
+  --imgenai-brand-fg: 216 100% 75%;
+  --imgenai-gem: 199 89% 48%;
+  --imgenai-gem-end: 199 95% 64%;
+  --imgenai-gem-fg: 197 92% 65%;
+  --imgenai-guide: var(--imgenai-brand);
+  --imgenai-track: 0 0% 100% / 0.09;
+}
+
+:root.light,
+:root .light,
+.light {
+  --imgenai-brand: 221 83% 53%;
+  --imgenai-brand-hover: 224 76% 48%;
+  --imgenai-brand-fg: 224 76% 48%;
+  --imgenai-gem: 200 98% 39%;
+  --imgenai-gem-end: 199 89% 48%;
+  --imgenai-gem-fg: 201 96% 32%;
+  --imgenai-guide: var(--imgenai-brand);
+  --imgenai-track: 0 0% 0% / 0.08;
+}

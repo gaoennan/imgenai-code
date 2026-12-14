@@ -394,13 +394,16 @@ export function ImgenaiSiteMessages({
     };
   }, [checkUnread]);
 
-  // 切换路由（例如刚在「imgenai 账户」登录或切换完账号切出来）时补查一次。
+  // 切换路由（例如刚在「imgenai 账户」登录或切换完账号）或账户态 revision 变化时补查一次。
   const prevRefreshKeyRef = useRef(refreshKey);
   useEffect(() => {
     if (prevRefreshKeyRef.current === refreshKey) return;
-    const cameFromAccount = prevRefreshKeyRef.current.includes(IMGENAI_ACCOUNT_KEY);
+    const prev = prevRefreshKeyRef.current;
+    const prevRev = prev.split(":")[2] ?? "";
+    const nextRev = refreshKey.split(":")[2] ?? "";
+    const cameFromAccount = prev.startsWith("account:") || prev.includes(IMGENAI_ACCOUNT_KEY);
     prevRefreshKeyRef.current = refreshKey;
-    if (cameFromAccount) {
+    if (cameFromAccount || (prevRev && nextRev && prevRev !== nextRev)) {
       void checkUnread(true);
     }
   }, [refreshKey, checkUnread]);

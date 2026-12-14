@@ -1,9 +1,5 @@
-/* imgenai 上手指引。面板、圈和欢迎卡挂在 body 下（主题类名在 <html> 上，颜色变量照常可用）；进度卡在侧栏里。 */
-
-/* 指引专用的强调色：管理器的 --brand-accent 在 Cursor 风格层里是灰色，圈出来不显眼，这里用 imgenai 的紫色。 */
-:root {
-  --imgenai-guide: 250 84% 64%;
-}
+/* imgenai 上手指引。面板、圈和欢迎卡挂在 body 下（主题类名在 <html> 上，颜色变量照常可用）；进度卡在侧栏里。
+ * 品牌强调色 --imgenai-guide 已在 imgenai-theme.css 统一收口为官方 Logo 钴蓝（--imgenai-brand）。 */
 
 /* ---- 侧栏进度卡 ---- */
 .imgenai-guide-card {
@@ -109,12 +105,13 @@
 
 .imgenai-guide-primary {
   border: 0;
-  background: hsl(var(--primary));
-  color: hsl(var(--primary-foreground));
+  background: hsl(var(--imgenai-brand));
+  color: #ffffff;
+  font-weight: 550;
 }
 
 .imgenai-guide-primary:hover:not(:disabled) {
-  filter: brightness(1.08);
+  background: hsl(var(--imgenai-brand-hover));
 }
 
 .imgenai-guide-ghost {
@@ -205,8 +202,8 @@
 }
 
 .imgenai-guide-steps li[data-done="true"] .imgenai-guide-num {
-  border-color: hsl(var(--success, 142 71% 40%));
-  background: hsl(var(--success, 142 71% 40%));
+  border-color: hsl(var(--status-success));
+  background: hsl(var(--status-success));
   color: white;
 }
 
@@ -223,7 +220,7 @@
   margin-bottom: 8px;
   padding: 10px 12px;
   border-radius: 8px;
-  background: hsl(var(--warning, 38 92% 50%) / 0.12);
+  background: hsl(var(--status-warning) / 0.12);
 }
 
 .imgenai-guide-current[data-blocking="true"] strong {

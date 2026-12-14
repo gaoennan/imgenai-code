@@ -1,4 +1,4 @@
-/* imgenai：Antigravity（Gemini）专属接入页，沿用管理器的卡片与色彩变量。 */
+/* imgenai：Antigravity（Gemini）专属接入页，沿用宿主中性卡片与官方 Logo 清透青蓝辅色（--imgenai-gem）。 */
 
 .imgenai-agy-page {
   display: flex;
@@ -39,8 +39,8 @@
   width: 38px;
   height: 38px;
   border-radius: 10px;
-  background: hsl(var(--imgenai-guide) / 0.14);
-  color: hsl(var(--imgenai-guide));
+  background: hsl(var(--imgenai-gem) / 0.13);
+  color: hsl(var(--imgenai-gem-fg));
 }
 
 .imgenai-agy-title-row {
@@ -73,13 +73,13 @@
 }
 
 .imgenai-agy-badge.is-ok {
-  background: rgba(22, 163, 74, 0.12);
-  color: #16a34a;
+  background: hsl(var(--status-success) / 0.13);
+  color: hsl(var(--status-success));
 }
 
 .imgenai-agy-badge.is-warn {
-  background: rgba(217, 119, 6, 0.14);
-  color: #d97706;
+  background: hsl(var(--status-warning) / 0.14);
+  color: hsl(var(--status-warning));
 }
 
 .imgenai-agy-actions {
@@ -109,9 +109,9 @@
 }
 
 .imgenai-agy-btn.is-primary {
-  border-color: hsl(var(--imgenai-guide));
-  background: hsl(var(--imgenai-guide));
-  color: #fff;
+  border-color: transparent;
+  background: hsl(var(--imgenai-gem));
+  color: #ffffff;
 }
 
 .imgenai-agy-btn.is-primary:hover:not(:disabled) {
@@ -184,16 +184,16 @@
   width: 15px;
   height: 15px;
   margin: 0;
-  accent-color: hsl(var(--imgenai-guide));
+  accent-color: hsl(var(--imgenai-gem));
 }
 
 .imgenai-agy-warn {
   margin: 0 18px 14px;
   padding: 10px 12px;
   border-radius: 8px;
-  border: 1px solid rgba(217, 119, 6, 0.35);
-  background: rgba(217, 119, 6, 0.08);
-  color: #d97706;
+  border: 1px solid hsl(var(--status-warning) / 0.34);
+  background: hsl(var(--status-warning) / 0.09);
+  color: hsl(var(--status-warning));
   font-size: 12.5px;
   line-height: 1.5;
 }
@@ -223,11 +223,51 @@
   padding: 0;
   border: 0;
   background: none;
-  color: hsl(var(--imgenai-guide));
+  color: hsl(var(--imgenai-gem-fg));
   font-size: 12.5px;
   cursor: pointer;
 }
 
 .imgenai-agy-link:hover {
   text-decoration: underline;
+}
+
+/* Codex（GPT）专属接入页复用同一套原生卡片骨架，主色切换为 Logo 钴蓝（--imgenai-brand）。 */
+.imgenai-agy-page.is-codex .imgenai-agy-logo {
+  background: hsl(var(--imgenai-brand) / 0.13);
+  color: hsl(var(--imgenai-brand-fg));
+}
+
+.imgenai-agy-page.is-codex .imgenai-agy-btn.is-primary {
+  background: hsl(var(--imgenai-brand));
+}
+
+.imgenai-agy-page.is-codex .imgenai-agy-btn.is-primary:hover:not(:disabled) {
+  background: hsl(var(--imgenai-brand-hover));
+  filter: none;
+}
+
+.imgenai-agy-page.is-codex .imgenai-agy-link {
+  color: hsl(var(--imgenai-brand-fg));
+}
+
+.imgenai-agy-select {
+  min-width: 210px;
+}
+
+.imgenai-agy-model-chip.is-interactive {
+  cursor: pointer;
+  transition: border-color var(--motion-fast) ease, background var(--motion-fast) ease, color var(--motion-fast) ease;
+}
+
+.imgenai-agy-model-chip.is-interactive:hover:not(:disabled) {
+  border-color: hsl(var(--imgenai-brand) / 0.45);
+  color: hsl(var(--imgenai-brand-fg));
+}
+
+.imgenai-agy-model-chip.is-selected {
+  border-color: hsl(var(--imgenai-brand));
+  background: hsl(var(--imgenai-brand) / 0.12);
+  color: hsl(var(--imgenai-brand-fg));
+  font-weight: 600;
 }

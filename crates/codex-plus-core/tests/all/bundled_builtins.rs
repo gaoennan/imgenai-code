@@ -420,31 +420,34 @@ fn imgenai_provider_is_written_into_the_pool_after_login() {
     assert_eq!(key_of(&entry.relay), "sk-one");
     assert!(entry.relay.model_list.lines().any(|model| model == "gpt-6.1-sol"));
     assert!(entry.enabled);
-    // 价格按 imgenai 服务端实扣（官方价 ×1.75，缓存/输出比例同服务端），用量页的费用与网页一致。
-    let astra = &entry.model_prices["gpt-6-astra"];
-    assert_eq!((astra.input, astra.cached_input, astra.output), (17.5, 1.75, 87.5));
-    assert_eq!(entry.model_prices["gpt-6.1-sol"].cached_input, 0.175, "6.1 系缓存是输入的 1/20");
-    assert_eq!(entry.model_prices["gpt-6"], entry.model_prices["gpt-6-astra"], "别名 gpt-6 → astra 同价");
-    assert_eq!(entry.model_prices["gpt-5.6"], entry.model_prices["gpt-5.6-sol"], "别名 gpt-5.6 → 5.6-sol 同价");
-    // 对账：11-16 实测 astra 一次（输入 25178、其中缓存 3712、输出 14）服务端扣 $0.3834。
-    let cost = ((25178.0 - 3712.0) * astra.input + 3712.0 * astra.cached_input + 14.0 * astra.output) / 1e6;
-    assert!((cost - 0.383376).abs() < 1e-9, "{cost}");
+    // imgenai 用量页改为直接展示服务端实时今日已用，不再在本地写入静态单价，避免与服务端扣费口径打架。
+    assert!(entry.price.is_none());
+    assert!(entry.model_prices.is_empty());
 
     // 再同步一次不重复写；路由时池里的这份顶掉拓展自己那份，不会出现两个 imgenai。
     assert_eq!(extension_pool::sync(&store, &manager).unwrap(), PoolSync::default());
     let runtime = store.load().unwrap().with_extension_providers_from(&manager);
     assert_eq!(runtime.providers.iter().filter(|provider| provider.relay.id == "imgenai").count(), 1);
 
-    // 价格被改过（旧版本按公开价补的、或手动改的）：同步时改回声明的价格。
+    // 旧版（v1.3.0 及之前）写进池里的静态本地单价：同步时自动清空，避免在明细表/日志里继续估算失真费用。
     store
         .update(|gateway| {
             let entry = gateway.providers.iter_mut().find(|entry| entry.source == source).unwrap();
-            entry.model_prices.get_mut("gpt-6-astra").unwrap().input = 10.0;
+            entry.model_prices.insert(
+                "gpt-6.3-astra".into(),
+                codex_plus_core::gateway::store::ProviderPrice {
+                    currency: "USD".into(),
+                    input: 14.0,
+                    cached_input: 0.7,
+                    output: 70.0,
+                    ..Default::default()
+                },
+            );
             Ok(())
         })
         .unwrap();
     assert!(extension_pool::sync(&store, &manager).unwrap().changed);
-    assert_eq!(pooled().pop().unwrap().model_prices["gpt-6-astra"].input, 17.5);
+    assert!(pooled().pop().unwrap().model_prices.is_empty());
     assert_eq!(extension_pool::sync(&store, &manager).unwrap(), PoolSync::default());
 
     // 重新获取密钥：只换 Key，用户在池里改的名字保留。
@@ -560,14 +563,12 @@ fn imgenai_pool_member_picks_up_new_models() {
         .unwrap();
     assert!(!has("gpt-6.2-sol"));
 
-    // 升级后第一次同步：新声明的补到末尾，原有顺序和默认模型不变，价格按声明。
+    // 升级后第一次同步：新声明的补到末尾，原有顺序和默认模型不变，本地价格保持为空。
     assert!(extension_pool::sync(&store, &manager).unwrap().changed);
     let list = models();
     assert_eq!(&list[..old.len()], &old[..], "原有的顺序不变、默认模型还是 6.1-sol");
     assert!(has("gpt-6.2-sol") && has("gpt-6.2-astra"));
-    let astra = &member().model_prices["gpt-6.2-astra"];
-    assert_eq!((astra.input, astra.cached_input, astra.output), (14.0, 0.7, 70.0), "官方 $8/$0.4/$40 ×1.75");
-    assert_eq!(member().model_prices["gpt-6.2-sol"].cached_input, 0.175);
+    assert!(member().model_prices.is_empty());
     assert_eq!(extension_pool::sync(&store, &manager).unwrap(), PoolSync::default());
 
     // 用户自己删掉 6.2-astra：之后同步不再加回来。

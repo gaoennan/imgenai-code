@@ -2189,8 +2189,12 @@ pub struct ExtensionProvider {
     /// Key 变了跟着换，Key 清空或拓展停用时移出池子。见 `gateway::extension_pool`。
     pub pool: bool,
     /// `prices`：按模型的价格（每百万 token、美元），写进供应商池时作为这家的模型价格、之后每次同步都以它为准，
-    /// 用量页的费用就和服务商实际扣费一致（服务商价格与公开价不同时用）。
+    /// 用量页的费用就和服务商实际扣费一致（服务商价格与公开价不同时用）。显式写成 `{}` 时表示改由服务端实时账单展示，
+    /// 同步时清掉旧版写入的本地单价。
     pub prices: BTreeMap<String, crate::gateway::store::ProviderPrice>,
+    /// 清单里是否显式写了 `"prices": { ... }`（用于区分「未声明，不动用户自填价格」与「声明为空对象 `{}`，清空本地估算单价」）。
+    #[serde(skip)]
+    pub prices_declared: bool,
     /// `fast: true`：这家的模型都支持 Fast（`service_tier: priority`）。写进供应商池时给每个模型标上
     /// `codex_plus_fast_support: "supported"`，Codex 的模型目录才带 Fast 档位、界面才出现 Fast 按钮。
     pub fast: bool,
@@ -2301,6 +2305,7 @@ fn parse_extension_providers(value: Option<&Value>, schema: &[ExtensionConfigFie
             let requires_key = item.get("requiresKey").and_then(Value::as_bool).unwrap_or(false);
             let pool = item.get("pool").and_then(Value::as_bool).unwrap_or(false);
             let fast = item.get("fast").and_then(Value::as_bool).unwrap_or(false);
+            let prices_declared = matches!(item.get("prices"), Some(Value::Object(_)));
             let prices = match item.get("prices") {
                 None | Some(Value::Null) => BTreeMap::new(),
                 Some(Value::Object(table)) => table
@@ -2332,7 +2337,7 @@ fn parse_extension_providers(value: Option<&Value>, schema: &[ExtensionConfigFie
                     .collect::<anyhow::Result<BTreeMap<_, _>>>()?,
                 Some(_) => anyhow::bail!("providers.{id}.prices 要写成 {{ \"模型\": {{ \"input\", \"cachedInput\", \"output\" }} }}"),
             };
-            Ok(ExtensionProvider { name: if text("name").is_empty() { id.clone() } else { text("name") }, id, protocol, base_url, api_key, api_key_config, models, discover_models, override_existing, requires_key, pool, prices, fast })
+            Ok(ExtensionProvider { name: if text("name").is_empty() { id.clone() } else { text("name") }, id, protocol, base_url, api_key, api_key_config, models, discover_models, override_existing, requires_key, pool, prices, prices_declared, fast })
         })
         .collect()
 }

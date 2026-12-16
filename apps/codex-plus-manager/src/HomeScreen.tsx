@@ -12,11 +12,13 @@ import {
 import { AgentGlyph, useGatewayPayload, useTodayUsage } from "./hub-shared";
 import { ClaudeAutoTakeoverRow } from "./ClaudeAutoTakeover";
 import { costText, formatTokens, providerEnabled } from "./gateway-model";
-import { t, tf } from "@/i18n";
+import { getLanguage, t, tf } from "@/i18n";
 import { CxSection, CxStatusIcon } from "./cx-layout";
 import type { Actions, AdItem, AdsResult, AutoTakeoverResult, ToolEntry } from "./app-types";
 import { autoTakeoverView, enhancementPlatform, StatusBadge, ToggleVisual } from "./app-shared";
 import { type Route, type ToolId } from "./routes";
+import { useImgenaiAccountSummary } from "./ImgenaiAccountStore";
+import { formatImgenaiTodaySpend } from "./imgenai-account-model";
 
 /// 置顶赞助位：只读广告源的 `top_ad/topAds`（`top_ad` 可以是单个对象或数组），过期的不显示。
 function featuredAds(ads: AdsResult | null): AdItem[] {
@@ -296,15 +298,21 @@ export function HomeScreen({
   };
 
   // 薄型概览条：复用首页已在拉的用量和本地服务状态，不引入额外请求或大模块。
+  const imgenaiAccount = useImgenaiAccountSummary();
+  const serverSpend = imgenaiAccount.loggedIn
+    ? formatImgenaiTodaySpend(imgenaiAccount.sub, getLanguage() === "en")
+    : null;
   const todayCalls = usage?.totals.calls ?? 0;
   const todayCost = costText(usage?.costs);
   const totalTodayTokens = usage?.totals ? usage.totals.inputTokens + usage.totals.outputTokens : 0;
   const todayTokens = usage?.totals
     ? (totalTodayTokens > 0 ? tf("{0} tokens", [formatTokens(totalTodayTokens)]) : t("0 tokens"))
     : "";
-  const usageSub = todayCalls > 0
-    ? (todayCost || todayTokens)
-    : (gatewayInUse ? t("今日暂无调用") : t("经本地服务统计"));
+  const usageSub = serverSpend
+    ? tf("今日已用 {0}", [serverSpend.value])
+    : todayCalls > 0
+      ? (todayCost || todayTokens)
+      : (gatewayInUse ? t("今日暂无调用") : t("经本地服务统计"));
 
   const serviceRunning = Boolean(gateway?.helperRunning && gatewayInUse);
   const servicePrimary = serviceRunning

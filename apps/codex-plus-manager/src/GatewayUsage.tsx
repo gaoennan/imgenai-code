@@ -37,6 +37,8 @@ import { UsageVisuals } from "./UsageVisuals";
 import { QuotaCards } from "./ProviderQuotaPanel";
 import { onTabListKeyDown } from "./tablist-keys";
 import { clampUsageViewport, dragUsageViewport, type UsageViewport } from "./usage-chart-viewport";
+import { useImgenaiAccountSummary } from "./ImgenaiAccountStore";
+import { formatImgenaiTodaySpend } from "./imgenai-account-model";
 
 type LoadedUsage = { range: UsageRange; summary: UsageSummary };
 const memo: { range: UsageRange; loaded: LoadedUsage | null } = { range: "30d", loaded: null };
@@ -53,6 +55,10 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
   const [loading, setLoading] = useState(false);
   const [split, setSplit] = useState<"provider" | "model" | "agent">("provider");
   const [chartStyle, setChartStyle] = useState<"bar" | "line">("bar");
+  const imgenaiAccount = useImgenaiAccountSummary();
+  const serverSpend = imgenaiAccount.loggedIn
+    ? formatImgenaiTodaySpend(imgenaiAccount.sub, getLanguage() === "en")
+    : null;
 
   // 每次读取的序号：快速切换范围时，先发出的请求可能后回来，只认最后一次的结果。
   const latest = useRef(0);
@@ -100,6 +106,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
   useEffect(() => {
     void load(range);
     void loadBalances(false);
+    void imgenaiAccount.refresh();
     // 进入时读一次；切换范围时由 setRange 读。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -135,18 +142,24 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
             </button>
           ))}
         </div>
-        <button aria-label={t("刷新")} className="gw-icon-button gw-usage-refresh" onClick={() => { void load(range); void loadBalances(true); }} title={t("刷新")} type="button">
+        <button aria-label={t("刷新")} className="gw-icon-button gw-usage-refresh" onClick={() => { void load(range); void loadBalances(true); void imgenaiAccount.refresh(); }} title={t("刷新")} type="button">
           <RefreshCw className={`h-4 w-4 ${loading || loadingBalances ? "animate-spin" : ""}`} />
         </button>
       </TopbarActions>
 
       <CxStats
         items={[
-          {
-            label: t("估算费用"),
-            value: cost ? `≈${cost}` : "—",
-            hint: <span title={cost ? t("按供应商里填写的价格") : undefined}>{cost ? t("按供应商价格估算") : t("在供应商里填上价格后估算")}</span>,
-          },
+          serverSpend
+            ? {
+                label: t("今日已用"),
+                value: serverSpend.value,
+                hint: <span title={serverSpend.title}>{serverSpend.hint}</span>,
+              }
+            : {
+                label: t("估算费用"),
+                value: cost ? `≈${cost}` : "—",
+                hint: <span title={cost ? t("按供应商里填写的价格") : undefined}>{cost ? t("按供应商价格估算") : t("在供应商里填上价格后估算")}</span>,
+              },
           {
             label: t("Tokens"),
             value: formatTokens((totals?.inputTokens ?? 0) + (totals?.outputTokens ?? 0)),

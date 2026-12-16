@@ -3,7 +3,7 @@ import "./flow-provider-colors.css";
 /** 网关总览：今日数字一排；任意 Agent → Codex++ → 任意供应商的三列拓扑；最近请求列表。 */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, ChevronDown, Plus } from "lucide-react";
-import { t, tf } from "./i18n";
+import { getLanguage, t, tf } from "./i18n";
 import {
   agentName,
   cacheHitRate,
@@ -28,6 +28,8 @@ import { ProviderAdder } from "./GatewayProviders";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import "./HubOverview.css";
 import { CxCard, CxEmpty, CxLoading, CxSection, CxStats } from "./cx-layout";
+import { useImgenaiAccountSummary } from "./ImgenaiAccountStore";
+import { formatImgenaiTodaySpend } from "./imgenai-account-model";
 
 const LIVE_REFRESH_MS = 3000;
 /** 拓扑图光点和「最近请求」跟着真实请求走，读得勤一些（只读日志末尾，开销很小）。 */
@@ -271,8 +273,12 @@ function FeedRow({ entry, record, payload }: { entry: FlowEntry; record: RouteRe
   );
 }
 
-/** 今日数字一排（CxStats）：调用、成功率、Tokens、估算费用。读取中或还没请求时照样占位，版面不跳。 */
+/** 今日数字一排（CxStats）：调用、成功率、Tokens、今日已用（imgenai 实时账单优先，否则按供应商价格估算）。读取中或还没请求时照样占位，版面不跳。 */
 function UsageStats({ usage, showAgents }: { usage: UsageSummary | null; showAgents: boolean }) {
+  const imgenaiAccount = useImgenaiAccountSummary();
+  const serverSpend = imgenaiAccount.loggedIn
+    ? formatImgenaiTodaySpend(imgenaiAccount.sub, getLanguage() === "en")
+    : null;
   const totals = usage?.totals;
   const rate = totals ? successRate(totals) : null;
   const cache = totals ? cacheHitRate(totals) : null;
@@ -284,7 +290,9 @@ function UsageStats({ usage, showAgents }: { usage: UsageSummary | null; showAge
         { label: t("调用"), value: totals ? totals.calls : "—", hint: empty ?? (showAgents && usage ? <AgentSplit usage={usage} /> : null) },
         { label: t("成功率"), value: rate === null ? "—" : `${(rate * 100).toFixed(1)}%`, hint: totals?.errors ? tf("{0} 次出错", [totals.errors]) : null },
         { label: "Tokens", value: totals?.calls ? formatTokens(totals.inputTokens + totals.outputTokens) : "—", hint: cache === null ? null : tf("缓存命中 {0}%", [Math.round(cache * 100)]) },
-        { label: t("估算费用"), value: cost || "—", hint: cost ? null : t("在供应商里填上价格后估算") },
+        serverSpend
+          ? { label: t("今日已用"), value: serverSpend.value, hint: <span title={serverSpend.title}>{serverSpend.hint}</span> }
+          : { label: t("估算费用"), value: cost || "—", hint: cost ? null : t("在供应商里填上价格后估算") },
       ]}
     />
   );

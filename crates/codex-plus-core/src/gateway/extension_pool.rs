@@ -81,7 +81,10 @@ pub fn sync(store: &GatewayStore, manager: &UserScriptManager) -> anyhow::Result
             if offer_models(store, &id, &provider.models)?.changed {
                 outcome.changed = true;
             }
-            // 声明了价格的以声明为准：服务商调价后跟着新版拓展更新，用量页的费用与服务商扣费保持一致。
+            // 声明了价格的以声明为准：非空时与清单同步；显式声明为空对象 `{}` 时清空旧版写入的本地单价（改由服务端账单展示）。
+            let clear_prices = provider.prices_declared
+                && provider.prices.is_empty()
+                && (existing.price.is_some() || !existing.model_prices.is_empty());
             let stale_prices = provider
                 .prices
                 .iter()
@@ -89,7 +92,16 @@ pub fn sync(store: &GatewayStore, manager: &UserScriptManager) -> anyhow::Result
             if mark_fast(store, &id, provider.fast)? {
                 outcome.changed = true;
             }
-            if stale_prices {
+            if clear_prices {
+                store.update(|gateway| {
+                    if let Some(entry) = gateway.providers.iter_mut().find(|entry| entry.relay.id == id) {
+                        entry.price = None;
+                        entry.model_prices.clear();
+                    }
+                    Ok(())
+                })?;
+                outcome.changed = true;
+            } else if stale_prices {
                 store.update(|gateway| {
                     if let Some(entry) = gateway.providers.iter_mut().find(|entry| entry.relay.id == id) {
                         for (model, price) in &provider.prices {

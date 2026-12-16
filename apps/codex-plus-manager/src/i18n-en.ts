@@ -988,6 +988,8 @@ export const EN_PLAIN: Record<string, string> = {
   "今日调用": "Calls today",
   "共享供应商还是空的。": "The shared providers is empty.",
   "今日用量": "Usage today",
+  "今日已用": "Used today",
+  "今日已用 {0}": "Used today {0}",
   "成功": "OK",
   "发送中": "Sending",
   "响应回流": "Response returning",

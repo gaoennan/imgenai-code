@@ -20,7 +20,7 @@ export const IMGENAI_PLANS: readonly ImgenaiPlan[] = [
   { key: "paid", name: "标准档", price: 68, cap: 35, gemCap: 0, desc: "GPT $35/天" },
   { key: "pro", name: "专业档", price: 128, cap: 80, gemCap: 0, desc: "GPT $80/天" },
   { key: "gemini", name: "Gemini 专享档", price: 128, cap: 0, gemCap: 50, desc: "独立 Gemini $50/天", gem: true },
-  { key: "max", name: "旗舰档", price: 228, cap: 90, gemCap: 50, desc: "GPT $90 + Gemini $50/天", gem: true },
+  { key: "max", name: "旗舰档", price: 228, cap: 100, gemCap: 50, desc: "GPT $100 + Gemini $50/天", gem: true },
 ];
 
 export const IMGENAI_TIER_PRICE: Record<string, number> = {
@@ -294,4 +294,78 @@ export function defaultSelectedPlan(sub: ImgenaiSubscription | null | undefined)
   const tier = sub?.active ? sub.tier : null;
   const matched = IMGENAI_PLANS.find((plan) => plan.key === tier);
   return matched ? matched.key : "paid";
+}
+
+export type ImgenaiTodaySpend = {
+  /** 服务端今日已用金额（如 `$31.47`），与左下角账号胶囊同源。 */
+  value: string;
+  /** 卡片下方副文案（单池展示剩余/总额度，双池展示 GPT · Gem 分项）。 */
+  hint: string;
+  /** 悬停提示，补充服务端口径与加油包余额。 */
+  title: string;
+};
+
+function nonNegNumber(value: unknown): number {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+function resolveDailyUsed(used: unknown, remaining: unknown, cap: unknown): number {
+  const raw = Number(used);
+  if (Number.isFinite(raw) && raw >= 0) return raw;
+  return Math.max(0, nonNegNumber(cap) - nonNegNumber(remaining));
+}
+
+/**
+ * 汇总 imgenai 服务端今日真实消耗，用于「用量」「总览」「首页」展示。
+ * 数据直接来自账户快照（与左下角账号胶囊完全一致），未登录或无有效订阅时返回 null。
+ */
+export function formatImgenaiTodaySpend(
+  sub: ImgenaiSubscription | null | undefined,
+  english = false,
+): ImgenaiTodaySpend | null {
+  if (!sub?.active) return null;
+  const showGpt = hasGptPool(sub);
+  const showGem = hasGemPool(sub);
+  if (!showGpt && !showGem) return null;
+
+  const gptUsed = resolveDailyUsed(sub.daily_used_usd, sub.daily_remaining_usd, sub.daily_cap_usd);
+  const gemUsed = resolveDailyUsed(sub.gemini_daily_used_usd, sub.gemini_daily_remaining_usd, sub.gemini_daily_cap_usd);
+  const gptPack = nonNegNumber(sub.pack_remaining_usd);
+  const gemPack = nonNegNumber(sub.gemini_pack_remaining_usd);
+
+  if (showGpt && showGem) {
+    const value = formatUsd(gptUsed + gemUsed);
+    const hint = `GPT ${formatUsd(gptUsed)} · Gem ${formatUsd(gemUsed)}`;
+    const gptRem = `${formatUsd(sub.daily_remaining_usd)}/${formatCompactUsd(sub.daily_cap_usd)}`;
+    const gemRem = `${formatUsd(sub.gemini_daily_remaining_usd)}/${formatCompactUsd(sub.gemini_daily_cap_usd)}`;
+    const title = english
+      ? `imgenai live billing · GPT left ${gptRem} · Gem left ${gemRem}`
+      : `imgenai 服务端实时统计 · GPT 剩余 ${gptRem} · Gem 剩余 ${gemRem}`;
+    return { value, hint, title };
+  }
+
+  if (showGem) {
+    const value = formatUsd(gemUsed);
+    const rem = `${formatUsd(sub.gemini_daily_remaining_usd)} / ${formatCompactUsd(sub.gemini_daily_cap_usd)}`;
+    const hint = english ? `Gemini left ${rem}` : `Gemini 剩余 ${rem}`;
+    const packNote = gemPack > 0
+      ? (english ? ` · Boost pack ${formatUsd(gemPack)}` : ` · 加油包余 ${formatUsd(gemPack)}`)
+      : "";
+    const title = english
+      ? `imgenai live billing · ${hint}${packNote}`
+      : `imgenai 服务端实时统计 · ${hint}${packNote}`;
+    return { value, hint, title };
+  }
+
+  const value = formatUsd(gptUsed);
+  const rem = `${formatUsd(sub.daily_remaining_usd)} / ${formatCompactUsd(sub.daily_cap_usd)}`;
+  const hint = english ? `Left ${rem}` : `剩余 ${rem}`;
+  const packNote = gptPack > 0
+    ? (english ? ` · Boost pack ${formatUsd(gptPack)}` : ` · 加油包余 ${formatUsd(gptPack)}`)
+    : "";
+  const title = english
+    ? `imgenai live billing · ${hint}${packNote}`
+    : `imgenai 服务端实时统计 · 今日${hint}${packNote}`;
+  return { value, hint, title };
 }

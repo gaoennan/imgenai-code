@@ -20,6 +20,7 @@ function runtime() {
     gatewayFailure: "",
     clientFailure: "",
     resumeWait: Promise.resolve(),
+    resumeFailure: null as Error | null,
     chain: async (value: any) => value,
     hangRequests: new Set<string>(),
   };
@@ -63,6 +64,7 @@ function runtime() {
     async resumeThread(params: any) {
       calls.push({ method: "resumeThread", params });
       await state.resumeWait;
+      if (state.resumeFailure) throw state.resumeFailure;
     },
   };
   const create = new Function("window", "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
@@ -114,7 +116,7 @@ function runtime() {
     target.postMessage(["push", ["pipeline", receiver, ["subscribe"], [{
       type: "notification", key: { hostId }, methods: [["turn/completed"]], listener: ["export", -3],
     }]]]);
-  return { api, install, window, port, sent, received, calls, state, toasts, failures, listeners, interceptors, subscribe, settle };
+  return { api, install, window, port, client, sent, received, calls, state, toasts, failures, listeners, interceptors, subscribe, settle };
 }
 
 function startFrame(receiver = -19): Frame {
@@ -241,6 +243,36 @@ describe("runtime context through host RPC", () => {
     assert.equal(env.calls[4].params.config.model_context_window, 262144);
     assert.deepEqual(env.sent[0], ["resolve", 7, { ...frame[2], conversationId: ["promise", -0.25] }]);
     assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
+  });
+
+  it("falls back to thread/resume when this Codex build does not expose resumeThread", async () => {
+    for (const missing of ["rpc", "local"]) {
+      const env = runtime();
+      // 宿主没有这个方法时 capnweb 回的原文；页面内的客户端则是方法本身不存在。
+      if (missing === "rpc") env.state.resumeFailure = new TypeError("'resumeThread' is not a function.");
+      else (env.client as any).resumeThread = undefined;
+      env.port.postMessage(turnFrame());
+      await env.settle();
+      await env.settle();
+      const last = env.calls.at(-1);
+      assert.equal(last.method, "thread/resume");
+      assert.equal(last.params.threadId, "thread");
+      assert.equal(last.params.config.model_context_window, 262144);
+      assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
+      assert.deepEqual(env.toasts, []);
+    }
+  });
+
+  it("does not resume twice when resumeThread itself fails", async () => {
+    for (const message of ["thread is busy", "'other' is not a function.", "x.resumeThread.map is not a function"]) {
+      const env = runtime();
+      env.state.resumeFailure = new Error(message);
+      env.port.postMessage(turnFrame());
+      await env.settle();
+      assert.equal(env.calls.at(-1).method, "resumeThread");
+      assert.deepEqual(env.sent.at(-1), ["reject", -0.25, ["error", "Error", message]]);
+      assert.deepEqual(env.toasts, [message]);
+    }
   });
 
   it("lets a same-port interrupt through while the next turn waits for context", async () => {

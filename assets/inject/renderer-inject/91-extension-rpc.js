@@ -111,13 +111,29 @@
     return typeof codexPerModelContextEnabled === "function" && codexPerModelContextEnabled();
   }
 
+  /**
+   * 带配置恢复会话。resumeThread 会顺带刷新宿主里的会话缓存，但不是每一版 Codex 都对页面开放它：
+   * 没开放时宿主回「'resumeThread' is not a function.」，旧会话每次发送都会被拦下。
+   * 方法不存在说明请求没有执行过，改走各版都有的 thread/resume 不会重复恢复；其它错误照常抛出。
+   */
+  async function codexPlusRpcResumeThread(client, params, options) {
+    if (typeof client.resumeThread === "function") {
+      try {
+        return await client.resumeThread(params);
+      } catch (error) {
+        if (!/^\W?(?:\w+\.)*resumeThread\W? is not a function\.?$/.test(String(error?.message || ""))) throw error;
+      }
+    }
+    return client.sendRequest("thread/resume", params, options);
+  }
+
   function codexPlusRpcContextSendRequest(client, signal) {
     return async (method, params, options) => {
       signal?.throwIfAborted();
       // Keep the desktop cache attached during native unload, so the composer does not resume
       // the thread with its old config while we wait for thread/loaded/list.
       const result = method === "thread/resume" && params.config
-        ? await client.resumeThread(params) : await client.sendRequest(method, params, options);
+        ? await codexPlusRpcResumeThread(client, params, options) : await client.sendRequest(method, params, options);
       signal?.throwIfAborted();
       return result;
     };

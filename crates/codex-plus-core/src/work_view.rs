@@ -9,6 +9,10 @@
 //! 这里只在启动 Codex 之前把 `[desktop] conversationDetailMode` 写回
 //! `STEPS_COMMANDS`，不碰 `config.toml` 的其它内容，也不干预已登录账号的
 //! Work 视图（只对 `RelayMode::PureApi` 生效）。
+//!
+//! imgenai：用「本地账号」登录时不看上面的开关，一律写回 Codex 视图。Work 模式的模型
+//! 列表和对话直接走 OpenAI 云端，只认真实 ChatGPT 账号；本地账号停在 Work 模式里，
+//! 发送键会一直是灰的，也没有任何提示（上游 #3695 的结论）。
 
 use std::path::Path;
 
@@ -21,8 +25,12 @@ const DETAIL_MODE_KEY: &str = "conversationDetailMode";
 /// 官方取值：Codex（命令式）视图。
 const CODEX_DETAIL_MODE: &str = "STEPS_COMMANDS";
 
-/// 开关是否应当介入：供应商配置、增强总开关、本开关都打开，且当前供应商是纯 API 模式。
+/// 是否应当介入：本地账号登录时总是介入；否则要求供应商配置、增强总开关、本开关都打开，
+/// 且当前供应商是纯 API 模式。
 pub fn should_apply(settings: &BackendSettings) -> bool {
+    if settings.chatgpt_compat_enabled {
+        return true;
+    }
     settings.relay_profiles_enabled
         && settings.enhancements_enabled
         && settings.codex_app_disable_work_view
@@ -145,5 +153,21 @@ mod tests {
         settings.enhancements_enabled = true;
         settings.relay_profiles_enabled = false;
         assert!(!should_apply(&settings));
+    }
+
+    #[test]
+    fn local_account_always_starts_in_codex_view() {
+        let temp = tempfile::tempdir().unwrap();
+        write_config(temp.path(), "conversationDetailMode = \"STEPS_PROSE\"\n");
+        let mut settings = BackendSettings::default();
+        assert_eq!(apply_detail_mode_preference(temp.path(), &settings).unwrap(), None);
+
+        // 本地账号进不了 Work 模式，不要求用户先打开「禁用 Work 视图」。
+        settings.chatgpt_compat_enabled = true;
+        assert!(!settings.codex_app_disable_work_view);
+        let replaced = apply_detail_mode_preference(temp.path(), &settings).unwrap();
+        assert_eq!(replaced.as_deref(), Some("STEPS_PROSE"));
+        let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
+        assert!(config.contains("conversationDetailMode = \"STEPS_COMMANDS\""));
     }
 }

@@ -119,8 +119,8 @@ fn response_contains_codex_target(response: &[u8], debug_port: u16) -> bool {
     };
     targets.iter().any(|target| {
         is_injectable_page_target(target)
-            // 主窗口标题会随产品名称或页面状态变化；与注入目标选择保持一致。
-            && (is_primary_codex_page_target(target) || is_exact_codex_app_main_target(target))
+            // 只认能注入的桌面主页面，其他 app 页面即使标题含 Codex 也不能提前结束等待（#3559）。
+            && is_primary_codex_app_main_target(target)
             && target
                 .url
                 .trim()
@@ -317,10 +317,14 @@ pub fn validate_cdp_websocket_url(url: &str, expected_port: u16) -> anyhow::Resu
 }
 
 pub fn pick_page_target(targets: &[CdpTarget]) -> anyhow::Result<CdpTarget> {
+    // 开发者工具和本地存储操作也要优先跟随注入选中的主窗，不能被同名网页抢走。
+    if let Ok(target) = pick_injectable_codex_page_target(targets) {
+        return Ok(target);
+    }
     let mut first_page = None;
     for target in targets
         .iter()
-        .filter(|target| is_injectable_page_target(target))
+        .filter(|target| is_injectable_page_target(target) && auxiliary_page(target).is_none())
     {
         first_page.get_or_insert(target);
         if is_primary_codex_page_target(target) {
@@ -336,9 +340,10 @@ pub fn pick_page_target(targets: &[CdpTarget]) -> anyhow::Result<CdpTarget> {
 }
 
 pub fn pick_injectable_codex_page_target(targets: &[CdpTarget]) -> anyhow::Result<CdpTarget> {
-    let priorities: [fn(&CdpTarget) -> bool; 4] = [
+    let priorities: [fn(&CdpTarget) -> bool; 5] = [
         is_exact_codex_app_main_target,
         is_primary_codex_app_target,
+        is_primary_codex_app_main_target,
         is_chatgpt_desktop_page_target,
         is_supported_codex_page_target,
     ];
@@ -379,13 +384,17 @@ pub fn is_codex_page_target(target: &CdpTarget) -> bool {
 }
 
 pub fn is_primary_codex_page_target(target: &CdpTarget) -> bool {
-    is_codex_page_target(target)
-        && !is_avatar_overlay_page_target(target)
-        && !is_quick_chat_page_target(target)
+    is_codex_page_target(target) && auxiliary_page(target).is_none()
 }
 
 fn is_exact_codex_app_main_target(target: &CdpTarget) -> bool {
     target.url.trim().eq_ignore_ascii_case("app://-/index.html")
+}
+
+/// 属于 Codex / ChatGPT 桌面端主页面（`app://-/index.html`，允许带 query/hash），
+/// 排除副窗，不依赖窗口标题包含 "Codex"（26.1201+ 标题为 "ChatGPT"，#3559）。
+fn is_primary_codex_app_main_target(target: &CdpTarget) -> bool {
+    is_codex_app_page_target(target) && auxiliary_page(target).is_none()
 }
 
 fn is_primary_codex_app_target(target: &CdpTarget) -> bool {
@@ -402,29 +411,44 @@ fn is_supported_codex_page_target(target: &CdpTarget) -> bool {
 }
 
 pub fn is_avatar_overlay_page_target(target: &CdpTarget) -> bool {
-    initial_route(target).is_some_and(|route| route.eq_ignore_ascii_case("/avatar-overlay"))
+    matches!(auxiliary_page(target), Some(AuxiliaryPage::AvatarOverlay))
 }
 
 pub fn is_quick_chat_page_target(target: &CdpTarget) -> bool {
-    initial_route(target).is_some_and(|route| {
-        let route = route.to_ascii_lowercase();
-        route == "/chatgpt/quick-chat"
-            || route == "/chatgpt/quick-chat-prewarm"
-            || route.starts_with("/chatgpt/quick-chat/")
-    })
+    matches!(auxiliary_page(target), Some(AuxiliaryPage::QuickChat))
 }
 
-fn initial_route(target: &CdpTarget) -> Option<String> {
-    if !is_injectable_page_target(target) {
+enum AuxiliaryPage {
+    AvatarOverlay,
+    QuickChat,
+    Spotlight,
+    Dictation,
+}
+
+fn auxiliary_page(target: &CdpTarget) -> Option<AuxiliaryPage> {
+    if !is_injectable_page_target(target) || !is_codex_app_page_target(target) {
         return None;
     }
     let url = reqwest::Url::parse(target.url.trim()).ok()?;
-    if !is_codex_app_page_target(target) {
-        return None;
+    let (_, route) = url
+        .query_pairs()
+        .find(|(key, _)| key.eq_ignore_ascii_case("initialRoute"))?;
+    // initialRoute 自身也可能携带经过编码的查询串或片段，只比较解码后的路径。
+    let path = route
+        .split(['?', '#'])
+        .next()?
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    match path.as_str() {
+        "/avatar-overlay" => Some(AuxiliaryPage::AvatarOverlay),
+        "/chatgpt/quick-chat" | "/chatgpt/quick-chat-prewarm" => Some(AuxiliaryPage::QuickChat),
+        _ if path.starts_with("/chatgpt/quick-chat/") => Some(AuxiliaryPage::QuickChat),
+        "/spotlight" => Some(AuxiliaryPage::Spotlight),
+        // imgenai：听写悬浮窗和它的设置窗同样加载 index.html，上游还没排除。
+        "/global-dictation" => Some(AuxiliaryPage::Dictation),
+        _ if path.starts_with("/global-dictation/") => Some(AuxiliaryPage::Dictation),
+        _ => None,
     }
-    url.query_pairs()
-        .find(|(key, _)| key.eq_ignore_ascii_case("initialRoute"))
-        .map(|(_, value)| value.into_owned())
 }
 
 fn is_chatgpt_desktop_page(title: &str, url: &str) -> bool {
@@ -445,12 +469,11 @@ pub fn extension_cdp_kind(target: &CdpTarget) -> Option<&'static str> {
     if !is_injectable_page_target(target) || !is_codex_app_page_target(target) {
         return None;
     }
-    if is_avatar_overlay_page_target(target) {
-        Some("avatar-overlay")
-    } else if is_quick_chat_page_target(target) {
-        Some("quick-chat")
-    } else {
-        Some("main")
+    match auxiliary_page(target) {
+        Some(AuxiliaryPage::AvatarOverlay) => Some("avatar-overlay"),
+        Some(AuxiliaryPage::QuickChat) => Some("quick-chat"),
+        Some(AuxiliaryPage::Spotlight | AuxiliaryPage::Dictation) => None,
+        None => Some("main"),
     }
 }
 
@@ -535,16 +558,90 @@ mod endpoint_tests {
 
     #[test]
     fn response_parser_accepts_app_main_independently_of_window_title() {
-        for title in ["ChatGPT", ""] {
-            let body = target_body(title, "app://-/index.html");
+        for (title, url) in [
+            ("ChatGPT", "app://-/index.html"),
+            ("", "app://-/index.html"),
+            ("ChatGPT", "app://-/index.html?restoreLastRoute=1"),
+            ("ChatGPT", "app://-/index.html?restoreLastRoute=on-focus"),
+            ("ChatGPT", "app://-/index.html?desktopSwitch=1"),
+            ("ChatGPT", "app://-/index.html?hostId=local"),
+            ("ChatGPT", "app://-/index.html?initialRoute=%2F"),
+            ("", "app://-/index.html#/thread/abc"),
+        ] {
+            let body = target_body(title, url);
             let targets = serde_json::from_str::<Vec<CdpTarget>>(&body).unwrap();
-            assert!(pick_injectable_codex_page_target(&targets).is_ok());
+            assert!(pick_injectable_codex_page_target(&targets).is_ok(), "should pick {title:?} {url}");
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                 body.len()
             );
 
-            assert!(response_contains_codex_target(response.as_bytes(), 9229));
+            assert!(
+                response_contains_codex_target(response.as_bytes(), 9229),
+                "should accept {title:?} {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn readiness_and_injection_agree_on_workers_and_titles() {
+        let mut targets = serde_json::json!([
+            {"id":"worker", "type":"worker", "url":"app://-/index.html",
+             "webSocketDebuggerUrl":"ws://127.0.0.1:9229/devtools/page/worker"},
+            {"id":"other", "type":"page", "title":"Codex", "url":"app://-/browser.html",
+             "webSocketDebuggerUrl":"ws://127.0.0.1:9229/devtools/page/other"}
+        ]);
+        let ready = |items: &Value| {
+            let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{items}");
+            response_contains_codex_target(response.as_bytes(), 9229)
+        };
+        let pick = |items: &Value| {
+            let targets: Vec<CdpTarget> = serde_json::from_value(items.clone()).unwrap();
+            pick_injectable_codex_page_target(&targets)
+                .ok()
+                .map(|target| target.id)
+        };
+        assert_eq!(pick(&targets), None);
+        assert!(!ready(&targets));
+
+        targets.as_array_mut().unwrap().push(serde_json::json!({
+            "id":"main", "type":"page", "title":"当前会话", "url":"app://-/index.html?hostId=local",
+            "webSocketDebuggerUrl":"ws://127.0.0.1:9229/devtools/page/main"
+        }));
+        assert!(ready(&targets));
+        assert_eq!(pick(&targets).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn auxiliary_windows_neither_signal_readiness_nor_displace_the_conversation() {
+        for (route, kind) in [
+            ("%2Fspotlight", None),
+            ("/spotlight", None),
+            ("%2Fglobal-dictation", None),
+            ("%2Fglobal-dictation%2Fsetup", None),
+            ("%2Favatar-overlay%3Fx%3D1", Some("avatar-overlay")),
+            ("%2Fchatgpt%2Fquick-chat-prewarm%23x", Some("quick-chat")),
+        ] {
+            let url = format!("app://-/index.html?hostId=local&initialRoute={route}");
+            let body = target_body("Codex", &url);
+            let response = format!("HTTP/1.1 200 OK\r\n\r\n{body}");
+            assert!(!response_contains_codex_target(response.as_bytes(), 9229));
+            let mut targets: Vec<CdpTarget> = serde_json::from_str(&body).unwrap();
+            assert_eq!(extension_cdp_kind(&targets[0]), kind);
+            assert!(pick_injectable_codex_page_target(&targets).is_err());
+            assert!(pick_page_target(&targets).is_err());
+
+            let mut main = targets[0].clone();
+            main.id = "main".into();
+            main.title = "当前会话".into();
+            main.url = "app://-/index.html?hostId=local".into();
+            main.web_socket_debugger_url = Some("ws://127.0.0.1:9229/devtools/page/main".into());
+            targets.push(main);
+            assert_eq!(pick_injectable_codex_page_target(&targets).unwrap().id, "main");
+            assert_eq!(pick_page_target(&targets).unwrap().id, "main");
+            let pages = select_extension_cdp_targets(&targets, None, Some("main")).unwrap();
+            assert_eq!(pages.len(), 1);
+            assert_eq!(pages[0].id, "main");
         }
     }
 

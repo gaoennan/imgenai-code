@@ -230,6 +230,11 @@ fn data_dir(manager: &UserScriptManager, extension: &str, host: BackendHost) -> 
         .join(extension)
 }
 
+/// imgenai 分发版：内置账户拓展的数据目录（卸载清理时用，那时不经过后台调用）。
+pub fn imgenai_account_data_dir(manager: &UserScriptManager) -> PathBuf {
+    data_dir(manager, "imgenai-account", BackendHost::Codex)
+}
+
 /// Claude Desktop 下一个拓展后台的数据目录（交给 claude-local 的注入计划用）。
 pub(crate) fn claude_data_dir(manager: &UserScriptManager, extension: &str) -> PathBuf {
     data_dir(manager, extension, BackendHost::ClaudeDesktop)

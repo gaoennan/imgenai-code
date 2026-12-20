@@ -108,6 +108,14 @@ pub fn run_extension_creator_mcp(args: &[std::ffi::OsString]) -> anyhow::Result<
 /// 卸载清理：把走网关的 Agent 恢复成直连（见 [`gateway_commands::restore_for_uninstall`]）。
 pub fn restore_gateway_for_uninstall() {
     gateway_commands::restore_for_uninstall();
+    imgenai::restore_antigravity_for_uninstall();
+}
+
+pub use imgenai::LINE_GUARD_FLAG as IMGENAI_LINE_GUARD_FLAG;
+
+/// imgenai 分发版：守护进程入口，见 [`imgenai::run_line_guard`]。
+pub fn run_imgenai_line_guard() {
+    imgenai::run_line_guard();
 }
 
 /// Computer Use 诊断入口。只给命令行与排障使用，不经过 GUI，也不注册到路由。

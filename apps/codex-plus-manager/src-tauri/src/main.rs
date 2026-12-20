@@ -10,6 +10,11 @@ fn main() {
         }
         return;
     }
+    // imgenai 分发版：守着客户端进程，它崩溃或被强行结束时把 Codex 改成直连 imgenai。
+    if args.get(1).is_some_and(|arg| arg == codex_plus_manager_lib::IMGENAI_LINE_GUARD_FLAG) {
+        codex_plus_manager_lib::run_imgenai_line_guard();
+        return;
+    }
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-browser-mcp") {
         if let Err(error) = codex_plus_manager_lib::run_browser_use_mcp() {
             eprintln!("浏览器控制 MCP 退出：{error:#}");

@@ -122,6 +122,10 @@ type AntigravityStatusResult = {
   hasGeminiKey?: boolean;
   keyName?: string;
   keyMasked?: string;
+  /** 「一直使用 imgenai 线路」开关。 */
+  keepLine?: boolean;
+  /** Antigravity 的配置文件里现在是不是 imgenai 线路。 */
+  lineActive?: boolean;
   env?: AntigravityEnv;
   code?: string;
   message?: string;
@@ -149,6 +153,7 @@ export function ImgenaiAntigravityPage({
   const [loading, setLoading] = useState(true);
   const [busyMode, setBusyMode] = useState<"desktop" | "vscode" | "cli" | null>(null);
   const [isolated, setIsolated] = useState(false);
+  const [savingLine, setSavingLine] = useState(false);
   const [status, setStatus] = useState<AntigravityStatusResult | null>(null);
   const [errorText, setErrorText] = useState("");
 
@@ -194,6 +199,30 @@ export function ImgenaiAntigravityPage({
     }
   };
 
+  const handleKeepLine = async (keep: boolean) => {
+    if (savingLine) return;
+    setSavingLine(true);
+    try {
+      const result = await callAccount<AntigravityStatusResult>("antigravityKeepLine", { keep });
+      if (result?.ok) {
+        setStatus((current) => (current ? { ...current, keepLine: result.keepLine, lineActive: result.lineActive } : current));
+        void notify(
+          "Antigravity",
+          keep
+            ? L("已保存 imgenai 线路，重新打开 Antigravity 后生效", "imgenai line saved. Reopen Antigravity to apply")
+            : L("已恢复为 Google 登录，重新打开 Antigravity 后生效", "Google sign-in restored. Reopen Antigravity to apply"),
+          "ok",
+        );
+      } else {
+        void notify("Antigravity", result?.message || L("保存失败", "Failed to save"), "failed");
+      }
+    } catch (error) {
+      void notify("Antigravity", String((error as Error)?.message || error), "failed");
+    } finally {
+      setSavingLine(false);
+    }
+  };
+
   const openDocs = () => {
     void callAccount("openUrl", { url: "https://antigravity.google/docs" }).catch(() => {});
   };
@@ -208,6 +237,8 @@ export function ImgenaiAntigravityPage({
   const loggedIn = status?.ok === true && status.loggedIn === true;
   const hasGeminiKey = loggedIn && status?.hasGeminiKey === true;
   const models = Array.isArray(env.models) ? env.models : [];
+  const keepLine = status?.keepLine !== false;
+  const lineActive = status?.lineActive === true;
 
   const desktopText = !env.desktopInstalled
     ? L("未检测到 Antigravity 桌面版", "Antigravity Desktop not detected")
@@ -251,7 +282,7 @@ export function ImgenaiAntigravityPage({
         "Antigravity Desktop must be 2.15.0 or newer for enterprise gateway mode.",
       ),
     );
-  } else if (hasGeminiKey && env.desktopInstalled && env.desktopRunning && !isolated) {
+  } else if (hasGeminiKey && env.desktopInstalled && env.desktopRunning && !isolated && !lineActive) {
     warnings.push(
       L(
         "检测到 Antigravity 桌面版正在运行：直接启动不会应用网关配置。请先完全退出 Antigravity，或勾选下方「独立窗口启动」。",
@@ -259,7 +290,7 @@ export function ImgenaiAntigravityPage({
       ),
     );
   }
-  if (hasGeminiKey && env.vscodeInstalled && env.vscodeRunning && !isolated) {
+  if (hasGeminiKey && env.vscodeInstalled && env.vscodeRunning && !isolated && !lineActive) {
     warnings.push(
       L(
         "检测到 VS Code 正在运行：直接启动 VS Code 不会应用新环境变量，请先完全退出 VS Code，或勾选「独立窗口启动」。",
@@ -361,11 +392,42 @@ export function ImgenaiAntigravityPage({
           <>
             <div className="imgenai-agy-row">
               <div className="imgenai-agy-row-main">
-                <div className="imgenai-agy-row-label">{L("启动方式", "Launch mode")}</div>
+                <div className="imgenai-agy-row-label">{L("一直使用 imgenai 线路", "Always use the imgenai line")}</div>
+                <div className="imgenai-agy-row-detail">
+                  {!keepLine
+                    ? L(
+                        "已关闭：只有从这里启动时走 imgenai，直接打开 Antigravity 用你自己的 Google 账号。",
+                        "Off: only launches from here use imgenai. Opening Antigravity directly uses your Google account.",
+                      )
+                    : lineActive
+                      ? L(
+                          "已生效：直接双击打开 Antigravity、VS Code 插件或 agy 都走 imgenai，不开本客户端也能用。想用回自己的 Google 账号，关掉即可。",
+                          "Active: Antigravity, the VS Code extension and agy use imgenai even when this app is closed. Turn off to go back to your Google account.",
+                        )
+                      : L(
+                          "从这里启动一次后自动生效：以后直接打开 Antigravity 也走 imgenai，不开本客户端也能用。",
+                          "Takes effect after launching once from here. Antigravity then keeps using imgenai even when this app is closed.",
+                        )}
+                </div>
+              </div>
+              <label className="imgenai-agy-checkbox">
+                <input
+                  checked={keepLine}
+                  disabled={savingLine}
+                  onChange={(event) => void handleKeepLine(event.target.checked)}
+                  type="checkbox"
+                />
+                <span>{keepLine ? L("已开启", "On") : L("已关闭", "Off")}</span>
+              </label>
+            </div>
+
+            <div className="imgenai-agy-row">
+              <div className="imgenai-agy-row-main">
+                <div className="imgenai-agy-row-label">{L("独立窗口", "Isolated window")}</div>
                 <div className="imgenai-agy-row-detail">
                   {L(
-                    "只通过启动环境变量生效，不改动 Antigravity 配置文件；退出后正常双击打开即可恢复原 Google 登录。",
-                    "Applies via launch environment variables only without modifying Antigravity config files.",
+                    "用一套独立的数据启动，可以和正在运行的 Antigravity 同时开着，不改动它的设置。",
+                    "Launches with separate data alongside a running Antigravity without changing its settings.",
                   )}
                 </div>
               </div>
@@ -375,7 +437,7 @@ export function ImgenaiAntigravityPage({
                   onChange={(event) => setIsolated(event.target.checked)}
                   type="checkbox"
                 />
-                <span>{L("独立窗口启动（不影响已登录的 Google 账号）", "Isolated window mode")}</span>
+                <span>{L("独立窗口启动", "Isolated window mode")}</span>
               </label>
             </div>
 

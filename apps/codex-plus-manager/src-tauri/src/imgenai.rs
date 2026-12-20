@@ -4,11 +4,18 @@
 //! - 打开「原生 Fast 强制解锁」（每台电脑一次，含旧版升级上来的）：imgenai 的模型都支持 Fast，
 //!   纯 API Key 登录的 Codex 默认不显示 Fast 按钮。
 //! - 启动时：上次退出切成直连 imgenai 的 Codex 配置改回网关（必须在网关接入、自动接管、启动 Codex 之前）。
-//! - 退出时：Codex 还连着本机网关的话改成直连 imgenai，客户端没开时 Codex 照样能用。
+//! - 退出时：Codex 还连着本机网关的话改成直连 imgenai，客户端没开时 Codex 照样能用。崩溃或被强行结束时
+//!   由守护进程来改（[`guard_line`]）。
 //! - 启动时（Windows）：当前用户的 NO_PROXY 补上回环地址，开着代理时 Codex 发往本机网关的请求不被交给代理
 //!   （见 core::imgenai_loopback_proxy）。
 
+use std::io::{BufRead, Write};
+use std::process::{Child, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+
 use codex_plus_core::bundled_extensions::IMGENAI_ACCOUNT_KEY;
+use codex_plus_core::imgenai_antigravity_line::{AntigravityLine, default_config_path};
 use codex_plus_core::imgenai_codex_direct;
 use serde_json::json;
 
@@ -111,6 +118,13 @@ pub fn switch_codex_direct_on_exit() {
     // 与网关接入时写进 Codex 配置的端口取法一致（常驻 helper 的端口，没有时用默认端口）。
     let gateway_port = codex_plus_core::resident_helper::resident_helper_port()
         .unwrap_or_else(codex_plus_core::protocol_proxy::protocol_proxy_port);
+    if switch_codex_direct(gateway_port, "exit") {
+        dismiss_guard();
+    }
+}
+
+/// 返回是否处理完了（包括不需要改）；出错时返回 false，留给守护进程再试一次。
+fn switch_codex_direct(gateway_port: u16, reason: &str) -> bool {
     let api_key = crate::commands::default_user_script_manager()
         .enabled_extension_backend(IMGENAI_ACCOUNT_KEY)
         .ok()
@@ -123,9 +137,114 @@ pub fn switch_codex_direct_on_exit() {
         gateway_port,
         &api_key,
     ) {
-        Ok(true) => log("imgenai.codex_switched_direct", json!({ "port": gateway_port })),
-        Ok(false) => log("imgenai.codex_direct_skipped", json!({ "port": gateway_port, "loggedIn": !api_key.is_empty() })),
-        Err(error) => log("imgenai.codex_switch_direct_failed", json!({ "message": format!("{error:#}") })),
+        Ok(true) => log("imgenai.codex_switched_direct", json!({ "port": gateway_port, "reason": reason })),
+        Ok(false) => log(
+            "imgenai.codex_direct_skipped",
+            json!({ "port": gateway_port, "loggedIn": !api_key.is_empty(), "reason": reason }),
+        ),
+        Err(error) => {
+            log("imgenai.codex_switch_direct_failed", json!({ "message": format!("{error:#}"), "reason": reason }));
+            return false;
+        }
+    }
+    true
+}
+
+/// 守护进程的启动参数。
+pub const LINE_GUARD_FLAG: &str = "--imgenai-line-guard";
+/// 客户端正常退出、已经自己改好时发给守护进程的话。
+const GUARD_BYE: &str = "bye";
+
+/// 正在运行的守护进程，以及已经告诉它的网关端口。
+static LINE_GUARD: Mutex<Option<(Child, u16)>> = Mutex::new(None);
+
+/// 本机网关起来之后调用：启动守护进程并告诉它端口。重复调用时端口没变就什么也不做。
+///
+/// 崩溃、被系统或用户强行结束时，客户端来不及把 Codex 改成直连。守护进程只读自己的标准输入：客户端不管怎么
+/// 没的，系统都会关掉管道的另一头，它读到结尾就去改，改完自己退出。客户端正常退出时先发一声「bye」，它直接结束。
+pub fn guard_line(port: u16) {
+    if cfg!(test) {
+        return;
+    }
+    let mut slot = LINE_GUARD.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((child, known)) = slot.as_mut() {
+        let alive = matches!(child.try_wait(), Ok(None));
+        if alive && *known == port {
+            return;
+        }
+        if alive && tell_guard(child, &port.to_string()) {
+            *known = port;
+            return;
+        }
+    }
+    *slot = None;
+    match spawn_guard() {
+        Ok(mut child) => {
+            if tell_guard(&mut child, &port.to_string()) {
+                *slot = Some((child, port));
+            }
+        }
+        Err(error) => log("imgenai.line_guard_failed", json!({ "message": error.to_string() })),
+    }
+}
+
+fn spawn_guard() -> std::io::Result<Child> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg(LINE_GUARD_FLAG).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    // 自成进程组：客户端由开机启动项拉起时，它一退出 launchd 会结束同组的进程。
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(codex_plus_core::windows_create_no_window());
+    }
+    command.spawn()
+}
+
+fn tell_guard(child: &mut Child, message: &str) -> bool {
+    child.stdin.as_mut().is_some_and(|stdin| writeln!(stdin, "{message}").and_then(|()| stdin.flush()).is_ok())
+}
+
+fn dismiss_guard() {
+    let mut slot = LINE_GUARD.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((mut child, _)) = slot.take() {
+        tell_guard(&mut child, GUARD_BYE);
+    }
+}
+
+/// 守护进程的主体：等客户端没了，网关也确实没人监听了，就把 Codex 改成直连 imgenai。
+pub fn run_line_guard() {
+    let Some(port) = port_after_unexpected_exit(std::io::stdin().lock()) else {
+        return;
+    };
+    // 客户端可能马上又被打开，等一下再看端口：有人监听就说明网关又在了，不用改。
+    std::thread::sleep(Duration::from_millis(1500));
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if std::net::TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok() {
+        return;
+    }
+    switch_codex_direct(port, "guard");
+}
+
+/// 读到管道结尾时返回最后一次收到的端口；收到「bye」（正常退出）或从没收到端口时返回 None。
+fn port_after_unexpected_exit(input: impl BufRead) -> Option<u16> {
+    let mut port = None;
+    for line in input.lines() {
+        match line.ok()?.trim() {
+            GUARD_BYE => return None,
+            text => port = text.parse().ok().or(port),
+        }
+    }
+    port
+}
+
+/// 卸载时：把 Antigravity 的配置放回原来的样子（Google 登录），卸载后没有地方能关这个开关了。
+pub fn restore_antigravity_for_uninstall() {
+    let data_dir = codex_plus_core::extension_backend::imgenai_account_data_dir(&crate::commands::default_user_script_manager());
+    let line = AntigravityLine::new(default_config_path(), &data_dir);
+    if let Err(error) = line.restore() {
+        log("imgenai.antigravity_line_failed", json!({ "step": "uninstall", "message": format!("{error:#}") }));
     }
 }
 
@@ -137,5 +256,19 @@ pub fn ensure_loopback_bypasses_proxy() {
         Ok(true) => log("imgenai.no_proxy_loopback_added", json!({})),
         Ok(false) => {}
         Err(error) => log("imgenai.no_proxy_loopback_failed", json!({ "message": format!("{error:#}") })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_acts_only_when_the_client_disappears_without_saying_bye() {
+        let read = |text: &str| port_after_unexpected_exit(std::io::Cursor::new(text.to_string()));
+        assert_eq!(read("57521\n"), Some(57521), "管道断了：崩溃或被强行结束");
+        assert_eq!(read("57521\n57600\n"), Some(57600), "以最后一次的端口为准");
+        assert_eq!(read("57521\nbye\n"), None, "正常退出时客户端自己已经改好");
+        assert_eq!(read(""), None, "网关没起来过，没有东西要改");
     }
 }

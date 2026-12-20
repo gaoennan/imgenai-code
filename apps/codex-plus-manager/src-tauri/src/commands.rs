@@ -4263,6 +4263,8 @@ pub fn sync_resident_helper() -> Option<u16> {
                 "manager.resident_helper.ready",
                 serde_json::json!({ "port": port }),
             );
+            // imgenai 分发版：客户端崩溃或被强行结束时，由守护进程把 Codex 改成直连。
+            crate::imgenai::guard_line(port);
             Some(port)
         }
         Err(error) => {

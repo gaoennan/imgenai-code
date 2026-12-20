@@ -19,6 +19,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
+use crate::imgenai_antigravity_line::{AntigravityLine, default_config_path};
+
 const DEFAULT_SITE: &str = "https://imgenai.net";
 /// 客户端专用的中转密钥名：登录后找这个名字的密钥，没有就新建一把。
 const KEY_NAME: &str = "桌面客户端";
@@ -84,6 +86,7 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "orderStatus" => account.order_status(params).await,
         "antigravityStatus" => account.antigravity_status().await,
         "launchAntigravity" => account.launch_antigravity(params).await,
+        "antigravityKeepLine" => account.antigravity_keep_line(params).await,
         "unreadMessages" => account.unread_messages().await,
         "messages" => account.messages().await,
         "readMessage" => account.read_message(params).await,
@@ -383,6 +386,8 @@ impl Account {
         }
         sessions.active = sessions.accounts.first().and_then(entry_id);
         self.write_sessions(&sessions)?;
+        // 退出登录后 Antigravity 也不再用这个账号的密钥；还有别的账号时，下次刷新状态会换成它的。
+        log_line_error("logout", self.antigravity_line().restore());
         Ok(json!({ "loggedIn": sessions.active.is_some(), "user": sessions.user(), "accounts": sessions.summary() }))
     }
 
@@ -636,7 +641,10 @@ impl Account {
         }
         let tokens = self.list_tokens().await?;
         let gemini = pick_gemini_token(&tokens);
-        let key_masked = gemini.and_then(usable_key).as_deref().map(mask_key).unwrap_or_default();
+        let key = gemini.and_then(usable_key);
+        let line = self.antigravity_line();
+        log_line_error("refresh", line.refresh(key.as_deref()));
+        let key_masked = key.as_deref().map(mask_key).unwrap_or_default();
         let key_name = gemini.and_then(|token| token.get("name").and_then(text_value)).unwrap_or_default();
         let env = crate::imgenai_antigravity::detect_environment();
         Ok(json!({
@@ -644,6 +652,8 @@ impl Account {
             "hasGeminiKey": gemini.is_some(),
             "keyName": key_name,
             "keyMasked": key_masked,
+            "keepLine": line.keep(),
+            "lineActive": line.active(),
             "env": env,
         }))
     }
@@ -662,15 +672,47 @@ impl Account {
                 "NO_GEMINI_KEY",
             ));
         };
+        // 独立窗口是为了和 Google 登录的主窗口并存，不写进共用的配置文件；其它启动方式保留线路，
+        // 之后直接打开 Antigravity 也走 imgenai。写不进去（例如公司已配了网关）时仍按环境变量启动。
+        let line_saved = !isolated && {
+            let saved = self.antigravity_line().remember(&key);
+            let active = saved.as_ref().is_ok_and(|active| *active);
+            log_line_error("launch", saved.map(|_| ()));
+            active
+        };
         let launched = match mode {
-            "cli" => crate::imgenai_antigravity::launch_cli(&key, &self.data_dir),
-            "vscode" => crate::imgenai_antigravity::launch_vscode(&key, &self.data_dir, isolated),
-            _ => crate::imgenai_antigravity::launch_desktop(&key, &self.data_dir, isolated),
+            "cli" => crate::imgenai_antigravity::launch_cli(&key, &self.data_dir, line_saved),
+            "vscode" => crate::imgenai_antigravity::launch_vscode(&key, &self.data_dir, isolated, line_saved),
+            _ => crate::imgenai_antigravity::launch_desktop(&key, &self.data_dir, isolated, line_saved),
         };
         match launched {
             Ok(message) => Ok(json!({ "mode": mode, "isolated": isolated, "message": message })),
+            // 线路已经存好，正在运行的窗口重新打开一次就生效，不必再回客户端点启动。
+            Err(error) if line_saved && error.code == "ANTIGRAVITY_RUNNING" => Err(ApiError::code(
+                "imgenai 线路已经保存好。请完全退出正在运行的 Antigravity 再打开，就会走 imgenai",
+                error.code,
+            )),
             Err(error) => Err(ApiError::code(error.message, error.code)),
         }
+    }
+
+    /// 「一直使用 imgenai 线路」开关：打开就写进 Antigravity 的配置文件，关闭就放回原来的设置（Google 登录）。
+    async fn antigravity_keep_line(&self, params: &Value) -> ApiResult<Value> {
+        let Some(keep) = params.get("keep").and_then(Value::as_bool) else {
+            return Err(ApiError::code("缺少开关状态", "INVALID_INPUT"));
+        };
+        let key = if keep { pick_gemini_token(&self.list_tokens().await?).and_then(usable_key) } else { None };
+        if keep && key.is_none() {
+            return Err(ApiError::code("当前账号暂未开通 Gemini 密钥，请联系客服开通", "NO_GEMINI_KEY"));
+        }
+        let line = self.antigravity_line();
+        line.set_keep(keep, key.as_deref())
+            .map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
+        Ok(json!({ "keepLine": line.keep(), "lineActive": line.active() }))
+    }
+
+    fn antigravity_line(&self) -> AntigravityLine {
+        AntigravityLine::new(default_config_path(), &self.data_dir)
     }
 
     /// 打开官网的某个页面（注册、找回密码、财务中心等都在官网完成）。
@@ -871,6 +913,16 @@ impl Account {
             )
             .await?;
         Ok(json!({ "bound": res.get("bound").is_some_and(truthy) }))
+    }
+}
+
+/// 保留线路失败不影响登录、启动这些主要操作，只记日志。
+fn log_line_error(step: &str, result: anyhow::Result<()>) {
+    if let Err(error) = result {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "imgenai.antigravity_line_failed",
+            json!({ "step": step, "message": format!("{error:#}") }),
+        );
     }
 }
 

@@ -29,7 +29,8 @@
   align-items: center;
   gap: 12px;
   min-width: 0;
-  flex: 1;
+  /* 放不下时按钮换到下一行，而不是把账号说明挤成一字一行。 */
+  flex: 1 1 340px;
 }
 
 .imgenai-agy-logo {

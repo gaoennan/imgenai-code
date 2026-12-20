@@ -21,6 +21,7 @@ pub const VSCODE_EXTENSION_ID: &str = "google.google-antigravity";
 pub const GATEWAY_MODELS: &[&str] = &[
     "gemini-4-carbon",
     "gemini-4-neon",
+    "gemini-helium",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3-flash",
@@ -33,6 +34,9 @@ pub const GATEWAY_MODELS: &[&str] = &[
 /// 且不可调节；显式列出内置的 `-low` / `-medium` / `-high` / `-xhigh` 变体后，桌面版、VS Code 插件
 /// 与 `agy` CLI 均可自由切换思考深度，发往中转站的 `genai` 请求仍会自动还原为规范模型名并携带
 /// `generationConfig.thinkingConfig.thinkingLevel`。
+///
+/// Antigravity 的网关型号表还没收录 `gemini-helium`，会把带档位的名字原样发出，中转站已按
+/// `gemini-helium-low` / `-medium` / `-high` / `-xhigh` 开通，两种写法都能用。
 pub const GATEWAY_MODEL_VARIANTS: &[&str] = &[
     "gemini-4-carbon-high",
     "gemini-4-carbon-medium",
@@ -41,6 +45,10 @@ pub const GATEWAY_MODEL_VARIANTS: &[&str] = &[
     "gemini-4-neon-high",
     "gemini-4-neon-medium",
     "gemini-4-neon-low",
+    "gemini-helium-xhigh",
+    "gemini-helium-high",
+    "gemini-helium-medium",
+    "gemini-helium-low",
     "gemini-4-hydrogen-xhigh",
     "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-medium",
@@ -744,7 +752,7 @@ mod tests {
     #[test]
     fn gateway_model_variants_expose_thinking_tiers_without_cluttering_display_list() {
         // 界面展示的规范模型列表保持干净，不带思考档位后缀。
-        assert_eq!(GATEWAY_MODELS.len(), 7);
+        assert_eq!(GATEWAY_MODELS.len(), 8);
         for model in GATEWAY_MODELS {
             assert!(
                 !model.ends_with("-low")
@@ -764,6 +772,10 @@ mod tests {
             "gemini-4-neon-medium",
             "gemini-4-neon-high",
             "gemini-4-neon-xhigh",
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
             "gemini-4-hydrogen-low",
             "gemini-4-hydrogen-medium",
             "gemini-4-hydrogen-high",
@@ -780,7 +792,7 @@ mod tests {
                 "缺少预期网关变体: {expected}"
             );
         }
-        assert_eq!(GATEWAY_MODEL_VARIANTS.len(), 17);
+        assert_eq!(GATEWAY_MODEL_VARIANTS.len(), 21);
     }
 
     #[test]

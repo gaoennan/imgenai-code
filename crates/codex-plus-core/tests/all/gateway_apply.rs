@@ -63,6 +63,8 @@ fn deepseek_input() -> ProviderInput {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -89,6 +91,8 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -1658,7 +1662,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     create_provider(
         &ctx.gateway,
         &ProviderInput {
-            name: "ChatGPT Pro · 2649340134@qq.com".into(),
+            name: "ChatGPT Pro · 1000000001@example.com".into(),
             base_url: "https://relay.test/v1".into(),
             protocol: RelayProtocol::Responses,
             keys: vec!["sk-relay".into()],
@@ -1672,6 +1676,8 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             strip_responses_image_detail: None,
             strip_responses_output_encrypted_content: None,
             image_compress: None,
+            zstd_request_compression: None,
+            compaction_model: None,
             disable_tool_search: None,
             multi_agent: None,
             custom_headers: None,
@@ -1727,12 +1733,12 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
         "{opus}"
     );
     // 分组名和描述显示在 Codex 的模型选择器里，账号要打码。
-    assert_eq!(opus["codex_plus_group"], "ChatGPT Pro · 26****34@qq.com");
+    assert_eq!(opus["codex_plus_group"], "ChatGPT Pro · 10****01@example.com");
     assert!(
         !opus["description"]
             .as_str()
             .unwrap_or_default()
-            .contains("2649340134"),
+            .contains("1000000001"),
         "悬停说明里也不能有原始账号：{}",
         opus["description"]
     );
@@ -1742,11 +1748,11 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     let pinned = model(&format!("{deepseek_id}/deepseek-v4-pro"));
     assert_eq!(pinned["codex_plus_group"], "DeepSeek");
     assert_eq!(pinned["display_name"], "DeepSeek-V4-Pro（DeepSeek）");
-    let second_id = profile_id_of(ctx, "ChatGPT Pro · 2649340134@qq.com");
+    let second_id = profile_id_of(ctx, "ChatGPT Pro · 1000000001@example.com");
     let second = model(&format!("{second_id}/deepseek-v4-pro"));
     // 打码后的账号名超过注入层认的后缀长度：用「·」前那段（池里没有别家同名开头）；分组名仍是完整账号名。
     assert_eq!(second["display_name"], "DeepSeek-V4-Pro（ChatGPT Pro）");
-    assert_eq!(second["codex_plus_group"], "ChatGPT Pro · 26****34@qq.com");
+    assert_eq!(second["codex_plus_group"], "ChatGPT Pro · 10****01@example.com");
     let auto = model("deepseek-v4-pro");
     assert_eq!(auto["display_name"], "DeepSeek-V4-Pro（自动）");
     assert_eq!(auto["codex_plus_group"], "自动组");
@@ -1813,7 +1819,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     );
     assert_eq!(
         ui["codex_plus_group_id"],
-        profile_id_of(ctx, "ChatGPT Pro · 2649340134@qq.com")
+        profile_id_of(ctx, "ChatGPT Pro · 1000000001@example.com")
     );
 
     // 关掉「模型名后带供应商」：同名几份的显示名只差看不见的零宽字符，去掉它们都是模型名本身，但互不相同。
@@ -1876,6 +1882,8 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
                 image_compress: None,
+                zstd_request_compression: None,
+                compaction_model: None,
                 disable_tool_search: None,
                 multi_agent: None,
                 custom_headers: None,
@@ -4987,6 +4995,8 @@ fn opencode_go_deepseek_metadata_drops_unsupported_medium_on_load() {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -5183,6 +5193,8 @@ fn opencode_go_hy4_metadata_uses_upstream_none_and_high() {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -5681,6 +5693,8 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
             strip_responses_image_detail: None,
             strip_responses_output_encrypted_content: None,
             image_compress: None,
+            zstd_request_compression: None,
+            compaction_model: None,
             disable_tool_search: None,
             multi_agent: None,
             custom_headers: None,
@@ -6251,4 +6265,391 @@ fn codex_gateway_preserves_multi_agent_v1_narrows_groups_and_gates_feature_flag(
     assert_eq!(find_version("gpt-b-only").as_deref(), Some("v2"));
     assert_eq!(find_version("gpt-6.1-sol").as_deref(), Some("v1"), "多供应商自动组应收敛为 v1");
     assert_eq!(find_version("group/mix-v2").as_deref(), Some("v1"), "跨供应商模型组即使全 v2 也应收敛为 v1");
+}
+
+#[test]
+fn codex_gateway_memory_models_manage_config_catalog_and_strict_routing() {
+    let fixture = fixture(57398);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    // 预置用户手写的 [memories] 键，验证托管写入与清理都不会破坏它们。
+    std::fs::write(
+        ctx.codex_home.join("config.toml"),
+        "model = \"gpt-6.1-sol\"\n\n[memories]\nuse_memories = true\nconsolidation_model = \"user-manual-model\"\n",
+    )
+    .unwrap();
+
+    let (_, primary_id) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "PrimaryGPT".into(),
+            base_url: "https://primary.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model: "gpt-6.1-sol".into(),
+            model_list: "gpt-6.1-sol[400k]".into(),
+            ..deepseek_input()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+    let (_, workbuddy_id) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "WorkBuddy".into(),
+            base_url: "https://workbuddy.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model: "deepseek-v4.1-flash".into(),
+            model_list: "deepseek-v4.1-flash[128k]".into(),
+            ..deepseek_input()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+    let (_, backup_id) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "BackupFlash".into(),
+            base_url: "https://backup.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model: "deepseek-v4.1-flash".into(),
+            model_list: "deepseek-v4.1-flash[256k]\ndeepseek-v4-pro[256k]".into(),
+            ..deepseek_input()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+
+    let extract_target = format!("{workbuddy_id}/deepseek-v4.1-flash");
+    let consolidation_target = format!("{backup_id}/deepseek-v4-pro");
+
+    // 1. 只配记忆提取模型：仅托管 extract_model，用户手写的 consolidation_model 与 use_memories 原样保留。
+    let extract_only: AgentBinding = serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "model": format!("{primary_id}/gpt-6.1-sol"),
+        "unknownModel": "mapToDefault",
+        "memoryExtractModel": extract_target,
+        "memoryConsolidationModel": ""
+    }))
+    .unwrap();
+    enable_binding(ctx, &ToolId::Codex, extract_only).unwrap();
+
+    let config_doc: toml::Value = toml::from_str(&codex_config(ctx)).unwrap();
+    assert_eq!(
+        config_doc["memories"]["extract_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL),
+        "启用全局聚合记忆提取模型后应在 [memories] 写入托管 extract_model"
+    );
+    assert_eq!(
+        config_doc["memories"]["consolidation_model"].as_str(),
+        Some("user-manual-model"),
+        "未配置记忆整合模型时应保留用户手写的 consolidation_model"
+    );
+    assert_eq!(config_doc["memories"]["use_memories"].as_bool(), Some(true));
+
+    // 2. 同时配置提取与整合到不同供应商与模型：两项都写入托管 slug，并发布为隐藏目录条目。
+    let both_binding: AgentBinding = serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "model": format!("{primary_id}/gpt-6.1-sol"),
+        "unknownModel": "mapToDefault",
+        "memoryExtractModel": extract_target,
+        "memoryConsolidationModel": consolidation_target
+    }))
+    .unwrap();
+    enable_binding(ctx, &ToolId::Codex, both_binding).unwrap();
+
+    let config_doc: toml::Value = toml::from_str(&codex_config(ctx)).unwrap();
+    assert_eq!(
+        config_doc["memories"]["extract_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL)
+    );
+    assert_eq!(
+        config_doc["memories"]["consolidation_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL)
+    );
+    assert_eq!(config_doc["memories"]["use_memories"].as_bool(), Some(true));
+
+    let catalog_path = config_doc["model_catalog_json"].as_str().unwrap();
+    let catalog_full = if std::path::Path::new(catalog_path).is_absolute() {
+        std::path::PathBuf::from(catalog_path)
+    } else {
+        ctx.codex_home.join(catalog_path)
+    };
+    let catalog: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&catalog_full).unwrap()).unwrap();
+    let find_entry = |slug: &str| {
+        catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["slug"].as_str() == Some(slug))
+            .cloned()
+    };
+    let extract_entry = find_entry(codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL)
+        .expect("目录应包含 cpx-memory/extract 隐藏条目");
+    assert_eq!(extract_entry["visibility"].as_str(), Some("hide"));
+    assert_eq!(extract_entry["context_window"].as_u64(), Some(128_000));
+    let consolidation_entry =
+        find_entry(codex_plus_core::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL)
+            .expect("目录应包含 cpx-memory/consolidation 隐藏条目");
+    assert_eq!(consolidation_entry["visibility"].as_str(), Some("hide"));
+    assert_eq!(consolidation_entry["context_window"].as_u64(), Some(256_000));
+
+    // 3. 精确路由：提取走 WorkBuddy/deepseek-v4.1-flash，整合走 BackupFlash/deepseek-v4-pro。
+    let gateway = ctx.gateway.load().unwrap();
+    let extract_plan = codex_plus_core::gateway::route::resolve_plan(
+        &gateway,
+        &ToolId::Codex,
+        codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL,
+        None,
+    )
+    .unwrap();
+    assert_eq!(extract_plan.candidates.len(), 1);
+    assert_eq!(extract_plan.candidates[0].relay.id, workbuddy_id);
+    assert_eq!(extract_plan.candidates[0].upstream_model, "deepseek-v4.1-flash");
+
+    let consolidation_plan = codex_plus_core::gateway::route::resolve_plan(
+        &gateway,
+        &ToolId::Codex,
+        codex_plus_core::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL,
+        None,
+    )
+    .unwrap();
+    assert_eq!(consolidation_plan.candidates.len(), 1);
+    assert_eq!(consolidation_plan.candidates[0].relay.id, backup_id);
+    assert_eq!(consolidation_plan.candidates[0].upstream_model, "deepseek-v4-pro");
+
+    // 4. 严格报错不静默回退：关闭 WorkBuddy 后，即便 BackupFlash 也提供 deepseek-v4.1-flash
+    // 且 unknownModel=mapToDefault，提取请求也必须直接报错，不能落到 BackupFlash 或 PrimaryGPT。
+    let mut disabled_gw = gateway.clone();
+    disabled_gw
+        .providers
+        .iter_mut()
+        .find(|p| p.relay.id == workbuddy_id)
+        .unwrap()
+        .enabled = false;
+    let err = codex_plus_core::gateway::route::resolve_plan(
+        &disabled_gw,
+        &ToolId::Codex,
+        codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL,
+        None,
+    )
+    .expect_err("关闭指定记忆供应商后必须返回明确错误，不能回退到其他供应商");
+    assert!(
+        err.to_string().contains("记忆提取"),
+        "错误信息应明确指出记忆提取阶段不可用：{err}"
+    );
+
+    // 4b. 指定供应商移除了该模型后，也必须报错。
+    let mut removed_model_gw = gateway.clone();
+    let wb = removed_model_gw
+        .providers
+        .iter_mut()
+        .find(|p| p.relay.id == workbuddy_id)
+        .unwrap();
+    wb.relay.model = "other-model".into();
+    wb.relay.model_list = "other-model".into();
+    wb.relay.config_contents = wb
+        .relay
+        .config_contents
+        .replace("deepseek-v4.1-flash", "other-model");
+    let err = codex_plus_core::gateway::route::resolve_plan(
+        &removed_model_gw,
+        &ToolId::Codex,
+        codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL,
+        None,
+    )
+    .expect_err("指定记忆供应商移除该模型后必须返回明确错误");
+    assert!(err.to_string().contains("deepseek-v4.1-flash"));
+
+    // 4c. 指定供应商被 Codex pool_exclude 排除后，也必须报错。
+    let mut excluded_gw = gateway.clone();
+    excluded_gw
+        .bindings
+        .get_mut("codex")
+        .unwrap()
+        .pool_exclude
+        .push(workbuddy_id.clone());
+    let err = codex_plus_core::gateway::route::resolve_plan(
+        &excluded_gw,
+        &ToolId::Codex,
+        codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL,
+        None,
+    )
+    .expect_err("指定记忆供应商被排除出 Codex 共享池后必须返回明确错误");
+    assert!(err.to_string().contains("记忆提取"));
+
+    // 5. 刷新配置、断开再重连后设置仍然保留；断开时清理托管 slug 不污染直连配置。
+    refresh_enabled(ctx).unwrap();
+    let after_refresh: toml::Value = toml::from_str(&codex_config(ctx)).unwrap();
+    assert_eq!(
+        after_refresh["memories"]["extract_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL)
+    );
+    assert_eq!(
+        after_refresh["memories"]["consolidation_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL)
+    );
+
+    let direct_settings = ctx.settings.load().unwrap();
+    let after_disable_gw = disable_binding(ctx, &direct_settings, &ToolId::Codex).unwrap();
+    let disabled_binding = after_disable_gw.binding(&ToolId::Codex).unwrap().clone();
+    assert_eq!(disabled_binding.memory_extract_model, extract_target);
+    assert_eq!(disabled_binding.memory_consolidation_model, consolidation_target);
+    let after_disable_cfg: toml::Value = toml::from_str(&codex_config(ctx)).unwrap();
+    assert!(
+        after_disable_cfg
+            .get("memories")
+            .and_then(|m| m.get("extract_model"))
+            .and_then(toml::Value::as_str)
+            != Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL),
+        "断开网关后不应残留 cpx-memory/extract 托管 slug"
+    );
+
+    // 重新接入后托管记忆配置自动恢复。
+    let mut reconnected = disabled_binding;
+    reconnected.enabled = true;
+    enable_binding(ctx, &ToolId::Codex, reconnected).unwrap();
+    let after_reconnect: toml::Value = toml::from_str(&codex_config(ctx)).unwrap();
+    assert_eq!(
+        after_reconnect["memories"]["extract_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL)
+    );
+    assert_eq!(
+        after_reconnect["memories"]["consolidation_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL)
+    );
+    assert_eq!(after_reconnect["memories"]["use_memories"].as_bool(), Some(true));
+
+    // 6. 清空两项记忆模型：只清托管 slug，保留用户原有的 use_memories = true。
+    let cleared: AgentBinding = serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "model": format!("{primary_id}/gpt-6.1-sol"),
+        "unknownModel": "mapToDefault",
+        "memoryExtractModel": "",
+        "memoryConsolidationModel": ""
+    }))
+    .unwrap();
+    enable_binding(ctx, &ToolId::Codex, cleared).unwrap();
+    let after_clear: toml::Value = toml::from_str(&codex_config(ctx)).unwrap();
+    assert!(after_clear["memories"].get("extract_model").is_none());
+    assert!(after_clear["memories"].get("consolidation_model").is_none());
+    assert_eq!(after_clear["memories"]["use_memories"].as_bool(), Some(true));
+}
+
+#[test]
+fn codex_gateway_memory_pins_survive_collisions_and_reject_reused_provider_ids() {
+    use codex_plus_core::aggregate_catalog::{
+        CODEX_MEMORY_CONSOLIDATION_MODEL as CONSOLIDATE, CODEX_MEMORY_EXTRACT_MODEL as EXTRACT,
+    };
+    use codex_plus_core::gateway::compaction_model::{Decision, decide};
+    use codex_plus_core::gateway::route::{model_entry_window, resolve_plan};
+
+    let fixture = fixture(57398);
+    let ctx = &fixture.ctx;
+    let add = |name: &str, host: &str, model: &str, models: &str| {
+        create_provider(
+            &ctx.gateway,
+            &ProviderInput {
+                name: name.into(),
+                base_url: format!("https://{host}.test/v1"),
+                protocol: RelayProtocol::Responses,
+                model: model.into(),
+                model_list: models.into(),
+                ..deepseek_input()
+            },
+            "",
+            None,
+        )
+        .unwrap()
+        .1
+    };
+    add("Primary", "primary", "main", "main");
+    let models = "model-a[128k]\nvendor/model-b[256k]";
+    let id = add("Private", "first", "model-a", models);
+    let pin = |upstream: &str| json!({
+        "kind": "provider", "providerId": id, "upstreamModel": upstream, "providerSource": ""
+    });
+    let binding: AgentBinding = serde_json::from_value(json!({
+        "model": "primary/main",
+        "unknownModel": "mapToDefault",
+        "compactionModel": "primary/main",
+        "memoryExtractModel": "private/model-a",
+        "memoryExtractTarget": pin("model-a"),
+        "memoryConsolidationModel": "private/vendor/model-b",
+        "memoryConsolidationTarget": pin("vendor/model-b"),
+    }))
+    .unwrap();
+    enable_binding(ctx, &ToolId::Codex, binding).unwrap();
+    let stages = [(EXTRACT, "model-a", 128_000), (CONSOLIDATE, "vendor/model-b", 256_000)];
+    let load = || GatewayStore::at(ctx.gateway.path.clone()).load().unwrap();
+    let assert_original = || {
+        let gateway = load();
+        let saved = gateway.binding(&ToolId::Codex).unwrap();
+        for (slug, upstream, window) in stages {
+            let plan = resolve_plan(&gateway, &ToolId::Codex, slug, None).unwrap();
+            assert_eq!(plan.candidates.len(), 1);
+            let only = &plan.candidates[0];
+            assert_eq!(only.relay.id, id);
+            assert!(only.relay.base_url.contains("first.test"));
+            assert_eq!(only.upstream_model, upstream);
+            assert_eq!(model_entry_window(&gateway, saved, slug), Some(window));
+            let request = json!({"model": slug, "input": [{"type": "compaction_trigger"}]});
+            assert!(matches!(
+                decide(&gateway, &ToolId::Codex, &request, "/responses", &plan, None),
+                Decision::NotApplicable
+            ));
+        }
+    };
+    assert_original();
+    let other = add(
+        "Other",
+        "other",
+        "private/model-a",
+        "private/model-a[64k]\nprivate/vendor/model-b[64k]",
+    );
+    assert_original();
+    let mut changed = load();
+    let original = changed.providers.iter_mut().find(|p| p.relay.id == id).unwrap();
+    original.source = "different".into();
+    for (slug, _, _) in stages {
+        assert!(resolve_plan(&changed, &ToolId::Codex, slug, None).is_err());
+    }
+    set_provider_enabled(&ctx.gateway, &id, false).unwrap();
+    for (slug, _, _) in stages {
+        assert!(resolve_plan(&load(), &ToolId::Codex, slug, None).is_err());
+    }
+    set_provider_enabled(&ctx.gateway, &id, true).unwrap();
+    assert_original();
+    delete_provider(&ctx.gateway, &other).unwrap();
+    let stale = load().binding(&ToolId::Codex).unwrap().clone();
+    delete_provider(&ctx.gateway, &id).unwrap();
+    let assert_unavailable = || {
+        let gateway = load();
+        let saved = gateway.binding(&ToolId::Codex).unwrap();
+        for (slug, _, _) in stages {
+            assert!(resolve_plan(&gateway, &ToolId::Codex, slug, None).is_err());
+            assert_eq!(model_entry_window(&gateway, saved, slug), None);
+        }
+    };
+    assert_unavailable();
+    assert_eq!(add("Private", "replacement", "model-a", models), id);
+    assert_unavailable();
+    // 旧窗口回写其他设置不能等同于用户重新点选供应商。
+    enable_binding(ctx, &ToolId::Codex, stale).unwrap();
+    assert_unavailable();
+    let mut saved = serde_json::to_value(load().binding(&ToolId::Codex).unwrap()).unwrap();
+    for field in ["memoryExtractTarget", "memoryConsolidationTarget"] {
+        assert_eq!(saved[field]["providerRemoved"], true);
+    }
+    saved["memoryExtractTarget"] = pin("model-a");
+    saved["memoryExtractTarget"]["reselect"] = json!(true);
+    enable_binding(ctx, &ToolId::Codex, serde_json::from_value(saved).unwrap()).unwrap();
+    let gateway = load();
+    let plan = resolve_plan(&gateway, &ToolId::Codex, EXTRACT, None).unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert!(plan.candidates[0].relay.base_url.contains("replacement.test"));
+    assert!(resolve_plan(&gateway, &ToolId::Codex, CONSOLIDATE, None).is_err());
 }

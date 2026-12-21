@@ -3,6 +3,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ pub struct BridgeContext {
     settings: Arc<dyn BridgeSettingsService>,
     runtime: Arc<dyn BridgeRuntimeService>,
     data: Arc<dyn BridgeDataService>,
+    helper_port: Option<u16>,
 }
 
 impl BridgeContext {
@@ -41,7 +43,13 @@ impl BridgeContext {
             settings,
             runtime,
             data,
+            helper_port: None,
         }
+    }
+
+    pub fn with_helper_port(mut self, helper_port: u16) -> Self {
+        self.helper_port = Some(helper_port);
+        self
     }
 
     pub fn core(runtime: Arc<dyn BridgeRuntimeService>) -> Self {
@@ -155,8 +163,22 @@ fn whale_settings(mut settings: BackendSettings, payload: &Value) -> BackendSett
 }
 
 
+// 移走拓展目录、更新内置开关都可能先于配置落盘；即使落盘失败也要按现状同步钩子。
+fn finish_script_change(
+    manager: &UserScriptManager,
+    result: anyhow::Result<crate::user_scripts::UserScriptConfig>,
+    sync: impl FnOnce(&UserScriptManager) -> Value,
+) -> anyhow::Result<Value> {
+    sync(manager);
+    result?;
+    manager.inventory()
+}
+
 #[async_trait]
 pub trait BridgeRuntimeService: Send + Sync {
+    fn user_script_manager(&self) -> anyhow::Result<&UserScriptManager> {
+        anyhow::bail!("当前运行时未连接拓展管理器")
+    }
     async fn user_script_inventory(&self) -> anyhow::Result<Value>;
     async fn user_script_inventory_with_runtime_status(
         &self,
@@ -164,23 +186,35 @@ pub trait BridgeRuntimeService: Send + Sync {
     ) -> anyhow::Result<Value> {
         self.user_script_inventory().await
     }
-    async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value>;
-    async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value>;
-    async fn delete_user_script(&self, key: String) -> anyhow::Result<Value>;
+    async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value> {
+        let manager = self.user_script_manager()?;
+        manager.set_global_enabled(enabled)?;
+        manager.inventory()
+    }
+    async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value> {
+        let manager = self.user_script_manager()?;
+        let result = manager.set_script_enabled(&key, enabled);
+        finish_script_change(manager, result, crate::extension_hooks::sync_default)
+    }
+    async fn delete_user_script(&self, key: String) -> anyhow::Result<Value> {
+        let manager = self.user_script_manager()?;
+        let result = manager.delete_user_script(&key);
+        finish_script_change(manager, result, crate::extension_hooks::sync_default)
+    }
     /// 保存一个拓展包的配置（Codex 里「拓展」详情页的设置面板用），回 `{status, config}`，config 是生效配置。
     async fn set_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
-        let config = crate::user_scripts::default_user_script_manager().set_extension_config(&key, &values)?;
+        let config = self.user_script_manager()?.set_extension_config(&key, &values)?;
         Ok(json!({ "status": "ok", "config": config }))
     }
     /// 同上，但只覆盖给出的项、其余已存的值保留。拓展自己调的 `saveConfig(values)` 走这个：
     /// 拓展常常只传改动的那一项，整份替换会把别的项（含密钥）悄悄打回默认值。
     async fn merge_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
-        let config = crate::user_scripts::default_user_script_manager().update_extension_config(&key, &values)?;
+        let config = self.user_script_manager()?.update_extension_config(&key, &values)?;
         Ok(json!({ "status": "ok", "config": config }))
     }
     /// 拓展的 README（Codex 里「拓展」详情页的「细节」页签用），见 [`crate::user_scripts::UserScriptManager::extension_readme`]。
     async fn extension_readme(&self, key: String) -> anyhow::Result<Value> {
-        crate::user_scripts::default_user_script_manager().extension_readme(&key)
+        self.user_script_manager()?.extension_readme(&key)
     }
     async fn reload_user_scripts(&self) -> anyhow::Result<Value>;
     async fn load_user_scripts(&self) -> anyhow::Result<Value> {
@@ -325,6 +359,10 @@ pub trait BridgeDataService: Send + Sync {
     }
     /// 关闭查询时释放本进程的只读缓存，默认实现兼容其他数据服务。
     async fn clear_usage_history(&self) {}
+    /// 只有用户明确关闭记录时才释放等待授权的日志保护。
+    async fn disable_usage_history(&self) {
+        self.clear_usage_history().await;
+    }
     async fn whale_session(&self, _session: SessionRef) -> anyhow::Result<Value> {
         Ok(json!({"status": "unavailable", "message": "当前后端暂不支持会话用量摘要"}))
     }
@@ -495,7 +533,11 @@ pub async fn handle_bridge_request(
             if let Ok(settings) = &result
                 && !settings.usage_history_enabled
             {
-                ctx.data.clear_usage_history().await;
+                if payload.get("usageHistoryEnabled") == Some(&Value::Bool(false)) {
+                    ctx.data.disable_usage_history().await;
+                } else {
+                    ctx.data.clear_usage_history().await;
+                }
             }
             // Codex 设置页改了设置：通知管理器重新读取，两边开关保持一致。
             if result.is_ok() {
@@ -568,14 +610,24 @@ pub async fn handle_bridge_request(
         // Codex 页面里的「远程控制」页（46-remote-control-page.js）。不在拓展路由白名单里：能开关服务、管理设备。
         // 启停要等监听线程就绪，放到阻塞线程池里跑。
         "/remote-control" => {
-            let payload = payload.clone();
-            tokio::task::spawn_blocking(move || crate::remote_control::bridge_route(&payload))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result)
+            if let Some(handler) = host_route(path) {
+                handler(payload.clone()).await
+            } else {
+                let payload = payload.clone();
+                tokio::task::spawn_blocking(move || crate::remote_control::bridge_route(&payload))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+            }
         }
         // 同一页里的「钉钉与飞书通知」。不在拓展路由白名单里：能改机器人 Webhook、开关推送。
-        "/remote-control/robots" => crate::remote_control::robots_bridge_route(&payload).await,
+        "/remote-control/robots" => {
+            if let Some(handler) = host_route(path) {
+                handler(payload.clone()).await
+            } else {
+                crate::remote_control::robots_bridge_route(&payload).await
+            }
+        }
         // Codex 页面里的「微信连接」页（45-weixin-connect-page.js）。不在拓展路由白名单里：能扫码登录、启停连接、改微信设置。
         // 扫码会话和运行中的连接都在管理器进程内存里，由管理器启动时登记成宿主路由（与它的 Tauri 命令共用实现）；
         // bridge 不在管理器进程里时没有登记，照实提示，而不是报「未知路径」。
@@ -647,14 +699,17 @@ pub async fn handle_bridge_request(
             if key.is_empty() {
                 Ok(json!({ "status": "failed", "message": "拓展 key 不能为空" }))
             } else {
-                // merge：拓展自己的设置面板保存（只覆盖给出的项）；通用表单逐项保存时传的是整份，照旧整份替换。
+                // merge：拓展自己的设置面板和通用表单逐项保存时只覆盖给出的项。
                 let saved = if payload.get("merge").and_then(Value::as_bool).unwrap_or(false) {
                     ctx.runtime.merge_extension_config(key, values).await
                 } else {
                     ctx.runtime.set_extension_config(key, values).await
                 };
                 match saved {
-                    Ok(value) => Ok(value),
+                    Ok(value) => {
+                        crate::user_scripts::notify_user_scripts_changed(false);
+                        Ok(value)
+                    }
                     Err(error) => Ok(json!({ "status": "failed", "message": format!("{error:#}") })),
                 }
             }
@@ -671,13 +726,24 @@ pub async fn handle_bridge_request(
                 }
             }
         }
-        "/user-scripts/load" => ctx.runtime.load_user_scripts().await,
-        "/user-scripts/reload" => match ctx.runtime.reload_user_scripts().await {
-            Err(error) if error.is::<crate::user_scripts::ReloadOutcomeUnknown>() => {
-                Ok(json!({ "status": "unknown", "message": error.to_string() }))
+        "/user-scripts/load" => {
+            let result = ctx.runtime.load_user_scripts().await;
+            if result.as_ref().is_ok_and(|inventory| inventory["initial_ran"] == true) {
+                crate::user_scripts::notify_user_scripts_changed(false);
             }
-            result => result,
-        },
+            result
+        }
+        "/user-scripts/reload" => {
+            // 启停、安装与卸载都在重载前落盘；即使重载失败，管理器也要重新读取实际状态。
+            let result = ctx.runtime.reload_user_scripts().await;
+            crate::user_scripts::notify_user_scripts_changed(false);
+            match result {
+                Err(error) if error.is::<crate::user_scripts::ReloadOutcomeUnknown>() => {
+                    Ok(json!({ "status": "unknown", "message": error.to_string() }))
+                }
+                result => result,
+            }
+        }
         "/cdp/targets" => ctx.runtime.cdp_targets().await,
         "/cdp/evaluate" => ctx.runtime.cdp_evaluate(payload.clone()).await,
         // 系统鼠标位置：拓展写「桌宠跟随鼠标」这类功能用（页面里拿不到窗口外的鼠标）。只读。
@@ -780,11 +846,17 @@ pub async fn handle_bridge_request(
         // 会话维护（Codex 设置页「会话」分组）：会改会话库，只给内置页面用，不在拓展白名单里。
         "/session-index/repair" => ctx.data.repair_session_index().await,
         "/session-index/report" => ctx.data.session_index_repair_report().await,
-        "/export-markdown" => result_value(
-            ctx.data
-                .export_markdown(session_from_payload(&payload))
-                .await,
-        ),
+        "/export-markdown" => {
+            let session = session_from_payload(&payload);
+            // 旧调用方不传主机。显式归属不明或远端的请求不能按同名 ID 查本机库。
+            if (payload.get("host_id").is_some() || payload.get("hostId").is_some())
+                && session.host_id.as_deref() != Some("local")
+            {
+                Err(anyhow::anyhow!("本地导出仅支持本机会话"))
+            } else {
+                result_value(ctx.data.export_markdown(session).await)
+            }
+        }
         "/thread-usage-history" => {
             ctx.data
                 .thread_usage_history(session_from_payload(&payload))
@@ -1009,9 +1081,12 @@ pub async fn handle_bridge_request(
         "/proxy-status" => {
             // 代理进程的实时请求状态只存在管理器内存里；桥接进程通过本地 helper
             // 的只读路由取一份快照，供 Codex 页面里的状态条轮询。
+            let Some(helper_port) = ctx.helper_port else {
+                return json!({ "status": "failed", "message": "当前桥接未配置 helper 端口" });
+            };
             let client = reqwest::Client::new();
             match client
-                .post("http://127.0.0.1:57321/proxy-status")
+                .post(format!("http://127.0.0.1:{helper_port}/proxy-status"))
                 .json(&serde_json::json!({}))
                 .timeout(std::time::Duration::from_secs(2))
                 .send()
@@ -1163,70 +1238,26 @@ impl CoreRuntimeService {
 
 #[async_trait]
 impl BridgeRuntimeService for CoreRuntimeService {
+    fn user_script_manager(&self) -> anyhow::Result<&UserScriptManager> {
+        self.user_scripts.as_ref().context("当前运行时未连接拓展管理器")
+    }
+
     async fn user_script_inventory(&self) -> anyhow::Result<Value> {
-        match &self.user_scripts {
-            Some(user_scripts) => user_scripts.inventory(),
-            None => Ok(empty_user_script_inventory()),
-        }
+        self.user_script_inventory_with_runtime_status(Value::Null).await
     }
 
-    async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value> {
-        match &self.user_scripts {
-            Some(user_scripts) => {
-                user_scripts.set_global_enabled(enabled)?;
-                user_scripts.inventory()
-            }
-            None => {
-                let mut inventory = empty_user_script_inventory();
-                inventory["enabled"] = json!(enabled);
-                Ok(inventory)
-            }
-        }
-    }
-
-    async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value> {
-        match &self.user_scripts {
-            Some(user_scripts) => {
-                let result = user_scripts.set_script_enabled(&key, enabled);
-                // 与管理器一致：拓展带的钩子 / Codex 资产跟着启停写回 Codex 配置。
-                crate::extension_hooks::sync_default(user_scripts);
-                result?;
-                user_scripts.inventory()
-            }
-            None => Ok(empty_user_script_inventory()),
-        }
-    }
-
-    async fn extension_readme(&self, key: String) -> anyhow::Result<Value> {
-        match &self.user_scripts {
-            Some(user_scripts) => user_scripts.extension_readme(&key),
-            None => anyhow::bail!("没有找到拓展 {key}"),
-        }
-    }
-
-    async fn delete_user_script(&self, key: String) -> anyhow::Result<Value> {
-        match &self.user_scripts {
-            Some(user_scripts) => {
-                let result = user_scripts.delete_user_script(&key);
-                crate::extension_hooks::sync_default(user_scripts);
-                result?;
-                user_scripts.inventory()
-            }
-            None => Ok(empty_user_script_inventory()),
-        }
+    async fn user_script_inventory_with_runtime_status(&self, payload: Value) -> anyhow::Result<Value> {
+        self.user_script_manager()?.inventory_with_runtime_status(payload.get("runtime_status"))
     }
 
     async fn load_user_scripts(&self) -> anyhow::Result<Value> {
-        if let (Some(user_scripts), Some(websocket_url), Some(evaluator)) = (
-            &self.user_scripts,
-            self.websocket_url.as_deref(),
-            &self.user_script_evaluator,
-        ) {
+        let user_scripts = self.user_script_manager()?;
+        let websocket_url = self.websocket_url.as_deref().context("Codex 页面尚未连接")?;
+        if let Some(evaluator) = &self.user_script_evaluator {
             evaluator(websocket_url, &user_scripts.build_initial_bundle()?)?;
-        } else {
-            anyhow::bail!("Codex 页面尚未连接");
+            return user_scripts.inventory();
         }
-        self.user_script_inventory().await
+        crate::user_scripts::load_scripts_at(websocket_url, user_scripts).await
     }
 
     async fn script_market_list(&self) -> anyhow::Result<Value> {
@@ -1259,17 +1290,14 @@ impl BridgeRuntimeService for CoreRuntimeService {
     }
 
     async fn reload_user_scripts(&self) -> anyhow::Result<Value> {
-        if let (Some(user_scripts), Some(websocket_url), Some(evaluator)) = (
-            &self.user_scripts,
-            self.websocket_url.as_deref(),
-            &self.user_script_evaluator,
-        ) {
+        let user_scripts = self.user_script_manager()?;
+        let websocket_url = self.websocket_url.as_deref().context("Codex 页面尚未连接")?;
+        if let Some(evaluator) = &self.user_script_evaluator {
             let bundle = user_scripts.build_reload_bundle()?;
             evaluator(websocket_url, &bundle)?;
-        } else {
-            anyhow::bail!("Codex 页面尚未连接");
+            return user_scripts.inventory();
         }
-        self.user_script_inventory().await
+        crate::user_scripts::reload_scripts_at(websocket_url, user_scripts).await
     }
 
     async fn cdp_targets(&self) -> anyhow::Result<Value> {
@@ -1473,6 +1501,18 @@ fn settings_payload_value(
                 .and_then(|value| value.as_str().map(|value| !value.trim().is_empty()))
                 .unwrap_or(false);
             dictation.insert("apiKeyConfigured".to_string(), json!(configured));
+        }
+        if let Some(web_search) = object.get_mut("webSearch").and_then(Value::as_object_mut) {
+            for (key, configured_key) in [
+                ("exaApiKey", "exaApiKeyConfigured"),
+                ("tavilyApiKey", "tavilyApiKeyConfigured"),
+            ] {
+                let configured = web_search
+                    .remove(key)
+                    .and_then(|value| value.as_str().map(|value| !value.trim().is_empty()))
+                    .unwrap_or(false);
+                web_search.insert(configured_key.to_string(), json!(configured));
+            }
         }
         object.insert(
             "managedSessionConnection".to_string(),
@@ -1750,6 +1790,28 @@ mod dictation_privacy_tests {
         assert!(!result.to_string().contains("fake-stepwise-private-key"));
         let empty = settings_payload_value(BackendSettings::default(), String::new(), false).unwrap();
         assert_eq!(empty["codexAppStepwiseApiKeyConfigured"], false);
+    }
+
+    #[test]
+    fn web_search_settings_bridge_removes_provider_keys_and_reports_status() {
+        const EXA_SENTINEL: &str = "SENTINEL_EXA_KEY_DO_NOT_LEAK";
+        const TAVILY_SENTINEL: &str = "SENTINEL_TAVILY_KEY_DO_NOT_LEAK";
+
+        let mut settings = BackendSettings::default();
+        settings.web_search.exa_api_key = EXA_SENTINEL.to_string();
+        settings.web_search.tavily_api_key = TAVILY_SENTINEL.to_string();
+        let result = settings_payload_value(settings, String::new(), false).unwrap();
+
+        assert!(result["webSearch"].get("exaApiKey").is_none());
+        assert!(result["webSearch"].get("tavilyApiKey").is_none());
+        assert_eq!(result["webSearch"]["exaApiKeyConfigured"], true);
+        assert_eq!(result["webSearch"]["tavilyApiKeyConfigured"], true);
+        assert!(!result.to_string().contains(EXA_SENTINEL));
+        assert!(!result.to_string().contains(TAVILY_SENTINEL));
+
+        let empty = settings_payload_value(BackendSettings::default(), String::new(), false).unwrap();
+        assert_eq!(empty["webSearch"]["exaApiKeyConfigured"], false);
+        assert_eq!(empty["webSearch"]["tavilyApiKeyConfigured"], false);
     }
 
     #[test]
@@ -2286,11 +2348,31 @@ pub fn devtools_url(debug_port: u16, target_id: &str) -> String {
     )
 }
 
-fn empty_user_script_inventory() -> Value {
-    json!({
-        "enabled": true,
-        "scripts": []
-    })
+#[test]
+fn failed_config_save_after_removal_still_clears_owned_hooks() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let config = root.join("user_scripts.json");
+    let manager = UserScriptManager::new(root.join("builtin"), root.join("user"), config.clone());
+    let package = root.join("user/demo");
+    fs::create_dir_all(package.join("hooks")).unwrap();
+    fs::write(package.join("hooks/run.mjs"), "export default () => null").unwrap();
+    fs::write(package.join("codexpp.json"), json!({
+        "id":"demo", "name":"demo", "hooks":{"Stop":[{"script":"hooks/run.mjs"}]}
+    }).to_string()).unwrap();
+    let sync = |m: &UserScriptManager| {
+        crate::extension_hooks::sync_codex_config(root, &root.join("manager"), m).unwrap()
+    };
+    let text = || fs::read_to_string(root.join("config.toml")).unwrap();
+    sync(&manager);
+    assert!(text().contains(crate::extension_hooks::HOOK_FLAG));
+    fs::create_dir(&config).unwrap(); // 目录不能作为配置文件读写。
+    let result = manager.delete_user_script_with_trash("user:demo", &root.join("trash"));
+    assert!(!package.exists());
+    let err = finish_script_change(&manager, result, sync).unwrap_err();
+    assert!(err.to_string().contains("读取拓展配置"), "{err}");
+    assert!(!text().contains(crate::extension_hooks::HOOK_FLAG));
 }
 
 #[cfg(test)]

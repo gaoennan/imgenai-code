@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
+import { displayWeixinWorkDir } from "./weixin-work-dir-display.ts";
 
 /**
  * Codex 左侧图标栏的「微信连接」页（45-weixin-connect-page.js）：经 bridge 路由 `/weixin-connect`
@@ -13,19 +14,38 @@ const shardPath = "../../../assets/inject/renderer-inject/45-weixin-connect-page
 
 type PageState = Record<string, any>;
 
-/** 分片顶层只有常量和函数声明：补上它依赖的工具函数，直接求值拿出渲染函数。 */
+/** 从实际拼装产物取出微信分片，补上它依赖的页面工具。 */
 async function loadShard() {
-  const source = await read(shardPath);
+  const manifest = JSON.parse(await read("../../../assets/inject/renderer-inject/manifest.json"));
+  const fragments: Array<{ name: string; lines: number }> = manifest.fragments;
+  const index = fragments.findIndex((fragment) => fragment.name === "45-weixin-connect-page.js");
+  const start = fragments.slice(0, index).reduce((sum, fragment) => sum + fragment.lines, 0);
+  const renderer = await read("../../../assets/inject/renderer-inject.js");
+  const source = renderer.split("\n").slice(start, start + fragments[index].lines).join("\n");
   const stubs = `
     const escapeHtml = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
     const codexPlusMenuIcons = { chevron: "<svg data-chevron></svg>", check: "<svg data-check></svg>" };
     const postJson = async () => ({ status: "failed" });
+    class Element {
+      constructor(value) { this.value = value; }
+      closest() { return this; }
+      getAttribute() { return "weixinConnectWorkDir"; }
+    }
     const codexPlusSectionGroupHtml = (id, html) => \`<div class="codex-plus-settings-group" data-codex-plus-section-group="\${id}">\${html}</div>\`;
   `;
-  return new Function(`${stubs}\n${source}\nreturn { codexPlusWeixinPageHtml, codexPlusWeixinPageState, codexPlusWeixinProjectPatch };`)() as {
+  return new Function(`${stubs}\n${source}
+    function changeWorkDir(value) {
+      let saved;
+      codexPlusWeixinSave = (patch) => { saved = patch; };
+      codexPlusWeixinHandleChange({ target: new Element(value) });
+      return saved;
+    }
+    return { codexPlusWeixinPageHtml, codexPlusWeixinPageState, codexPlusWeixinProjectPatch, changeWorkDir };
+  `)() as {
     codexPlusWeixinPageHtml: (state: PageState) => string;
     codexPlusWeixinPageState: PageState;
     codexPlusWeixinProjectPatch: (id: string) => PageState;
+    changeWorkDir: (value: string) => PageState | undefined;
   };
 }
 
@@ -69,6 +89,32 @@ const baseState = (patch: PageState = {}): PageState => ({
     weixinFocusEnabled: false,
   },
   ...patch,
+});
+
+test("微信工作目录只在显示时隐藏 Windows 扩展前缀，未编辑不保存", async () => {
+  const { codexPlusWeixinPageHtml, codexPlusWeixinPageState, changeWorkDir } = await loadShard();
+  for (const [raw, display] of [
+    ["", ""],
+    ["D:\\work", "D:\\work"],
+    ["\\\\?\\D:\\", "D:\\"],
+    ["\\\\?\\D:\\work with spaces", "D:\\work with spaces"],
+    ["\\\\?\\unc\\server\\share\\work", "\\\\server\\share\\work"],
+    ["\\\\?\\Volume{abc}\\work", "\\\\?\\Volume{abc}\\work"],
+    ["\\\\.\\COM1", "\\\\.\\COM1"],
+    ["/home/me/path?name", "/home/me/path?name"],
+  ]) {
+    const state = baseState();
+    state.data.settings.weixinConnectWorkDir = raw;
+    codexPlusWeixinPageState.data = state.data;
+    assert.equal(displayWeixinWorkDir(raw), display);
+    const input = codexPlusWeixinPageHtml(state).match(/<input[^>]*data-codex-weixin-field="weixinConnectWorkDir"[^>]*>/)?.[0];
+    assert.ok(input);
+    assert.ok(input.includes(`value="${display}"`));
+    assert.ok(input.includes(`title="${display}"`));
+    assert.equal(changeWorkDir(display), undefined);
+    assert.equal(codexPlusWeixinPageState.data.settings.weixinConnectWorkDir, raw);
+  }
+  assert.deepEqual(changeWorkDir("D:\\another directory"), { weixinConnectWorkDir: "D:\\another directory" });
 });
 
 test("路由不开放给拓展；routes.rs 有专门的分支，管理器没跑时照实提示", async () => {
@@ -140,12 +186,12 @@ test("Codex 左侧图标栏的「微信连接」入口：紧跟远程控制，�
   assert.match(renderer, /codexPlusWeixinConnectTab = "weixin-connect"/);
   assert.match(renderer, /openCodexPlusRemoteControlPage\(\) \},\n\s*\{ entry: "weixin", label: "微信连接", icon: icons\.weixin, open: \(\) => openCodexPlusWeixinConnectPage\(\) \}/);
   assert.match(renderer, /\[codexPlusRailNavId, \["home", \.\.\.codexPlusFoldedPages\(\)\.map\(\(page\) => page\.entry\)\]\],/, "打开时亮 Codex++ 入口");
-  assert.match(source, /document\.body\.appendChild\(overlay\);\n(?:\s*\/\/[^\n]*\n)*\s*installCodexPlusEmbeddedNav\(overlay(?:, codexPlus\w+SectionNav)?\);/, "在 Codex++ 页面里面打开：最左边保留 Codex++ 分组栏");
+  assert.match(source, /mountCodexPlusPage\(overlay, "weixin"\);\n(?:\s*\/\/[^\n]*\n)*\s*installCodexPlusEmbeddedNav\(overlay(?:, codexPlus\w+SectionNav)?\);/, "在 Codex++ 页面里面打开：最左边保留 Codex++ 分组栏");
   assert.match(renderer, /if \(tab === codexPlusWeixinConnectTab\) return "weixin";/);
-  // 两处图标栏点击监听都要排除新入口，否则点它会把刚打开的页面关掉。
-  assert.equal(renderer.split("#${codexPlusRailRemoteId}, #${codexPlusRailWeixinId}, #${codexPlusRailTasksId}`)) return;").length - 1, 2);
+  // 旧外壳的一处共享图标栏监听排除内置入口。
+  assert.equal(renderer.split("#${codexPlusRailRemoteId}, #${codexPlusRailWeixinId}, #${codexPlusRailTasksId}`)) return;").length - 1, 1);
   assert.match(renderer, /#\$\{codexPlusRailWeixinId\} > button/, "扫描调度排除自己的节点");
-  assert.match(renderer, /codexPlusRailRemoteId, codexPlusRailWeixinId, codexPlusRailTasksId, codexPlusRailExtensionsId, codexPlusRailSponsorId\]\.forEach\(\(id\) => \{/, "第三方入口排在内置之后");
+  assert.match(renderer, /for \(const \{ id \} of codexPlusNavEntrySpecs\(\)\) \{[\s\S]{0,250}cursor = node;[\s\S]{0,80}entries\.forEach/, "两种侧栏都将第三方入口排在内置入口之后");
   assert.match(source, /data-codex-plus-active-tab="\$\{codexPlusWeixinConnectTab\}"/);
   assert.match(source, /markCodexPlusExtensionNode\(overlay, "builtin-weixin-connect"\)/);
   assert.match(source, /setCodexPlusSidebarNavActive\(true, "weixin"\)/);
@@ -167,6 +213,50 @@ test("管理器带入项目保留原生项目 ID，带入会话只改目录", as
   assert.match(source, /id: `project:\$\{project\.id\}`, projectId: project\.id/);
   assert.match(source, /weixinConnectWorkDir: source\.cwd \|\| (?:form|current)\.weixinConnectWorkDir,\s+weixinConnectProjectId: source\.projectId \?\? (?:form|current)\.weixinConnectProjectId/);
   assert.doesNotMatch(source, /id: `session:\$\{session\.id\}`,\s+projectId:/);
+});
+
+test("带入目录的校验不能覆盖新策略、已卸载页面或更新的项目", async () => {
+  const source = await read("./WeixinPage.tsx");
+  const { transpile, ScriptTarget } = await import("typescript");
+  const logic = source.slice(source.indexOf("const importRequest ="), source.indexOf("const gatewayPayload ="));
+  const form = { weixinConnectWorkDir: "before", weixinConnectProjectId: "old",
+    weixinConnectAllowFrom: "user", weixinConnectAllowOutboundAttachments: false };
+  let current = { ...form };
+  let cleanup!: () => void;
+  let finish!: () => void;
+  let fail!: (error: string) => void;
+  const errors: unknown[] = [];
+  const select = new Function("form", "onFormChange", "useLayoutEffect", "invoke", "setImportError", `
+    const useRef = current => ({current}), t = value => value;
+    const setImportPending = () => {}, setSelectedSessionId = () => {};
+    ${transpile(logic, { target: ScriptTarget.ES2022 })}
+    return importWorkDir;
+  `)(form, (update: (value: typeof form) => typeof form) => { current = update(current); },
+    (effect: () => () => void, deps: unknown[]) => {
+      assert.deepEqual(deps, Object.values(form));
+      cleanup = effect();
+    },
+    () => new Promise<void>((resolve, reject) => { finish = resolve; fail = reject; }),
+    (error: unknown) => { if (error) errors.push(error); });
+  const sourceDir = { id: "session:a", cwd: "new" };
+  const pending = select(sourceDir);
+  current.weixinConnectAllowOutboundAttachments = true;
+  finish();
+  await pending;
+  assert.equal(current.weixinConnectWorkDir, "before");
+  current = { ...form };
+  const stale = select(sourceDir);
+  await select({ id: "project:b", projectId: "b", cwd: "" });
+  fail("stale");
+  await stale;
+  assert.deepEqual(errors, []);
+  assert.deepEqual(current, { ...form, weixinConnectProjectId: "b" });
+  current = { ...form };
+  const leaving = select(sourceDir);
+  cleanup();
+  finish();
+  await leaving;
+  assert.deepEqual(current, form);
 });
 
 test("样式：引用 Codex 变量、长文本省略号截断、行内控件可收缩", async () => {

@@ -2,10 +2,13 @@
 //!
 //! 只跑某个文件的用例：`cargo test -p codex-plus-data --test all provider_sync::`
 
+#![deny(duplicate_macro_attributes)]
+
 mod deletion_blob_backup;
 mod markdown;
 mod provider_sync;
 mod session_relocate;
+mod session_retention;
 mod storage_adapter;
 mod storage_safety_regressions;
 mod usage_candidate_db;

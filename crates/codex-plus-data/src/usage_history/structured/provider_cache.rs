@@ -20,6 +20,8 @@ struct ProxyObservationExtra {
     final_response_id: Option<String>,
     cached_tokens: Option<u64>,
     cached_tokens_known: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<u64>,
 }
 
 fn apply_proxy_extra(row: &mut RequestEvidence, data: Option<&str>) -> anyhow::Result<()> {
@@ -29,7 +31,11 @@ fn apply_proxy_extra(row: &mut RequestEvidence, data: Option<&str>) -> anyhow::R
         if let Some(usage) = &mut row.usage {
             usage.cached_tokens = extra.cached_tokens;
             usage.cached_tokens_known = extra.cached_tokens_known;
-        } else if extra.cached_tokens.is_some() || extra.cached_tokens_known.is_some() {
+            usage.reasoning_tokens = extra.reasoning_tokens;
+        } else if extra.cached_tokens.is_some()
+            || extra.cached_tokens_known.is_some()
+            || extra.reasoning_tokens.is_some()
+        {
             anyhow::bail!("proxy cache counts without usage");
         }
     }
@@ -48,7 +54,7 @@ fn stored_observation(data: &str, extra: Option<&str>) -> anyhow::Result<Option<
         return Ok(None);
     }
     apply_proxy_extra(&mut row, extra)?;
-    Ok(row.valid_capture().then_some(row))
+    Ok(row.valid_observation().then_some(row))
 }
 
 pub(super) struct Captured<T> {
@@ -109,10 +115,12 @@ impl ProviderCache {
         )?;
         let mut aliases = BTreeMap::new();
         {
-            let mut statement = db.prepare("SELECT id,target FROM aliases WHERE last_seen>=?1")?;
-            let rows = statement.query_map([Self::since(cutoff)], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
+            let mut statement =
+                db.prepare("SELECT id,target FROM aliases WHERE last_seen>=?1")?;
+            let rows = statement
+                .query_map([Self::since(cutoff)], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
             for row in rows {
                 let (id, target) = row?;
                 aliases.insert(id, target);
@@ -224,8 +232,7 @@ impl ProviderCache {
             tx.commit()?;
         }
         {
-            let mut statement =
-                db.prepare("SELECT id,target,last_seen FROM aliases WHERE last_seen>=?1")?;
+            let mut statement = db.prepare("SELECT id,target,last_seen FROM aliases WHERE last_seen>=?1")?;
             let rows = statement.query_map([Self::since(cutoff)], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
@@ -416,7 +423,8 @@ impl ProviderCache {
             .db
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
-        let mut statement = db.prepare("SELECT id,data FROM native_attributions WHERE at>=?1")?;
+        let mut statement =
+            db.prepare("SELECT id,data FROM native_attributions WHERE at>=?1")?;
         let rows = statement.query_map([Self::since(cutoff)], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -654,10 +662,7 @@ impl ProviderCache {
     }
 
     pub(super) fn native_legacy_until(&self) -> anyhow::Result<i64> {
-        let db = self
-            .db
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
+        let db = self.db.as_ref().ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
         Ok(db.query_row(
             "SELECT max(coalesce((SELECT floor FROM capture_retention WHERE kind='native_legacy_until'),0),
                         coalesce((SELECT max(at) FROM native_capture_cursors
@@ -668,13 +673,14 @@ impl ProviderCache {
 
     #[cfg(test)]
     pub(super) fn capture_proxy(&mut self, rows: &[RequestEvidence]) -> anyhow::Result<usize> {
-        self.capture_proxy_log(rows, None)
+        self.capture_proxy_log(rows, None, None)
     }
 
     pub(super) fn capture_proxy_log(
         &mut self,
         rows: &[RequestEvidence],
         replay: Option<(i64, i64)>,
+        gap: Option<i64>,
     ) -> anyhow::Result<usize> {
         let db = self
             .db
@@ -730,7 +736,7 @@ impl ProviderCache {
                     .and_then(|saved| saved.merge_observation(row));
                 let denied = denied
                     || duplicates.contains(row.id.as_str())
-                    || !row.valid_capture()
+                    || !row.valid_observation()
                     || old.is_some() && merged.is_none();
                 let at = if row.timestamp_ms > 0 {
                     row.timestamp_ms
@@ -775,11 +781,18 @@ impl ProviderCache {
                             final_response_id: extra.final_response_id.clone(),
                             cached_tokens: extra.usage.and_then(|u| u.cached_tokens),
                             cached_tokens_known: extra.usage.and_then(|u| u.cached_tokens_known),
+                            reasoning_tokens: extra.usage.and_then(|u| u.reasoning_tokens),
                         })?;
                         writes += save_extra.execute(params![row.id, data])?;
                     }
                 }
             }
+        }
+        if let Some(gap) = gap {
+            tx.execute(
+                "UPDATE capture_retention SET floor=max(floor,?1) WHERE kind='proxy_legacy_until'",
+                [gap],
+            )?;
         }
         if let Some((first, last)) = replay {
             let legacy_until: i64 = tx.query_row(
@@ -875,15 +888,14 @@ impl ProviderCache {
             "SELECT data,{extra} FROM completed_proxy_requests AS observed
             WHERE session=?1 AND at>=?4 AND (at BETWEEN ?2 AND ?3
                 OR (?5 AND at=(SELECT max(at) FROM completed_proxy_requests
-                    WHERE session=?1 AND at<?2 AND at>=?4))
+                    WHERE session=?1 AND at<?2 AND at>=?4 AND json_extract(data,'$.success')=1))
                 OR (?5 AND at=(SELECT min(at) FROM completed_proxy_requests
-                    WHERE session=?1 AND at>?3)))
+                    WHERE session=?1 AND at>?3 AND json_extract(data,'$.success')=1)))
             ORDER BY at DESC,id",
         ))?;
-        let rows = statement.query_map(
-            params![session, since.max(floor), until, floor, include_neighbors],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-        )?;
+        let rows = statement.query_map(params![session, since.max(floor), until, floor, include_neighbors], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
         let rows = rows
             .map(|row| {
                 let (data, extra) = row?;
@@ -935,7 +947,7 @@ impl ProviderCache {
             let prior = current
                 .entry(&row.id)
                 .or_insert(std::borrow::Cow::Borrowed(row));
-            if !row.valid_capture() {
+            if !row.valid_observation() {
                 rejected.insert(row.id.clone());
             } else {
                 match prior.merge_observation(row) {
@@ -1041,8 +1053,7 @@ mod retention_tests {
     use super::*;
 
     #[test]
-    fn captures_past_the_old_row_limit_keep_competitors_and_existing_floors() -> anyhow::Result<()>
-    {
+    fn captures_past_the_old_row_limit_keep_competitors_and_existing_floors() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let cutoff = Local::now().date_naive() - Days::days(5);
         let at = Local::now().timestamp_millis();
@@ -1051,11 +1062,9 @@ mod retention_tests {
         let db = cache.db.as_ref().unwrap();
         for table in ["completed_native_requests", "completed_proxy_requests"] {
             db.execute(
-                &format!(
-                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                &format!("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
                   INSERT INTO {table}(id,at,session,data)
-                  SELECT printf('%032d',i),?2,'unrelated','{{}}' FROM n"
-                ),
+                  SELECT printf('%032d',i),?2,'unrelated','{{}}' FROM n"),
                 params![MAX_EVENTS - 1, at],
             )?;
             db.execute(
@@ -1068,14 +1077,7 @@ mod retention_tests {
                 "session":"wanted","turn":"turn","model":"model","at":at,"binding_since":at-1,
                 "identity":([id; 32]),"provider":"supplier"
             }))?;
-            cache.capture_native(
-                "source",
-                i64::from(id),
-                &[([id; 32], native)],
-                true,
-                0,
-                "test",
-            )?;
+            cache.capture_native("source", i64::from(id), &[([id; 32], native)], true, 0, "test")?;
             let proxy = serde_json::from_value(json!({
                 "id":id.to_string(),"threadId":"wanted","model":"model","upstreamModel":"model",
                 "relayId":"supplier","success":true,"state":"success","statusCode":200,
@@ -1090,9 +1092,7 @@ mod retention_tests {
         for table in ["completed_native_requests", "completed_proxy_requests"] {
             assert_eq!(cache.capture_floor(table)?, at - 60_000);
             let count: usize = cache.db.as_ref().unwrap().query_row(
-                &format!("SELECT count(*) FROM {table}"),
-                [],
-                |r| r.get(0),
+                &format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)
             )?;
             assert_eq!(count, MAX_EVENTS + 1);
         }

@@ -427,6 +427,32 @@ where
 }
 
 #[cfg(windows)]
+pub(crate) fn checked_process_snapshot() -> anyhow::Result<Vec<(u32, String)>> {
+    use windows::Win32::Foundation::ERROR_NO_MORE_FILES;
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?;
+    anyhow::ensure!(!snapshot.is_invalid(), "invalid Windows process snapshot");
+    let _guard = HandleGuard(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    unsafe { Process32FirstW(snapshot, &mut entry) }?;
+    let mut processes = Vec::new();
+    loop {
+        processes.push((
+            entry.th32ProcessID,
+            nul_terminated_wide_to_string(&entry.szExeFile),
+        ));
+        match unsafe { Process32NextW(snapshot, &mut entry) } {
+            Ok(()) => {}
+            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(processes),
+            Err(error) => return Err(error).context("incomplete Windows process snapshot"),
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn terminate_process(process_id: u32) -> bool {
     let Ok(handle) = (unsafe {
         OpenProcess(
@@ -1371,6 +1397,17 @@ impl TrackedWindowsProcess {
         }))
     }
 
+    /// 只从已确认退出的原始句柄取退出码，避免 PID 复用或把 STILL_ACTIVE 当成退出码。
+    pub fn exit_code(&self) -> anyhow::Result<Option<u32>> {
+        use std::os::windows::io::AsRawHandle;
+        if self.is_alive()? {
+            return Ok(None);
+        }
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(HANDLE(self.handle.as_raw_handle()), &mut code) }?;
+        Ok(Some(code))
+    }
+
     pub fn is_alive(&self) -> anyhow::Result<bool> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -2056,6 +2093,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(held.is_alive().unwrap());
+        let tracked = TrackedWindowsProcess::capture(child.0.id(), &std::env::current_exe().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracked.exit_code().unwrap(), None);
         assert_eq!(child_process_birth_id(&child.0), Some(held.birth_id));
         let environment = held.stop_environment().unwrap();
         assert_eq!(
@@ -2081,5 +2122,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!held.is_alive().unwrap());
+        assert_eq!(tracked.exit_code().unwrap(), Some(0));
     }
 }

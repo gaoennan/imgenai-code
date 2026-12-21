@@ -190,27 +190,34 @@ var codexPlusProviderEditing = (() => {
   function profileHasModelRoutes(routes) {
     return (routes ?? []).some((route) => route.model.trim() !== "" && route.targetRelayId.trim() !== "");
   }
-  function profileRequiresLocalProxy(profile) {
-    if (profile.relayMode === "aggregate" || profile.aggregate) return true;
-    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    if (profile.protocol !== "responses") return true;
-    if (profileHasModelRoutes(profile.modelRoutes)) return true;
-    if (profile.relayMode === "pureApi" && profile.noAuth) return true;
-    if (profile.webSearchHistoryCompat) return true;
-    if (profile.localCompactionPromptAtEnd === true) return true;
-    if (profile.stripImageGenerationTool === true) return true;
-    if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) return true;
-    if (profile.stripResponsesImageDetail === true) return true;
-    if (profile.stripResponsesOutputEncryptedContent === true) return true;
-    if (profile.imageCompress === true) return true;
-    if (profile.autoReviewModel?.trim()) return true;
-    if (profile.strictResponsesReasoning === true) return true;
+  function localProxyReasons(profile, legacyProxy = false) {
+    if (isAggregateRelayProfile(profile)) return ["聚合供应商"];
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return [];
+    const reasons = [];
+    if (legacyProxy) reasons.push("旧版独立代理");
+    if (profile.protocol !== "responses") reasons.push("协议转换");
+    if (profileHasModelRoutes(profile.modelRoutes)) reasons.push("模型路由");
+    if (profile.relayMode === "pureApi" && profile.noAuth) reasons.push("免 Key 转发");
+    if (profile.webSearchHistoryCompat) reasons.push("联网搜索历史兼容");
+    if (profile.localCompactionPromptAtEnd === true) reasons.push("压缩提示词后置");
+    if (profile.stripImageGenerationTool === true) reasons.push("移除生图工具");
+    if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
+    if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
+    if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
+    if (profile.imageCompress === true) reasons.push("大图压缩");
+    if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
+    if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
+    if (profile.strictResponsesReasoning === true) reasons.push("严格推理兼容");
+    if (!profile.modelMetadata?.includes("codex_plus_reasoning_parameters")) return reasons;
     try {
       const metadata = JSON.parse(profile.modelMetadata || "{}");
-      if (Object.values(metadata).some((entry) => entry?.codex_plus_reasoning_parameters === "omit" || entry?.codex_plus_reasoning_parameters === "passthrough")) return true;
+      if (Object.values(metadata).some((entry) => entry?.codex_plus_reasoning_parameters === "omit" || entry?.codex_plus_reasoning_parameters === "passthrough")) reasons.push("逐模型推理参数");
     } catch {
     }
-    return false;
+    return reasons;
+  }
+  function profileRequiresLocalProxy(profile) {
+    return localProxyReasons(profile).length > 0;
   }
   function isAggregateRelayProfile(profile) {
     return isAggregateProfile(profile);
@@ -341,6 +348,9 @@ var codexPlusProviderEditing = (() => {
   }
   function imageCompressEnabled(profile) {
     return profile.imageCompress === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function zstdRequestCompressionEnabled(profile) {
+    return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function pureApiImageGenerationEnabled(profile) {
     return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
@@ -490,7 +500,7 @@ var codexPlusProviderEditing = (() => {
   function buildRelayConfigToml(profile, options) {
     const searchHistoryCompat = profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
     const localCompaction = profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-    const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imageCompressEnabled(profile) || pureApiImageGenerationEnabled(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
+    const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imageCompressEnabled(profile) || zstdRequestCompressionEnabled(profile) || pureApiImageGenerationEnabled(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
     const apiKey = profile.apiKey.trim();
     const sessionProvider = normalizeRelaySessionProvider(profile.sessionProvider);
     const rootLines = [
@@ -620,10 +630,10 @@ var codexPlusProviderEditing = (() => {
     if ("upstreamBaseUrl" in patch) {
       next.baseUrl = patch.upstreamBaseUrl || "";
     }
-    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
+    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
       const searchHistoryCompat = next.webSearchHistoryCompat === true && next.protocol === "responses" && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
       const localCompaction = next.localCompactionPromptAtEnd === true && (next.protocol === "responses" || next.protocol === "chatCompletions") && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
-      const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || imageCompressEnabled(next) || pureApiImageGenerationEnabled(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
+      const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || imageCompressEnabled(next) || zstdRequestCompressionEnabled(next) || pureApiImageGenerationEnabled(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
       next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
         requiresOpenAiAuth: next.relayMode !== "pureApi"
       });
@@ -1226,6 +1236,8 @@ ${key} = ${value}`]);
       vlmModel: "",
       vlmBaseUrl: "",
       imageCompress: false,
+      zstdRequestCompression: false,
+      compactionModel: "",
       userAgent: "",
       customHeaders: [],
       sub2apiEnabled: false,
@@ -1271,6 +1283,8 @@ ${key} = ${value}`]);
         vlmModel: "",
         vlmBaseUrl: "",
         imageCompress: false,
+        zstdRequestCompression: false,
+        compactionModel: "",
         userAgent: "",
         customHeaders: [],
         sub2apiEnabled: false,
@@ -1742,6 +1756,8 @@ ${key} = ${value}`]);
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: profile.stripResponsesOutputEncryptedContent === true,
       imageCompress: profile.imageCompress === true,
+      zstdRequestCompression: profile.zstdRequestCompression === true,
+      compactionModel: profile.compactionModel?.trim() || "",
       disableToolSearch: profile.disableToolSearch === true,
       pureApiImageGeneration: profile.pureApiImageGeneration === true,
       anthropicAuthHeader: normalizeAnthropicAuthHeader(profile.anthropicAuthHeader),
@@ -1827,6 +1843,7 @@ ${key} = ${value}`]);
     memberLabel: () => memberLabel,
     memberStatus: () => memberStatus,
     memberTarget: () => memberTarget,
+    memoryTargetFromPicker: () => memoryTargetFromPicker,
     modelDispatch: () => modelDispatch,
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
@@ -1875,12 +1892,13 @@ ${key} = ${value}`]);
     slugify: () => slugify,
     speedOf: () => speedOf,
     splitModels: () => splitModels,
+    strictTargetAvailable: () => strictTargetAvailable,
     subscriptionBlockReason: () => subscriptionBlockReason,
     toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
-    usageRangeStart: () => usageRangeStart,
+    usageRangeBounds: () => usageRangeBounds,
     validateDraft: () => validateDraft,
     validateProviderDraft: () => validateProviderDraft,
     visibleOwnModels: () => visibleOwnModels
@@ -2257,6 +2275,10 @@ ${count + 1}`;
       titleModel: source.titleModel ?? "",
       compactionModel: source.compactionModel ?? "",
       compactionReasoningEffort: source.compactionReasoningEffort ?? "",
+      memoryExtractModel: source.memoryExtractModel ?? "",
+      memoryExtractTarget: source.memoryExtractTarget,
+      memoryConsolidationModel: source.memoryConsolidationModel ?? "",
+      memoryConsolidationTarget: source.memoryConsolidationTarget,
       contextWindow: source.contextWindow ? String(source.contextWindow) : "",
       claudeEnableEffort: source.claudeEnableEffort,
       poolExclude: [...source.poolExclude ?? []],
@@ -2352,6 +2374,10 @@ ${count + 1}`;
       titleModel: draft.titleModel.trim(),
       compactionModel: draft.compactionModel.trim(),
       compactionReasoningEffort: draft.compactionReasoningEffort.trim(),
+      memoryExtractModel: draft.memoryExtractModel.trim(),
+      memoryExtractTarget: draft.memoryExtractTarget,
+      memoryConsolidationModel: draft.memoryConsolidationModel.trim(),
+      memoryConsolidationTarget: draft.memoryConsolidationTarget,
       contextWindow: window && Number.isFinite(window) ? window : null,
       claudeEnableEffort: draft.claudeEnableEffort,
       poolExclude: [...draft.poolExclude],
@@ -2441,6 +2467,25 @@ ${count + 1}`;
     if (disabledGroup(payload, model)) return false;
     const lower = model.trim().toLowerCase();
     return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
+  }
+  function memoryTargetFromPicker(item, previous) {
+    if (item.defaultModelSelection) {
+      const reselect = previous?.kind === "provider" && previous.providerRemoved;
+      return { kind: "provider", ...item.defaultModelSelection, ...reselect ? { reselect: true } : {} };
+    }
+    return { kind: item.model.startsWith(GROUP_MODEL_PREFIX) ? "group" : "auto" };
+  }
+  function strictTargetAvailable(payload, model, exclude, target) {
+    const slug = modelSlugFromRowName(model.trim());
+    if (!slug || !payload) return true;
+    if (target?.kind === "provider") {
+      const upstream = modelSlugFromRowName(target.upstreamModel);
+      return !target.providerRemoved && slug === `${target.providerId}/${upstream}` && servingProviders(payload, upstream, exclude).some((entry) => entry.id === target.providerId && (entry.source ?? "") === target.providerSource);
+    }
+    if (target?.kind === "group") {
+      return payload.groups.some((group) => !group.disabled && groupModelId(group.id).toLowerCase() === slug.toLowerCase() && group.members.length > 0);
+    }
+    return target?.kind === "auto" && servingProviders(payload, slug, exclude).length > 0;
   }
   function validateDraft(draft, payload, retainedModel, retainedSelection) {
     if (payload) {
@@ -3019,7 +3064,7 @@ ${count + 1}`;
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, disableToolSearch: false, multiAgent: "" };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, multiAgent: "", compactionModel: "" };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -3050,8 +3095,10 @@ ${count + 1}`;
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
       imageCompress: entry.imageCompress === true,
+      zstdRequestCompression: entry.zstdRequestCompression === true,
       disableToolSearch: entry.disableToolSearch === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
+      compactionModel: entry.compactionModel?.trim() ?? "",
       customHeaders: providerHeaderRows(entry.customHeaders)
     };
   }
@@ -3071,8 +3118,10 @@ ${count + 1}`;
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
       imageCompress: draft.imageCompress === true,
+      zstdRequestCompression: draft.zstdRequestCompression === true,
       disableToolSearch: draft.disableToolSearch === true,
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
+      compactionModel: draft.compactionModel?.trim() ?? "",
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
     };
   }
@@ -3100,12 +3149,10 @@ ${count + 1}`;
     if (!draft.model.trim() && splitModels(draft.modelList).length === 0) return "至少填一个模型";
     return proxyAddressError(draft.proxy) ?? providerHeadersValidationMessage(draft.customHeaders ?? []);
   }
-  function usageRangeStart(range, now = /* @__PURE__ */ new Date()) {
-    const days = range === "today" ? 1 : range === "7d" ? 7 : range === "30d" ? 30 : 0;
-    if (!days) return void 0;
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    start.setDate(start.getDate() - (days - 1));
-    return start.getTime();
+  function usageRangeBounds(range, now = /* @__PURE__ */ new Date()) {
+    const days = { today: 1, yesterday: 2, "7d": 7, "30d": 30, all: 0 }[range];
+    const midnight = (offset) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+    return { sinceMs: days ? midnight(1 - days) : null, untilMs: range === "yesterday" ? midnight(0) : null };
   }
   function relayFilterFromFocus(focus) {
     if (focus.relayUnknown) return { id: "", label: focus.relayLabel || "", unknown: true };
@@ -3431,6 +3478,7 @@ ${count + 1}`;
       endpoint_host_mismatch: "主机与本地服务配置不符",
       endpoint_port_mismatch: "端口与本地服务配置不符",
       endpoint_path_mismatch: "路径与本地服务配置不符",
+      workspace_backend_stale: "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex",
       selection_changed: "当前供应商或模型已改变",
       managed_config_changed: "托管配置已改变"
     };

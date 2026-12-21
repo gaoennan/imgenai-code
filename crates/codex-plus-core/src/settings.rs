@@ -11,6 +11,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item};
 
+use crate::session_retention::{
+    SessionRetentionPolicy, disable_enabled_policies_on_rule_change, remove_orphaned_rule_policies,
+    session_source_rules_match_digest, validate_session_retention_policies,
+};
+use crate::session_sources::{SessionSourceRule, validate_session_source_rules};
 use crate::tools::{ToolConfig, ToolId};
 
 type SettingsChangeListener = Box<dyn Fn() + Send + Sync>;
@@ -143,6 +148,22 @@ pub struct RelayProfile {
     /// 避免撑爆上游请求体上限（413）。默认关闭，行为与旧版一致。
     #[serde(rename = "imageCompress", default)]
     pub image_compress: bool,
+    /// 上游 Zstd 请求体压缩开关（#3578）：开启后，发往上游的 HTTP JSON 请求体先用 Zstd（Level 3）无损压缩
+    /// 并附带 `Content-Encoding: zstd`。默认关闭，为 false 时不写出以保持既有导出兼容。
+    #[serde(
+        rename = "zstdRequestCompression",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub zstd_request_compression: bool,
+    /// 供应商专属压缩模型（#3575）：空串沿用本地服务全局压缩模型；`"self"` / `"off"` 表示强制跟随当前主模型；
+    /// 填具体模型名（可带 `<供应商 id>/` 前缀）则优先用该模型承接本供应商的上下文压缩请求。
+    #[serde(
+        rename = "compactionModel",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub compaction_model: String,
     #[serde(
         rename = "userAgent",
         default,
@@ -485,6 +506,8 @@ impl Default for RelayProfile {
             vlm_model: String::new(),
             vlm_base_url: String::new(),
             image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -516,10 +539,31 @@ impl Default for RelayProfile {
     }
 }
 
+/// GitHub Copilot 订阅下默认仅开放 `/responses` 端点的已知模型系列兜底规则（#3410、#3712）：
+/// - GPT-6 及以上系列（`gpt-6`、`gpt-6-*`、`gpt-6.*`、`gpt-7*` 等）
+/// - `grok-4.7` 及其变体（`grok-4.7-*`）
+///
+/// 实际优先使用同步自上游 `supported_endpoints` 或用户显式配置的 `model_protocols`。
+pub(crate) fn is_copilot_responses_only_model(normalized: &str) -> bool {
+    if let Some(rest) = normalized.strip_prefix("gpt-") {
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 {
+            let tail = &rest[digits_len..];
+            if (tail.is_empty() || tail.starts_with('.') || tail.starts_with('-'))
+                && let Ok(major) = rest[..digits_len].parse::<u32>()
+                && major >= 6
+            {
+                return true;
+            }
+        }
+    }
+    normalized == "grok-4.7" || normalized.starts_with("grok-4.7-")
+}
+
 impl RelayProfile {
-    /// 按模型解析实际使用的上游协议（#3410）：
-    /// 1. 优先命中 `model_protocols` 中的显式覆盖（忽略 `[1M]` 等窗口后缀与大小写）；
-    /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的模型自动走 `RelayProtocol::Responses`；
+    /// 按模型解析实际使用的上游协议（#3410、#3712）：
+    /// 1. 优先命中 `model_protocols` 中的显式覆盖（含从 Copilot `supported_endpoints` 同步的结果，忽略 `[1M]` 等窗口后缀与大小写）；
+    /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的系列自动走 `RelayProtocol::Responses`；
     /// 3. 其余回退供应商级默认 `self.protocol`。
     pub fn protocol_for_model(&self, model: &str) -> RelayProtocol {
         let normalized = model
@@ -540,17 +584,9 @@ impl RelayProfile {
             }) {
                 return *proto;
             }
-            // GitHub Copilot 订阅中以下模型仅开放 `/responses` 端点，走 `/chat/completions` 会报 unsupported_api_for_model。
+            // GitHub Copilot 订阅中 GPT-6+ 及 grok-4.7 系列仅开放 `/responses` 端点，走 `/chat/completions` 会报 unsupported_api_for_model。
             if crate::gateway::accounts::relay_account_kind(self).as_deref() == Some("copilot")
-                && matches!(
-                    normalized.as_str(),
-                    "gpt-6-sol"
-                        | "gpt-6.1-sol"
-                        | "gpt-6.1-terra"
-                        | "gpt-6-astra"
-                        | "gpt-6.2-astra"
-                        | "grok-4.7"
-                )
+                && is_copilot_responses_only_model(&normalized)
             {
                 return RelayProtocol::Responses;
             }
@@ -686,6 +722,14 @@ impl RelayProfile {
     /// （官方登录、聚合模式不在此处理）。压缩在图片处理为 send-as-is 时进行。
     pub fn compresses_large_images(&self) -> bool {
         self.image_compress
+            && self.relay_mode != RelayMode::Aggregate
+            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+    }
+
+    /// 是否在转发给上游前以 Zstd（Level 3）无损压缩 HTTP JSON 请求体（#3578）；
+    /// 默认关闭，仅对经本地代理/网关发往第三方上游的 HTTP 请求生效。
+    pub fn compresses_zstd_request_body(&self) -> bool {
+        self.zstd_request_compression
             && self.relay_mode != RelayMode::Aggregate
             && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
     }
@@ -1009,6 +1053,58 @@ impl DictationSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSearchProvider {
+    #[default]
+    Exa,
+    Tavily,
+}
+
+/// 服务端 Web 搜索配置。默认关闭，不影响既有 Chat/Responses 行为。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WebSearchSettings {
+    pub enabled: bool,
+    pub provider: WebSearchProvider,
+    pub exa_api_key: String,
+    pub exa_api_key_env: String,
+    pub tavily_api_key: String,
+    pub tavily_api_key_env: String,
+    pub result_limit: u8,
+    /// 单次用户请求内允许执行的最大 web_search 轮数。
+    pub max_rounds: u8,
+    pub timeout_seconds: u64,
+}
+
+impl Default for WebSearchSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: String::new(),
+            exa_api_key_env: "EXA_API_KEY".to_string(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: "TAVILY_API_KEY".to_string(),
+            result_limit: 5,
+            max_rounds: 3,
+            timeout_seconds: 20,
+        }
+    }
+}
+
+impl WebSearchSettings {
+    pub fn normalize(&mut self) {
+        self.exa_api_key = self.exa_api_key.trim().to_string();
+        self.exa_api_key_env = self.exa_api_key_env.trim().to_string();
+        self.tavily_api_key = self.tavily_api_key.trim().to_string();
+        self.tavily_api_key_env = self.tavily_api_key_env.trim().to_string();
+        self.result_limit = self.result_limit.clamp(1, 20);
+        self.max_rounds = self.max_rounds.clamp(1, 10);
+        self.timeout_seconds = self.timeout_seconds.clamp(1, 60);
+    }
+}
+
 /// Agent 桌宠目前支持的宿主；其余值保存时过滤掉。
 pub const AGENT_PET_SUPPORTED_AGENTS: &[&str] = &["codex"];
 /// 随启动器内嵌的桌宠音效组。设置里还认可下载音效组 id 和 `custom`，其余值回落到 `duck`。
@@ -1312,6 +1408,8 @@ pub struct BackendSettings {
     pub settings_revision: String,
     #[serde(default)]
     pub dictation: DictationSettings,
+    #[serde(rename = "webSearch", default)]
+    pub web_search: WebSearchSettings,
     #[serde(rename = "codexAppPath", default)]
     pub codex_app_path: String,
     /// 自动接管官方 App：开启后用户自己双击启动官方 App 时由 Codex++ 接管并注入。
@@ -1338,6 +1436,10 @@ pub struct BackendSettings {
         default = "default_session_index_repair_enabled"
     )]
     pub session_index_repair_enabled: bool,
+    #[serde(rename = "sessionSourceRules", default)]
+    pub session_source_rules: Vec<SessionSourceRule>,
+    #[serde(rename = "sessionRetentionPolicies", default)]
+    pub session_retention_policies: Vec<SessionRetentionPolicy>,
     /// 切换供应商/默认模型后，下次启动前把仍停在旧默认模型的会话迁到新默认（#2081）。
     /// 默认关闭；用户手动改过模型的会话不受影响。
     #[serde(rename = "threadModelFollowSwitchEnabled", default)]
@@ -1359,10 +1461,24 @@ pub struct BackendSettings {
     pub chatgpt_compat_username: String,
     #[serde(rename = "chatgptCompatEmail", default, skip_serializing_if = "String::is_empty")]
     pub chatgpt_compat_email: String,
-    /// 流式请求等上游响应头的上限（秒）。默认 120；首字时间经常超过 120s 的上游
-    /// （长推理模型、慢中转，#3130）可在 settings.json 调大，上限 3600，写小不生效。
+    /// 模型请求等上游响应头的上限（秒，#3130 / #3637）：
+    /// - `None`（未设置 / `null`）：沿用内置默认（流式 120s、非流式/压缩/图片 600s），保持多供应商故障转移行为；
+    /// - `Some(0)`：关闭模型请求响应头等待超时（覆盖流式与非流式模型请求）；经本地协议代理或网关转发的模型请求，其建连阶段由 `upstreamConnectTimeoutSecs` 单独控制，默认 5s、设为 0 可关闭；
+    /// - `Some(secs)`（正数）：按 `120..=86400` 夹取并同时作用于流式与非流式模型请求。
     #[serde(rename = "upstreamStreamHeaderTimeoutSecs", default)]
     pub upstream_stream_header_timeout_secs: Option<u64>,
+    /// 经本地协议代理或网关转发的模型请求的上游 TCP/TLS 建连超时（秒）：0 表示不单独限制连接阶段，仍受响应头超时约束；不影响模型列表、余额等辅助请求。
+    #[serde(
+        rename = "upstreamConnectTimeoutSecs",
+        default = "default_upstream_connect_timeout_secs"
+    )]
+    pub upstream_connect_timeout_secs: u64,
+    /// 流式响应相邻数据块之间的最长等待（秒）。
+    #[serde(
+        rename = "upstreamStreamIdleTimeoutSecs",
+        default = "default_upstream_stream_idle_timeout_secs"
+    )]
+    pub upstream_stream_idle_timeout_secs: u64,
     /// 当前 Codex 原生 auth 的显式选择；None 表示旧版本未设置，Some(None) 表示明确不登录。
     #[serde(rename = "nativeAuthSelection", default)]
     pub native_auth_selection: Option<NativeAuthSelection>,
@@ -1394,6 +1510,17 @@ pub struct BackendSettings {
     /// 出现更高版本时重新提示；手动检查不受影响。空串表示没有跳过。
     #[serde(rename = "updateSkippedVersion", default)]
     pub update_skipped_version: String,
+    /// 更新通道（#3461）：空串或 `"stable"` 只接收正式稳定版；`"beta"` 同时接收预发布（Beta / RC）版本。
+    #[serde(rename = "updateChannel", default, skip_serializing_if = "String::is_empty")]
+    pub update_channel: String,
+    /// 可选的安装包下载镜像源（#3567）：支持 `https://` 加速前缀或含 `{url}` 占位符模板；
+    /// 仅用于下载安装包，哈希始终对照 GitHub 官方 `SHA256SUMS.txt` 校验。空串表示 GitHub 官方直连。
+    #[serde(
+        rename = "updateDownloadMirror",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub update_download_mirror: String,
     #[serde(rename = "codexAppStandaloneQuotaUnlock", default)]
     pub codex_app_standalone_quota_unlock: bool,
     /// 纯 API 供应商下启动前把详情模式写回 Codex 视图，避开 Work 视图要求 ChatGPT 账号（#2632）。
@@ -1425,6 +1552,16 @@ pub struct BackendSettings {
     // 仅用于核对磁盘上的原文授权，不是第二个对外开关。
     #[serde(rename = "usageExecutionDetailEnabled", default, skip_serializing)]
     pub usage_execution_detail_consent: bool,
+    #[serde(
+        rename = "usageHistoryStorageMiB",
+        default = "default_usage_history_storage_mib"
+    )]
+    pub usage_history_storage_mib: u32,
+    #[serde(
+        rename = "usageHistoryPreciseDays",
+        default = "default_usage_history_precise_days"
+    )]
+    pub usage_history_precise_days: u64,
     // 默认开启：输入框上方的请求状态条（#2824），纯展示层；关掉后注入层停止轮询 /proxy-status。
     #[serde(rename = "codexAppProxyRequestStatus", default = "default_true")]
     pub codex_app_proxy_request_status: bool,
@@ -1505,6 +1642,9 @@ pub struct BackendSettings {
     /// 只在带参数发送已有 prompt 时介入，默认开启。
     #[serde(rename = "codexAppPromptArgs", default = "default_true")]
     pub codex_app_prompt_args: bool,
+    /// 输入框键入 `/` 时是否弹出 Skills 快捷条（#3634），默认开启。
+    #[serde(rename = "codexAppSlashSkillsBar", default = "default_true")]
+    pub codex_app_slash_skills_bar: bool,
     // 默认关闭：撤下的那版会主动从 settings.json 删掉这个键，老用户升级后读不到，
     // 若默认开启等于替他们重新打开一个从没同意过的行为。要开请显式勾选。
     #[serde(rename = "codexAppForceChineseLocale", default)]
@@ -1811,20 +1951,27 @@ pub struct BackendSettings {
     /// 上游明确额度耗尽或登录失效时不重试（#3229）。
     #[serde(rename = "protocolProxyAutoRetry", default)]
     pub protocol_proxy_auto_retry: bool,
-    /// 最多自动重试次数（不含首次请求）。0 与关闭开关等价。
+    /// 最多自动重试次数（不含首次请求）。0 表示不限制次数，但累计退避等待固定最多 120 秒。
     #[serde(
         rename = "protocolProxyAutoRetryMaxAttempts",
         default = "default_protocol_proxy_auto_retry_max_attempts"
     )]
     pub protocol_proxy_auto_retry_max_attempts: u32,
-    /// 首次重试等待秒数；之后按 2 倍指数退避，单次上限 30 秒。
+    /// 旧配置里 `protocolProxyAutoRetryMaxAttempts: 0` 曾表示不重试。
+    /// 语义版本缺失时保留这个旧行为；新版本设置中的 0 表示不限次数。
+    #[serde(
+        rename = "protocolProxyAutoRetryAttemptsVersion",
+        default
+    )]
+    pub protocol_proxy_auto_retry_attempts_version: u32,
+    /// 首次重试退避基准；之后按 2 倍指数增长并加入 50%~100% 随机抖动，单次上限 30 秒。
     #[serde(
         rename = "protocolProxyAutoRetryIntervalSeconds",
         default = "default_protocol_proxy_auto_retry_interval_seconds"
     )]
     pub protocol_proxy_auto_retry_interval_seconds: u64,
     /// 上游直接返回这些 HTTP 状态码时由代理退避重发（Retry-After 优先），
-    /// 与重试次数、总等待预算共用。默认空列表：HTTP 错误一律直接交给 Codex，
+    /// 与重试次数和固定 120 秒累计退避上限共用。默认空列表：HTTP 错误一律直接交给 Codex，
     /// 需要的用户自行加入 429 等（issue #2653）。
     #[serde(
         rename = "protocolProxyAutoRetryStatusCodes",
@@ -1888,12 +2035,15 @@ impl Default for BackendSettings {
         Self {
             settings_revision: String::new(),
             dictation: DictationSettings::default(),
+            web_search: WebSearchSettings::default(),
             codex_app_path: String::new(),
             codex_app_auto_takeover: false,
             codex_app_auto_takeover_when_active: default_auto_takeover_when_active(),
             codex_extra_args: Vec::new(),
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
+            session_source_rules: Vec::new(),
+            session_retention_policies: Vec::new(),
             thread_model_follow_switch_enabled: false,
             keep_projects_without_account: false,
             chatgpt_compat_enabled: false,
@@ -1901,6 +2051,8 @@ impl Default for BackendSettings {
             chatgpt_compat_username: String::new(),
             chatgpt_compat_email: String::new(),
             upstream_stream_header_timeout_secs: None,
+            upstream_connect_timeout_secs: default_upstream_connect_timeout_secs(),
+            upstream_stream_idle_timeout_secs: default_upstream_stream_idle_timeout_secs(),
             native_auth_selection: None,
             provider_sync_saved_providers: Vec::new(),
             provider_sync_manual_providers: Vec::new(),
@@ -1913,6 +2065,8 @@ impl Default for BackendSettings {
             update_auto_check: true,
             update_auto_download: true,
             update_skipped_version: String::new(),
+            update_channel: String::new(),
+            update_download_mirror: String::new(),
             codex_app_standalone_quota_unlock: false,
             codex_app_disable_work_view: false,
             codex_app_skip_cloud_session: false,
@@ -1925,6 +2079,8 @@ impl Default for BackendSettings {
             codex_app_usage_status_line: true,
             usage_history_enabled: false,
             usage_execution_detail_consent: false,
+            usage_history_storage_mib: default_usage_history_storage_mib(),
+            usage_history_precise_days: default_usage_history_precise_days(),
             codex_app_proxy_request_status: true,
             claude_desktop_local: ClaudeLocalSettings::default(),
             claude_app_auto_takeover: false,
@@ -1942,6 +2098,7 @@ impl Default for BackendSettings {
             computer_use_claude_mode: default_computer_use_claude_mode(),
             codex_app_paste_fix: false,
             codex_app_prompt_args: true,
+            codex_app_slash_skills_bar: true,
             codex_app_force_chinese_locale: false,
             codex_app_typing_effect: default_typing_effect(),
             codex_app_thread_id_badge: false,
@@ -2029,6 +2186,8 @@ impl Default for BackendSettings {
             protocol_proxy_auto_retry: false,
             protocol_proxy_auto_retry_max_attempts:
                 default_protocol_proxy_auto_retry_max_attempts(),
+            protocol_proxy_auto_retry_attempts_version:
+                PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION,
             protocol_proxy_auto_retry_interval_seconds:
                 default_protocol_proxy_auto_retry_interval_seconds(),
             protocol_proxy_auto_retry_status_codes:
@@ -2101,6 +2260,8 @@ impl BackendSettings {
                 vlm_model: String::new(),
                 vlm_base_url: String::new(),
                 image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
                 user_agent: String::new(),
                 sub2api_enabled: false,
                 sub2api_multiplier: String::new(),
@@ -2183,6 +2344,8 @@ impl BackendSettings {
             vlm_model: String::new(),
             vlm_base_url: String::new(),
             image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -2275,6 +2438,7 @@ impl BackendSettings {
             || self.active_relay_profile().strips_responses_image_detail()
             || self.active_relay_profile().strips_responses_output_encrypted_content()
             || self.active_relay_profile().compresses_large_images()
+            || self.active_relay_profile().compresses_zstd_request_body()
     }
 
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {
@@ -2554,6 +2718,10 @@ pub fn default_protocol_proxy_auto_retry_max_attempts() -> u32 {
     5
 }
 
+/// `protocolProxyAutoRetryMaxAttempts` 的当前语义版本。版本 0 / 缺失表示旧配置，
+/// 当时 0 次重试代表禁用重试；版本 1 起 0 表示不限次数（累计等待仍固定封顶 120 秒）。
+pub const PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION: u32 = 1;
+
 pub fn clamp_protocol_proxy_auto_retry_max_attempts(value: u32) -> u32 {
     value.min(20)
 }
@@ -2646,6 +2814,18 @@ pub const MIN_HELPER_MAX_REQUEST_BODY_MIB: u32 = 32;
 /// 请求体上限上限：helper 会整段缓冲请求体，再高内存开销不可控。
 pub const MAX_HELPER_MAX_REQUEST_BODY_MIB: u32 = 512;
 
+pub const USAGE_HISTORY_MAX_PRECISE_DAYS: u64 = 365;
+pub const USAGE_HISTORY_MIN_STORAGE_MIB: u32 = 64;
+pub const USAGE_HISTORY_MAX_STORAGE_MIB: u32 = 65_536;
+
+pub const fn default_usage_history_precise_days() -> u64 {
+    60
+}
+
+pub const fn default_usage_history_storage_mib() -> u32 {
+    4096
+}
+
 pub fn default_helper_max_request_body_mib() -> u32 {
     DEFAULT_HELPER_MAX_REQUEST_BODY_MIB
 }
@@ -2655,6 +2835,52 @@ pub fn clamp_helper_max_request_body_mib(value: u32) -> u32 {
         MIN_HELPER_MAX_REQUEST_BODY_MIB,
         MAX_HELPER_MAX_REQUEST_BODY_MIB,
     )
+}
+
+/// 模型请求响应头自定义超时的正数下限（秒，与流式默认 120s 一致，防止误填过小值打断长推理）。
+pub const MIN_UPSTREAM_HEADER_TIMEOUT_SECS: u64 = 120;
+/// 模型请求响应头自定义超时的正数上限（秒，24 小时，避免 `Instant + Duration` 溢出；需要无限等待请显式设为 0）。
+pub const MAX_UPSTREAM_HEADER_TIMEOUT_SECS: u64 = 86_400;
+
+/// 归一化模型请求响应头超时配置：`0` 保留表示关闭超时，正数按 `120..=86400` 秒夹取。
+pub fn clamp_upstream_header_timeout_secs(secs: u64) -> u64 {
+    if secs == 0 {
+        0
+    } else {
+        secs.clamp(
+            MIN_UPSTREAM_HEADER_TIMEOUT_SECS,
+            MAX_UPSTREAM_HEADER_TIMEOUT_SECS,
+        )
+    }
+}
+
+pub fn default_upstream_connect_timeout_secs() -> u64 {
+    5
+}
+
+pub fn clamp_upstream_connect_timeout_secs(secs: u64) -> u64 {
+    secs.min(300)
+}
+
+fn upstream_connect_timeout_from_secs(secs: u64) -> Option<std::time::Duration> {
+    let secs = clamp_upstream_connect_timeout_secs(secs);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+pub fn configured_upstream_connect_timeout() -> Option<std::time::Duration> {
+    let secs = SettingsStore::default()
+        .load()
+        .unwrap_or_default()
+        .upstream_connect_timeout_secs;
+    upstream_connect_timeout_from_secs(secs)
+}
+
+pub fn default_upstream_stream_idle_timeout_secs() -> u64 {
+    300
+}
+
+pub fn clamp_upstream_stream_idle_timeout_secs(secs: u64) -> u64 {
+    secs.clamp(30, 3_600)
 }
 
 pub fn default_relay_profiles() -> Vec<RelayProfile> {
@@ -2857,6 +3083,104 @@ pub struct SettingsStore {
     path: PathBuf,
 }
 
+const RETENTION_POLICIES_KEY: &str = "sessionRetentionPolicies";
+// 后端回执绑定完整的已启用策略，前端可见的规则摘要不能单独授权。
+const RETENTION_APPROVAL_KEY: &str = "_sessionRetentionApproval";
+
+fn retention_approval(policies: &[SessionRetentionPolicy]) -> Option<String> {
+    let enabled: Vec<_> = policies.iter().filter(|policy| policy.enabled).collect();
+    (!enabled.is_empty()).then(|| {
+        let bytes = serde_json::to_vec(&enabled).expect("serialize approved retention scope");
+        format!("{:x}", Sha256::digest(bytes))
+    })
+}
+
+fn verify_retention_approval(settings: &mut BackendSettings, receipt: Option<&str>) {
+    if receipt.is_none()
+        || receipt != retention_approval(&settings.session_retention_policies).as_deref()
+        || validate_session_retention_policies(
+            &settings.session_retention_policies,
+            &settings.session_source_rules,
+        )
+        .is_err()
+    {
+        for policy in &mut settings.session_retention_policies {
+            policy.enabled = false;
+            policy.approved_rules_digest = None;
+        }
+    }
+}
+
+fn committed_retention_settings(raw: &Map<String, Value>) -> anyhow::Result<BackendSettings> {
+    let mut settings = serde_json::from_value(Value::Object(raw.clone()))?;
+    verify_retention_approval(
+        &mut settings,
+        raw.get(RETENTION_APPROVAL_KEY).and_then(Value::as_str),
+    );
+    Ok(settings)
+}
+
+fn write_retention_fields(
+    raw: &mut Map<String, Value>,
+    policies: &[SessionRetentionPolicy],
+) -> anyhow::Result<()> {
+    raw.insert(RETENTION_POLICIES_KEY.into(), serde_json::to_value(policies)?);
+    if let Some(approval) = retention_approval(policies) {
+        raw.insert(RETENTION_APPROVAL_KEY.into(), Value::String(approval));
+    } else {
+        raw.remove(RETENTION_APPROVAL_KEY);
+    }
+    Ok(())
+}
+
+fn sync_retention_rules(
+    policies: &mut Vec<SessionRetentionPolicy>,
+    previous_rules: &[SessionSourceRule],
+    next_rules: &[SessionSourceRule],
+) -> anyhow::Result<Vec<String>> {
+    let disabled = disable_enabled_policies_on_rule_change(policies, previous_rules, next_rules);
+    if !disabled.is_empty() {
+        remove_orphaned_rule_policies(policies, next_rules);
+    }
+    validate_session_retention_policies(policies, next_rules)?;
+    Ok(disabled)
+}
+
+fn generic_retention_policies(
+    raw: &Map<String, Value>,
+    requested: &[SessionRetentionPolicy],
+    next_rules: &[SessionSourceRule],
+) -> anyhow::Result<Vec<SessionRetentionPolicy>> {
+    let previous = committed_retention_settings(raw)?;
+    let mut policies = previous.session_retention_policies;
+    validate_session_retention_policies(requested, &previous.session_source_rules)?;
+    for policy in requested {
+        let committed = policies
+            .iter_mut()
+            .find(|old| old.group_key == policy.group_key);
+        if let Some(committed) = committed {
+            let mut disabled = committed.clone();
+            disabled.enabled = false;
+            disabled.approved_rules_digest = None;
+            let mut requested = policy.clone();
+            if !requested.enabled
+                && requested.approved_rules_digest == committed.approved_rules_digest
+            {
+                requested.approved_rules_digest = None;
+            }
+            anyhow::ensure!(
+                requested == *committed || requested == disabled,
+                "retention_policy_authorization_required"
+            );
+            *committed = requested;
+        } else {
+            anyhow::bail!("retention_policy_authorization_required");
+        }
+    }
+    sync_retention_rules(&mut policies, &previous.session_source_rules, next_rules)?;
+    Ok(policies)
+}
+
 struct SettingsFileLock(File);
 
 impl Drop for SettingsFileLock {
@@ -2987,6 +3311,102 @@ impl SettingsStore {
         operation()
     }
 
+    /// 读取同一已提交快照的版本和设置；回调不可再次获取设置锁。
+    pub fn with_revision_lock<T>(
+        &self,
+        f: impl FnOnce(&str, &BackendSettings) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _lock = self.write_lock()?;
+        let contents = self.read_contents()?;
+        let revision = settings_revision(contents.as_deref().map(str::as_bytes));
+        let mut settings = match contents {
+            Some(contents) => self.parse_contents(&contents)?,
+            None => BackendSettings::default(),
+        };
+        settings.settings_revision.clone_from(&revision);
+        f(&revision, &settings)
+    }
+
+    pub fn save_session_retention_policy(
+        &self,
+        mut policy: SessionRetentionPolicy,
+        expected_revision: Option<&str>,
+    ) -> anyhow::Result<(Vec<SessionRetentionPolicy>, String)> {
+        anyhow::ensure!(
+            !policy.enabled || expected_revision.is_some_and(|revision| !revision.is_empty()),
+            "settings_revision_conflict：启用自动清理需要确认当前设置版本"
+        );
+        let settings = self.update_retention_settings(expected_revision, |settings| {
+            policy.approved_rules_digest = policy
+                .enabled
+                .then(|| session_source_rules_match_digest(&settings.session_source_rules));
+            if let Some(previous) = settings
+                .session_retention_policies
+                .iter_mut()
+                .find(|previous| previous.group_key == policy.group_key)
+            {
+                *previous = policy;
+            } else {
+                settings.session_retention_policies.push(policy);
+            }
+            Ok(())
+        })?;
+        Ok((settings.session_retention_policies, settings.settings_revision))
+    }
+
+    pub fn save_session_source_rules_and_sync_retention(
+        &self,
+        rules: Vec<SessionSourceRule>,
+        expected_revision: Option<&str>,
+    ) -> anyhow::Result<(BackendSettings, Vec<String>)> {
+        validate_session_source_rules(&rules)?;
+        let mut disabled = Vec::new();
+        let settings = self.update_retention_settings(expected_revision, |settings| {
+            disabled = sync_retention_rules(
+                &mut settings.session_retention_policies,
+                &settings.session_source_rules,
+                &rules,
+            )?;
+            settings.session_source_rules = rules;
+            Ok(())
+        })?;
+        Ok((settings, disabled))
+    }
+
+    fn update_retention_settings(
+        &self,
+        expected_revision: Option<&str>,
+        edit: impl FnOnce(&mut BackendSettings) -> anyhow::Result<()>,
+    ) -> anyhow::Result<BackendSettings> {
+        let _lock = self.write_lock()?;
+        if let Some(expected) = expected_revision {
+            anyhow::ensure!(self.revision()? == expected, "settings_revision_conflict");
+        }
+        let mut raw = self.load_raw_object()?;
+        let mut settings = committed_retention_settings(&raw)?;
+        // 来源和清理策略只写自己的字段；返回的配置仍按新版重试语义解释。
+        migrate_protocol_proxy_auto_retry_attempts(&mut settings);
+        let previous_rules = settings.session_source_rules.clone();
+        edit(&mut settings)?;
+        validate_session_source_rules(&settings.session_source_rules)?;
+        validate_session_retention_policies(
+            &settings.session_retention_policies,
+            &settings.session_source_rules,
+        )?;
+        if previous_rules != settings.session_source_rules {
+            raw.insert(
+                "sessionSourceRules".into(),
+                serde_json::to_value(&settings.session_source_rules)?,
+            );
+        }
+        write_retention_fields(&mut raw, &settings.session_retention_policies)?;
+        raw.remove("revision");
+        let bytes = serialize_settings_bounded(&raw)?;
+        atomic_write(&self.path, &bytes)?;
+        settings.settings_revision = settings_revision(Some(&bytes));
+        Ok(settings)
+    }
+
     fn parse_contents(&self, contents: &str) -> anyhow::Result<BackendSettings> {
         let mut settings: BackendSettings = serde_json::from_str(contents).with_context(|| {
             format!(
@@ -2994,6 +3414,18 @@ impl SettingsStore {
                 self.path.display()
             )
         })?;
+        migrate_protocol_proxy_auto_retry_attempts(&mut settings);
+        if !settings.session_retention_policies.is_empty() {
+            #[derive(Deserialize)]
+            struct Receipt<'a> {
+                #[serde(rename = "_sessionRetentionApproval")]
+                approval: Option<&'a str>,
+            }
+            let receipt = serde_json::from_str::<Receipt<'_>>(contents)
+                .ok()
+                .and_then(|value| value.approval);
+            verify_retention_approval(&mut settings, receipt);
+        }
         settings.usage_history_enabled &= settings.usage_execution_detail_consent;
         Ok(settings)
     }
@@ -3096,6 +3528,12 @@ impl SettingsStore {
         // 旧文件超限、不可读或 JSON 损坏时拒绝写入，不能把读取失败当成空配置。
         let raw = self.load_raw_object()?;
         validate_profile_updates(settings, &raw)?;
+        validate_session_source_rules(&settings.session_source_rules)?;
+        let policies = generic_retention_policies(
+            &raw,
+            &settings.session_retention_policies,
+            &settings.session_source_rules,
+        )?;
         let existing_profile_count = raw
             .get("relayProfiles")
             .and_then(Value::as_array)
@@ -3118,9 +3556,14 @@ impl SettingsStore {
         let mut settings = normalize_settings_config_sections(settings.clone());
         settings.codex_extra_args = normalize_codex_extra_args(&settings.codex_extra_args);
         // 完整表单保存只保留已有授权，不能代替权限页上的明确开启。
-        settings.usage_history_enabled &= raw.get("usageHistoryEnabled") == Some(&Value::Bool(true))
-            && raw.get(USAGE_DETAIL_CONSENT_KEY) == Some(&Value::Bool(true));
+        let requested = raw.get("usageHistoryEnabled") == Some(&Value::Bool(true));
+        let consented = raw.get(USAGE_DETAIL_CONSENT_KEY) == Some(&Value::Bool(true));
+        settings.usage_history_enabled &= requested && consented;
         let mut next = settings_to_object(&settings);
+        // 旧配置待确认时，表单读到的是有效值 false，不是用户在权限页明确关闭。
+        if requested && !consented {
+            next.insert("usageHistoryEnabled".into(), Value::Bool(true));
+        }
         next.insert(
             USAGE_DETAIL_CONSENT_KEY.into(),
             Value::Bool(settings.usage_history_enabled),
@@ -3128,6 +3571,7 @@ impl SettingsStore {
         next.remove("revision");
         // 完整表单不能擦除新版本或拓展写入的未知字段；profile 以稳定 ID 对齐。
         preserve_unknown_settings_fields(&mut next, &raw)?;
+        write_retention_fields(&mut next, &policies)?;
         next.remove("revision");
         update_weixin_outbound_revision(&mut next, &raw);
         serialize_settings_bounded(&Value::Object(next))
@@ -3179,6 +3623,11 @@ impl SettingsStore {
 
         serialize_settings_bounded(&payload)?;
         let mut raw = self.load_raw_object()?;
+        // 先迁移已落盘的旧语义，再合并本次显式用户改动：这样旧文件中
+        // `enabled=true + attempts=0` 不会在升级后静默变成无限重试，
+        // 同一次更新里用户主动再次打开时则按新语义生效。
+        migrate_protocol_proxy_auto_retry_attempts_raw(&mut raw);
+        raw.remove("protocolProxyAutoRetryTotalBudgetSeconds");
         let original_raw = raw.clone();
         let existing_profile_count = raw
             .get("relayProfiles")
@@ -3209,11 +3658,20 @@ impl SettingsStore {
         }
         serialize_settings_bounded(&raw)?;
         let mut candidate: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
-        candidate.usage_history_enabled &= candidate.usage_execution_detail_consent;
-        raw.insert(
-            "usageHistoryEnabled".into(),
-            Value::Bool(candidate.usage_history_enabled),
+        validate_session_source_rules(&candidate.session_source_rules)?;
+        anyhow::ensure!(
+            !payload.contains_key(RETENTION_APPROVAL_KEY),
+            "retention_policy_authorization_required"
         );
+        let requested = payload
+            .get(RETENTION_POLICIES_KEY)
+            .map(|value| serde_json::from_value::<Vec<SessionRetentionPolicy>>(value.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        candidate.session_retention_policies =
+            generic_retention_policies(&original_raw, &requested, &candidate.session_source_rules)?;
+        // raw 已合入显式开关；只对返回值应用授权，不能用有效值覆盖待迁移的原始开关。
+        candidate.usage_history_enabled &= candidate.usage_execution_detail_consent;
         raw.insert(
             USAGE_DETAIL_CONSENT_KEY.into(),
             Value::Bool(candidate.usage_history_enabled),
@@ -3242,6 +3700,7 @@ impl SettingsStore {
                 .unwrap_or_else(|_| Value::Object(Map::new())),
         );
         preserve_unknown_settings_fields(&mut raw, &original_raw)?;
+        write_retention_fields(&mut raw, &settings.session_retention_policies)?;
         let new_profile_count = raw
             .get("relayProfiles")
             .and_then(Value::as_array)
@@ -3375,6 +3834,49 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         }
         target.insert("dictation".to_string(), Value::Object(dictation));
     }
+    if let Some(patch) = source.get("webSearch").and_then(Value::as_object) {
+        let mut web_search = target
+            .get("webSearch")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        merge_bool_setting(&mut web_search, patch, "enabled");
+        if let Some(value @ ("exa" | "tavily")) = patch.get("provider").and_then(Value::as_str) {
+            web_search.insert("provider".to_string(), Value::String(value.to_string()));
+        }
+        for key in [
+            "exaApiKey",
+            "exaApiKeyEnv",
+            "tavilyApiKey",
+            "tavilyApiKeyEnv",
+        ] {
+            if let Some(value) = patch.get(key).and_then(Value::as_str) {
+                let value = value.trim();
+                // 页面只收到已配置状态，不会回显密钥；空白或缺失表示保留已有的密钥。
+                if matches!(key, "exaApiKey" | "tavilyApiKey") && value.is_empty() {
+                    continue;
+                }
+                web_search.insert(key.to_string(), Value::String(value.to_string()));
+            }
+        }
+        for key in ["resultLimit", "maxRounds", "timeoutSeconds"] {
+            if let Some(value) = patch.get(key).and_then(Value::as_u64) {
+                let (min, max) = match key {
+                    "resultLimit" => (1, 20),
+                    "maxRounds" => (1, 10),
+                    _ => (1, 60),
+                };
+                web_search.insert(key.to_string(), Value::from(value.clamp(min, max)));
+            }
+        }
+        let mut normalized: WebSearchSettings =
+            serde_json::from_value(Value::Object(web_search)).unwrap_or_default();
+        normalized.normalize();
+        target.insert(
+            "webSearch".to_string(),
+            serde_json::to_value(normalized).unwrap_or_default(),
+        );
+    }
     merge_bool_setting(target, source, "claudeAppExtensions");
     merge_bool_setting(target, source, "claudeAppAutoTakeover");
     merge_bool_setting(target, source, "relayPreserveNonproviderSettings");
@@ -3426,6 +3928,9 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     {
         target.insert("sessionIndexRepairEnabled".to_string(), Value::Bool(value));
     }
+    if let Some(value) = source.get("sessionSourceRules") {
+        target.insert("sessionSourceRules".to_string(), value.clone());
+    }
     if let Some(value) = source
         .get("threadModelFollowSwitchEnabled")
         .and_then(Value::as_bool)
@@ -3466,6 +3971,22 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     if let Some(value) = source.get("updateSkippedVersion").and_then(Value::as_str) {
         target.insert(
             "updateSkippedVersion".to_string(),
+            Value::String(value.trim().to_string()),
+        );
+    }
+    if let Some(value) = source.get("updateChannel").and_then(Value::as_str) {
+        let normalized = match value.trim().to_ascii_lowercase().as_str() {
+            "beta" | "prerelease" => "beta",
+            _ => "",
+        };
+        target.insert(
+            "updateChannel".to_string(),
+            Value::String(normalized.to_string()),
+        );
+    }
+    if let Some(value) = source.get("updateDownloadMirror").and_then(Value::as_str) {
+        target.insert(
+            "updateDownloadMirror".to_string(),
             Value::String(value.trim().to_string()),
         );
     }
@@ -3529,7 +4050,8 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::from(clamp_helper_max_request_body_mib(clamped)),
         );
     }
-    // 流式请求等上游响应头的上限（#3130 / #3260）：null 表示用默认 120，数值按 120~3600 夹取。
+    // 模型请求等上游响应头的上限（#3130 / #3260 / #3637）：null 表示沿用内置默认，
+    // 0 表示关闭响应头超时，正数按 120~86400 夹取；负数或非数字值安全忽略。
     // 同样漏登记会让「保存了但没生效」。
     if let Some(value) = source.get("upstreamStreamHeaderTimeoutSecs") {
         if value.is_null() {
@@ -3540,9 +4062,24 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         } else if let Some(secs) = value.as_u64() {
             target.insert(
                 "upstreamStreamHeaderTimeoutSecs".to_string(),
-                Value::from(secs.clamp(120, 3600)),
+                Value::from(clamp_upstream_header_timeout_secs(secs)),
             );
         }
+    }
+    if let Some(value) = source.get("upstreamConnectTimeoutSecs").and_then(Value::as_u64) {
+        target.insert(
+            "upstreamConnectTimeoutSecs".to_string(),
+            Value::from(clamp_upstream_connect_timeout_secs(value)),
+        );
+    }
+    if let Some(value) = source
+        .get("upstreamStreamIdleTimeoutSecs")
+        .and_then(Value::as_u64)
+    {
+        target.insert(
+            "upstreamStreamIdleTimeoutSecs".to_string(),
+            Value::from(clamp_upstream_stream_idle_timeout_secs(value)),
+        );
     }
     if let Some(value) = source.get("enhancementsEnabled").and_then(Value::as_bool) {
         target.insert("enhancementsEnabled".to_string(), Value::Bool(value));
@@ -3558,9 +4095,21 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppMarkdownExport");
     merge_bool_setting(target, source, "codexAppUsageStatusLine");
     merge_bool_setting(target, source, "usageHistoryEnabled");
+    if let Some(value) = source.get("usageHistoryStorageMiB").and_then(Value::as_u64)
+        && (u64::from(USAGE_HISTORY_MIN_STORAGE_MIB)..=u64::from(USAGE_HISTORY_MAX_STORAGE_MIB))
+            .contains(&value)
+    {
+        target.insert("usageHistoryStorageMiB".to_owned(), Value::from(value));
+    }
+    if let Some(value) = source.get("usageHistoryPreciseDays").and_then(Value::as_u64)
+        && (1..=USAGE_HISTORY_MAX_PRECISE_DAYS).contains(&value)
+    {
+        target.insert("usageHistoryPreciseDays".to_owned(), Value::from(value));
+    }
     merge_bool_setting(target, source, "codexAppProxyRequestStatus");
     merge_bool_setting(target, source, "codexAppPasteFix");
     merge_bool_setting(target, source, "codexAppPromptArgs");
+    merge_bool_setting(target, source, "codexAppSlashSkillsBar");
     merge_bool_setting(target, source, "codexAppForceChineseLocale");
     if let Some(value @ ("" | "zh" | "en")) =
         source.get("uiLanguage").and_then(Value::as_str)
@@ -4198,6 +4747,8 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "stripResponsesImageDetail",
     "stripResponsesOutputEncryptedContent",
     "imageCompress",
+    "zstdRequestCompression",
+    "compactionModel",
     "disableToolSearch",
     "pureApiImageGeneration",
     "autoReviewModel",
@@ -4309,6 +4860,8 @@ fn preserve_unknown_settings_fields(
         "codexAppPluginAutoExpand",
         "codexAppSessionShare",
         "computerUseGuardEnabled",
+        // 旧版曾暴露可配置累计等待预算；现在由代理固定封顶，保存时清理旧键。
+        "protocolProxyAutoRetryTotalBudgetSeconds",
     ]
     .into_iter()
     .chain(LEGACY_PET_WIDGET_KEYS)
@@ -4322,7 +4875,13 @@ fn preserve_unknown_settings_fields(
     Ok(())
 }
 fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendSettings {
+    migrate_protocol_proxy_auto_retry_attempts(&mut settings);
+    settings.usage_history_storage_mib = settings.usage_history_storage_mib.clamp(
+        USAGE_HISTORY_MIN_STORAGE_MIB,
+        USAGE_HISTORY_MAX_STORAGE_MIB,
+    );
     settings.dictation.normalize();
+    settings.web_search.normalize();
     settings.claude_app_bash_timeout.normalize();
     settings.agent_pet.normalize();
     settings.codex_app_whale_balance_protocol =
@@ -4459,16 +5018,59 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         );
     settings.helper_max_request_body_mib =
         clamp_helper_max_request_body_mib(settings.helper_max_request_body_mib);
-    // 上游首字等待上限：下限 120 兜底真正卡死的连接（与 protocol_proxy::UPSTREAM_STREAM_HEADER_TIMEOUT
-    // 一致），上限 3600（与运行时 stream_header_timeout 的收口一致）。
+    // 模型请求响应头等待上限：None 表示沿用默认（流式 120s / 非流式与压缩 600s）；
+    // 0 表示关闭响应头超时；正数夹取到 120~86400 秒（与运行时 resolve_configured_header_timeout 一致）。
     settings.upstream_stream_header_timeout_secs = settings
         .upstream_stream_header_timeout_secs
-        .map(|secs| secs.clamp(120, 3600));
+        .map(clamp_upstream_header_timeout_secs);
+    settings.upstream_connect_timeout_secs =
+        clamp_upstream_connect_timeout_secs(settings.upstream_connect_timeout_secs);
+    settings.upstream_stream_idle_timeout_secs =
+        clamp_upstream_stream_idle_timeout_secs(settings.upstream_stream_idle_timeout_secs);
     // 扁平字段始终是 Codex 的唯一事实来源，这里把它镜像进 tools.codex；
     // 其它工具的分片原样保留。放在函数末尾，所有 load / save / update 路径
     // 都会经过，两边不会漂移。
     settings.sync_tool_shards();
     settings
+}
+
+fn migrate_protocol_proxy_auto_retry_attempts(settings: &mut BackendSettings) {
+    if settings.protocol_proxy_auto_retry_attempts_version
+        >= PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+    {
+        return;
+    }
+    // 旧版中 0 次重试等同于关闭；新版 0 才表示不限次数。
+    if settings.protocol_proxy_auto_retry && settings.protocol_proxy_auto_retry_max_attempts == 0 {
+        settings.protocol_proxy_auto_retry = false;
+    }
+    settings.protocol_proxy_auto_retry_attempts_version =
+        PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION;
+}
+
+fn migrate_protocol_proxy_auto_retry_attempts_raw(raw: &mut Map<String, Value>) {
+    let version = raw
+        .get("protocolProxyAutoRetryAttemptsVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if version >= u64::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION) {
+        return;
+    }
+    let retry_enabled = raw
+        .get("protocolProxyAutoRetry")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let attempts = raw
+        .get("protocolProxyAutoRetryMaxAttempts")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| u64::from(default_protocol_proxy_auto_retry_max_attempts()));
+    if retry_enabled && attempts == 0 {
+        raw.insert("protocolProxyAutoRetry".to_string(), Value::Bool(false));
+    }
+    raw.insert(
+        "protocolProxyAutoRetryAttemptsVersion".to_string(),
+        Value::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION),
+    );
 }
 
 fn split_context_config_sections(config: &str) -> (String, String) {
@@ -4549,28 +5151,68 @@ pub fn atomic_write_with(
     path: &Path,
     write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
+    atomic_write_stream(path, write_contents, false)
+}
+
+pub(crate) fn atomic_write_stream(
+    path: &Path,
+    write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
+    _preserve_windows_dacl: bool,
+) -> anyhow::Result<()> {
     // 目标是软链接时（常见于把 ~/.codex/config.toml 链到 dotfiles 仓库），
     // 原子替换要落在链接指向的真实文件上；直接 rename 会把链接本身换成普通文件，
     // 链接被悄悄断开，dotfiles 里的原文件不再更新。
     let resolved = resolve_symlink_target(path);
-    let path = resolved.as_deref().unwrap_or(path);
-    if let Some(parent) = path.parent() {
+    let target = resolved.as_deref().unwrap_or(path);
+    if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
     // 保留原文件权限：临时文件默认权限不一定和它一致。
-    let existing_permissions = match fs::metadata(path) {
+    let existing_permissions = match fs::metadata(target) {
         Ok(metadata) => Some(metadata.permissions()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("failed to read permissions for {}", path.display()));
+                .with_context(|| format!("failed to read permissions for {}", target.display()));
         }
     };
-    let temp_path = temp_path_for(path);
+    let temp_path = temp_path_for(target);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(permissions) = &existing_permissions {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(permissions.mode() & 0o600);
+    }
+    // 创建失败时临时路径不属于本次写入，不能进入下方的失败清理。
+    let mut temp_file = options.open(&temp_path)
+        .with_context(|| format!("failed to create temp file {}", temp_path.display()))?;
     let write_result = (|| -> std::io::Result<()> {
-        let mut temp_file = File::create(&temp_path)?;
+        #[cfg(windows)]
+        if _preserve_windows_dacl && let Err(error) = copy_file_dacl(target, &temp_path) {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+
+            // 只有卷明确不支持持久 ACL 时，才允许不复制权限。
+            const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+            let mut flags = 0;
+            let volume = unsafe {
+                GetVolumeInformationByHandleW(
+                    HANDLE(temp_file.as_raw_handle()),
+                    None,
+                    None,
+                    None,
+                    Some(&mut flags),
+                    None,
+                )
+            };
+            if volume.is_err() || flags & FILE_PERSISTENT_ACLS != 0 {
+                return Err(error);
+            }
+        }
         write_contents(&mut temp_file)?;
         temp_file.flush()?;
         if let Some(permissions) = existing_permissions {
@@ -4581,22 +5223,72 @@ pub fn atomic_write_with(
         temp_file.sync_all()?;
         Ok(())
     })();
+    drop(temp_file);
     if let Err(error) = write_result {
         let _ = fs::remove_file(&temp_path);
         return Err(error)
             .with_context(|| format!("failed to write temp file {}", temp_path.display()));
     }
-    if let Err(error) = replace_file(&temp_path, path) {
+    if let Err(error) = replace_file(&temp_path, target) {
         let _ = fs::remove_file(&temp_path);
         return Err(error).with_context(|| {
             format!(
                 "failed to replace {} with {}",
-                path.display(),
+                target.display(),
                 temp_path.display()
             )
         });
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn copy_file_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    // 固定版本的 claude-local 已为同一 windows 依赖启用 Win32_Security。
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetFileSecurityW, GetSecurityDescriptorControl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        SetFileSecurityW, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows::core::HSTRING;
+
+    let source = HSTRING::from(source);
+    let target = HSTRING::from(target);
+    let mut len = 0;
+    // 先取安全描述符大小；用 DWORD 对齐的缓冲区接收自相对描述符。
+    unsafe {
+        if !GetFileSecurityW(
+            &source,
+            DACL_SECURITY_INFORMATION.0,
+            PSECURITY_DESCRIPTOR::default(),
+            0,
+            &mut len,
+        )
+        .as_bool()
+        {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER.0 as i32) {
+                return Err(error);
+            }
+        }
+        let mut storage = vec![0u32; (len as usize).div_ceil(std::mem::size_of::<u32>())];
+        let descriptor = PSECURITY_DESCRIPTOR(storage.as_mut_ptr().cast());
+        GetFileSecurityW(&source, DACL_SECURITY_INFORMATION.0, descriptor, len, &mut len)
+            .ok()
+            .map_err(std::io::Error::other)?;
+        let (mut control, mut revision) = (0, 0);
+        GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)
+            .map_err(std::io::Error::other)?;
+        let inheritance = if control & SE_DACL_PROTECTED.0 != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        SetFileSecurityW(&target, DACL_SECURITY_INFORMATION | inheritance, descriptor)
+            .ok()
+            .map_err(std::io::Error::other)
+    }
 }
 
 #[cfg(not(windows))]
@@ -4665,6 +5357,149 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn retry_and_upstream_timeout_settings_default_clamp_and_round_trip() {
+        let defaults = BackendSettings::default();
+        assert_eq!(defaults.protocol_proxy_auto_retry_max_attempts, 5);
+        assert_eq!(
+            defaults.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+        assert_eq!(defaults.upstream_connect_timeout_secs, 5);
+        assert_eq!(defaults.upstream_stream_idle_timeout_secs, 300);
+        assert_eq!(upstream_connect_timeout_from_secs(0), None);
+        assert_eq!(
+            upstream_connect_timeout_from_secs(5),
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(
+            upstream_connect_timeout_from_secs(500),
+            Some(std::time::Duration::from_secs(300))
+        );
+
+        let mut legacy = serde_json::to_value(&defaults).unwrap();
+        for key in [
+            "protocolProxyAutoRetryAttemptsVersion",
+            "upstreamConnectTimeoutSecs",
+            "upstreamStreamIdleTimeoutSecs",
+        ] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let legacy: BackendSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.protocol_proxy_auto_retry_attempts_version, 0);
+        assert_eq!(legacy.upstream_connect_timeout_secs, 5);
+        assert_eq!(legacy.upstream_stream_idle_timeout_secs, 300);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let updated = store
+            .update(json!({
+                "protocolProxyAutoRetryMaxAttempts": 0,
+                "upstreamConnectTimeoutSecs": 0,
+                "upstreamStreamIdleTimeoutSecs": 36_000,
+            }))
+            .unwrap();
+        assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 0);
+        assert_eq!(
+            updated.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+        assert_eq!(updated.upstream_connect_timeout_secs, 0);
+        assert_eq!(updated.upstream_stream_idle_timeout_secs, 3_600);
+
+        let updated = store
+            .update(json!({
+                "protocolProxyAutoRetryMaxAttempts": 99,
+                "upstreamConnectTimeoutSecs": 500,
+                "upstreamStreamIdleTimeoutSecs": 1,
+            }))
+            .unwrap();
+        assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 20);
+        assert_eq!(updated.upstream_connect_timeout_secs, 300);
+        assert_eq!(updated.upstream_stream_idle_timeout_secs, 30);
+        let stored = fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(!stored.contains("protocolProxyAutoRetryTotalBudgetSeconds"));
+    }
+
+    #[test]
+    fn legacy_zero_attempt_retry_migrates_off_but_new_zero_remains_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let mut old = serde_json::to_value(BackendSettings::default()).unwrap();
+        let raw = old.as_object_mut().unwrap();
+        raw.remove("protocolProxyAutoRetryAttemptsVersion");
+        raw.insert("protocolProxyAutoRetry".into(), Value::Bool(true));
+        raw.insert("protocolProxyAutoRetryMaxAttempts".into(), Value::from(0));
+        raw.insert("protocolProxyAutoRetryTotalBudgetSeconds".into(), Value::from(0));
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert!(!loaded.protocol_proxy_auto_retry);
+        assert_eq!(
+            loaded.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+        // 仅保存会话规则不能顺带改写重试开关、版本或旧预算字段。
+        let (returned, _) = store
+            .save_session_source_rules_and_sync_retention(loaded.session_source_rules.clone(), None)
+            .unwrap();
+        assert!(!returned.protocol_proxy_auto_retry);
+        let retained: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for key in [
+            "protocolProxyAutoRetry",
+            "protocolProxyAutoRetryMaxAttempts",
+            "protocolProxyAutoRetryAttemptsVersion",
+            "protocolProxyAutoRetryTotalBudgetSeconds",
+        ] {
+            assert_eq!(retained.get(key), old.get(key), "{key}");
+        }
+        // 普通部分更新会先把旧语义落盘，且清除已废弃的可配置预算键。
+        let migrated = store.update(json!({ "providerSyncEnabled": false })).unwrap();
+        assert!(!migrated.protocol_proxy_auto_retry);
+        let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            stored.get("protocolProxyAutoRetryAttemptsVersion"),
+            Some(&Value::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION))
+        );
+        assert_eq!(stored.get("protocolProxyAutoRetry"), Some(&Value::Bool(false)));
+        assert!(stored.get("protocolProxyAutoRetryTotalBudgetSeconds").is_none());
+
+        // 整份表单保存走 prepare_save_bytes，也必须迁移旧语义并删除废弃预算键。
+        let save_path = dir.path().join("save-settings.json");
+        let save_store = SettingsStore::new(save_path.clone());
+        let mut old_for_save = serde_json::to_value(BackendSettings::default()).unwrap();
+        let raw = old_for_save.as_object_mut().unwrap();
+        raw.remove("protocolProxyAutoRetryAttemptsVersion");
+        raw.insert("protocolProxyAutoRetry".into(), Value::Bool(true));
+        raw.insert("protocolProxyAutoRetryMaxAttempts".into(), Value::from(0));
+        raw.insert("protocolProxyAutoRetryTotalBudgetSeconds".into(), Value::from(0));
+        fs::write(&save_path, serde_json::to_vec(&old_for_save).unwrap()).unwrap();
+        let loaded_for_save = save_store.load().unwrap();
+        save_store.save(&loaded_for_save).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&save_path).unwrap()).unwrap();
+        assert_eq!(saved.get("protocolProxyAutoRetry"), Some(&Value::Bool(false)));
+        assert_eq!(
+            saved.get("protocolProxyAutoRetryAttemptsVersion"),
+            Some(&Value::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION))
+        );
+        assert!(saved.get("protocolProxyAutoRetryTotalBudgetSeconds").is_none());
+
+        // 用户明确重新开启并把次数设为 0 后，新语义允许不限次数。
+        let explicitly_enabled = store
+            .update(json!({
+                "protocolProxyAutoRetry": true,
+                "protocolProxyAutoRetryMaxAttempts": 0,
+            }))
+            .unwrap();
+        assert!(explicitly_enabled.protocol_proxy_auto_retry);
+        assert_eq!(explicitly_enabled.protocol_proxy_auto_retry_max_attempts, 0);
+        assert_eq!(
+            explicitly_enabled.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+    }
+
+    #[test]
     fn usage_history_enabled_reads_current_settings_and_retains_validation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -4718,6 +5553,37 @@ mod tests {
         store.update(json!({"usageHistoryEnabled": false})).unwrap();
         assert!(!store.usage_history_enabled().unwrap());
         assert_eq!(store.load_raw_object().unwrap()[USAGE_DETAIL_CONSENT_KEY], false);
+    }
+
+    #[test]
+    fn usage_history_policy_round_trips_without_changing_the_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
+        let store = SettingsStore::new(path);
+        let defaults = store.load().unwrap();
+        assert_eq!(defaults.usage_history_storage_mib, 4096);
+        assert_eq!(defaults.usage_history_precise_days, 60);
+
+        store
+            .update(json!({"usageHistoryStorageMiB": 3072, "usageHistoryPreciseDays": 90}))
+            .unwrap();
+        store
+            .update(json!({"usageHistoryStorageMiB": 63, "usageHistoryPreciseDays": 366}))
+            .unwrap();
+        store.update(json!({"usageHistoryStorageMiB": 65_537})).unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.usage_history_storage_mib, 3072);
+        assert_eq!(saved.usage_history_precise_days, 90);
+        assert!(saved.usage_history_enabled);
+        for value in [USAGE_HISTORY_MIN_STORAGE_MIB, USAGE_HISTORY_MAX_STORAGE_MIB] {
+            let updated = store.update(json!({"usageHistoryStorageMiB": value})).unwrap();
+            assert_eq!(updated.usage_history_storage_mib, value);
+        }
+        let mut full = store.load().unwrap();
+        full.usage_history_storage_mib = 1;
+        store.save(&full).unwrap();
+        assert_eq!(store.load().unwrap().usage_history_storage_mib, USAGE_HISTORY_MIN_STORAGE_MIB);
     }
 
     #[test]
@@ -4778,6 +5644,19 @@ mod tests {
             .map(|entry| entry.file_name()).collect();
         assert_eq!(leftovers.len(), 1, "链接所在目录不应残留临时文件：{leftovers:?}");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_aborts_before_staging_if_the_dacl_cannot_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("removed-request-log.jsonl");
+
+        let result = atomic_write_stream(&target, |_| panic!("staged data without DACL"), true);
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
     /// 每次新建一个随机命名的空目录。不能用「进程号 + 计数器」命名：目录不会删除，
     /// 进程号复用后会撞上上次留下的 settings.json，保存时报 settings_revision_conflict。
     fn temp_dir() -> std::path::PathBuf {
@@ -4888,15 +5767,24 @@ mod tests {
 
     #[test]
     fn atomic_write_replaces_existing_file_and_removes_temp_file() {
-        let dir = temp_dir();
-        let path = dir.join("settings.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
         std::fs::write(&path, b"old").unwrap();
+        let check = |expected: &[u8]| {
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap()
+                .map(|entry| entry.unwrap().path()).collect();
+            assert_eq!(entries, [path.clone()], "不应遗留临时文件");
+        };
 
+        let failed = atomic_write_with(&path, |file| {
+            std::io::Write::write_all(file, b"partial")?;
+            Err(std::io::Error::other("simulated write failure"))
+        });
+        assert!(failed.is_err());
+        check(b"old");
         atomic_write(&path, b"new").unwrap();
-
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        assert!(!dir.join("settings.json.tmp").exists());
-        std::fs::remove_dir_all(dir).unwrap();
+        check(b"new");
     }
 
     #[test]
@@ -4942,6 +5830,112 @@ mod tests {
         assert!(settings.weixin_connect_reasoning_effort.is_empty());
         assert!(settings.weixin_connect_project_id.is_empty());
         assert_eq!(settings.weixin_connect_sandbox, "read-only");
+    }
+
+    #[test]
+    fn web_search_settings_default_off_and_round_trip_per_provider() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let mut settings = BackendSettings::default();
+        assert_eq!(settings.web_search.max_rounds, 3);
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Tavily,
+            exa_api_key: " exa-key ".to_string(),
+            exa_api_key_env: "EXA_TEST_KEY".to_string(),
+            tavily_api_key: "tavily-key".to_string(),
+            tavily_api_key_env: "TAVILY_TEST_KEY".to_string(),
+            result_limit: 99,
+            max_rounds: 99,
+            timeout_seconds: 0,
+        };
+
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+
+        assert!(loaded.web_search.enabled);
+        assert_eq!(loaded.web_search.provider, WebSearchProvider::Tavily);
+        assert_eq!(loaded.web_search.exa_api_key, "exa-key");
+        assert_eq!(loaded.web_search.exa_api_key_env, "EXA_TEST_KEY");
+        assert_eq!(loaded.web_search.tavily_api_key, "tavily-key");
+        assert_eq!(loaded.web_search.tavily_api_key_env, "TAVILY_TEST_KEY");
+        assert_eq!(loaded.web_search.result_limit, 20);
+        assert_eq!(loaded.web_search.max_rounds, 10);
+        assert_eq!(loaded.web_search.timeout_seconds, 1);
+    }
+
+    #[test]
+    fn web_search_update_patch_merges_without_resetting_other_settings() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let initial = BackendSettings::default();
+        store.save(&initial).unwrap();
+
+        let updated = store
+            .update(json!({
+                "webSearch": {
+                    "enabled": true,
+                    "provider": "tavily",
+                    "tavilyApiKey": "tavily-key",
+                    "resultLimit": 99,
+                    "maxRounds": 99,
+                    "timeoutSeconds": 61
+                }
+            }))
+            .unwrap();
+        let raw = store.load_raw_object().unwrap();
+        assert_eq!(raw["webSearch"]["enabled"], json!(true));
+
+        assert!(updated.web_search.enabled);
+        assert_eq!(updated.web_search.provider, WebSearchProvider::Tavily);
+        assert_eq!(updated.web_search.tavily_api_key, "tavily-key");
+        assert_eq!(updated.web_search.tavily_api_key_env, "TAVILY_API_KEY");
+        assert_eq!(updated.web_search.result_limit, 20);
+        assert_eq!(updated.web_search.max_rounds, 10);
+        assert_eq!(updated.web_search.timeout_seconds, 60);
+        assert_eq!(updated.codex_app_path, initial.codex_app_path);
+        assert_eq!(updated.relay_profiles, initial.relay_profiles);
+    }
+
+    #[test]
+    fn web_search_update_preserves_stored_keys_when_fields_are_blank_or_missing() {
+        const EXA_SENTINEL: &str = "SENTINEL_EXA_KEY_DO_NOT_LEAK";
+        const TAVILY_SENTINEL: &str = "SENTINEL_TAVILY_KEY_DO_NOT_LEAK";
+
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let mut initial = BackendSettings::default();
+        initial.web_search.exa_api_key = EXA_SENTINEL.to_string();
+        initial.web_search.tavily_api_key = TAVILY_SENTINEL.to_string();
+        store.save(&initial).unwrap();
+
+        let updated = store
+            .update(json!({
+                "webSearch": {
+                    "enabled": true,
+                    "provider": "tavily",
+                    "exaApiKey": "",
+                    "tavilyApiKey": "   ",
+                    "resultLimit": 7
+                }
+            }))
+            .unwrap();
+        assert_eq!(updated.web_search.exa_api_key, EXA_SENTINEL);
+        assert_eq!(updated.web_search.tavily_api_key, TAVILY_SENTINEL);
+        assert_eq!(updated.web_search.result_limit, 7);
+
+        let updated = store
+            .update(json!({
+                "webSearch": {
+                    "enabled": false,
+                    "exaApiKeyConfigured": false,
+                    "tavilyApiKeyConfigured": false
+                }
+            }))
+            .unwrap();
+        assert_eq!(updated.web_search.exa_api_key, EXA_SENTINEL);
+        assert_eq!(updated.web_search.tavily_api_key, TAVILY_SENTINEL);
+        assert!(!updated.web_search.enabled);
     }
 
     #[test]

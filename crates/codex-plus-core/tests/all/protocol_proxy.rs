@@ -7,7 +7,8 @@ use codex_plus_core::protocol_proxy::{
     is_audio_transcriptions_proxy_path, is_chat_completions_proxy_path, is_image_edits_proxy_path,
     is_image_generations_proxy_path, is_models_proxy_path, is_responses_compact_proxy_path,
     is_responses_proxy_path, models_url, open_audio_transcriptions_proxy_request,
-    open_chat_completions_proxy_request, open_image_edits_proxy_request,
+    model_response_header_timeout, open_chat_completions_proxy_request,
+    open_image_edits_proxy_request,
     open_image_generations_proxy_request, open_models_proxy_request, open_responses_proxy_request,
     open_responses_proxy_request_with_settings,
     open_responses_proxy_request_with_settings_for_path,
@@ -579,6 +580,7 @@ async fn encrypted_agent_content_degrades_to_placeholder_before_chat_upstream() 
         let _ = stop.send(());
         let request = upstream.await.unwrap();
         let result = result.expect("不可读加密内容应降级为占位说明而不是拒绝请求");
+        assert!(result.is_success(), "unexpected HTTP status: {}", result.status_code);
         let request = request.expect("降级后的请求应照常发给 Chat 上游");
         let sent = request.1.to_string();
         assert!(sent.contains("[Context note]"), "上游应收到占位说明");
@@ -5117,10 +5119,77 @@ fn models_proxy_path_matches_v1_models() {
 
 #[test]
 fn upstream_header_timeout_is_bounded_for_hung_providers() {
+    let _lock = settings_path_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
     assert!(upstream_header_timeout() >= Duration::from_secs(30));
     assert!(upstream_header_timeout() <= Duration::from_secs(60));
-    assert!(upstream_stream_header_timeout() >= Duration::from_secs(120));
-    assert!(upstream_stream_header_timeout() <= Duration::from_secs(3600));
+    let stream_timeout = upstream_stream_header_timeout().expect("default stream timeout");
+    assert!(stream_timeout >= Duration::from_secs(120));
+    assert!(stream_timeout <= Duration::from_secs(86_400));
+}
+
+#[test]
+fn model_response_header_timeout_honors_default_disabled_and_custom_settings() {
+    let _lock = settings_path_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("settings.json");
+    let _guard = SettingsPathGuard::set(settings_path.clone());
+    let store = codex_plus_core::settings::SettingsStore::new(settings_path);
+
+    // 默认（None）：流式 120s、非流式 600s。
+    store
+        .save(&codex_plus_core::settings::BackendSettings::default())
+        .unwrap();
+    assert_eq!(model_response_header_timeout(true), Some(Duration::from_secs(120)));
+    assert_eq!(model_response_header_timeout(false), Some(Duration::from_secs(600)));
+
+    // 显式设为 0：流式与非流式均关闭响应头超时（#3637）。
+    store
+        .update(json!({"upstreamStreamHeaderTimeoutSecs": 0}))
+        .unwrap();
+    assert_eq!(upstream_stream_header_timeout(), None);
+    assert_eq!(model_response_header_timeout(true), None);
+    assert_eq!(model_response_header_timeout(false), None);
+
+    // 自定义正数（如 7200s）：同时覆盖流式与非流式模型请求。
+    store
+        .update(json!({"upstreamStreamHeaderTimeoutSecs": 7200}))
+        .unwrap();
+    assert_eq!(upstream_stream_header_timeout(), Some(Duration::from_secs(7200)));
+    assert_eq!(model_response_header_timeout(true), Some(Duration::from_secs(7200)));
+    assert_eq!(model_response_header_timeout(false), Some(Duration::from_secs(7200)));
+}
+
+#[tokio::test]
+async fn upstream_request_without_header_timeout_waits_for_slow_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let Ok((mut stream, _addr)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0_u8; 1024];
+        let _ = stream.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await;
+    });
+
+    let request = upstream_http_client()
+        .unwrap()
+        .get(format!("http://{addr}/v1/responses"));
+    let response = send_upstream_request_with_header_timeout(request, None)
+        .await
+        .expect("disabled header timeout should wait for slow upstream headers");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "ok");
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -8629,6 +8698,141 @@ async fn serve_scripted_responses(
     requests
 }
 
+fn tool_search_continuation() -> Value {
+    let mut input = Vec::new();
+    for (id, name) in [("first", "lookup_alpha"), ("second", "lookup_beta")] {
+        input.push(json!({
+            "type": "tool_search_call", "call_id": id, "execution": "client",
+            "arguments": {"query": name}
+        }));
+        input.push(json!({
+            "type": "tool_search_output", "call_id": id, "execution": "client",
+            "tools": [{"type": "namespace", "name": "mcp__demo", "tools": [
+                {"type": "function", "name": name, "parameters": {"type": "object"}}
+            ]}]
+        }));
+    }
+    json!({
+        "model": "native-model", "stream": true, "store": false, "parallel_tool_calls": false,
+        "tools": [{"type": "tool_search", "execution": "client"}], "input": input
+    })
+}
+
+/// #3745：同一 namespace 的第二次搜索不能改动上游已经接收的第一次输出。
+#[tokio::test]
+async fn responses_tool_search_preserves_continuation_history() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",",
+                "\"status\":\"completed\",\"output\":[]}}\n\n"
+            ),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+    let mut settings = single_relay_proxy_settings(&format!("{}/v1", server.uri()));
+    settings.relay_profiles[0].user_agent = settings.active_relay_id.clone();
+    let third = tool_search_continuation();
+    let mut second = third.clone();
+    second["input"].as_array_mut().unwrap().truncate(2);
+    for body in [&second, &third] {
+        let mut result = open_responses_proxy_request_with_settings(&body.to_string(), settings.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.status_code, 200);
+        result.read_body().await.unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let before = requests[0].body_json::<Value>().unwrap();
+    let after = requests[1].body_json::<Value>().unwrap();
+    assert_eq!(before["input"], second["input"]);
+    assert_eq!(after["input"][1], before["input"][1]);
+    assert_eq!(after["input"], third["input"]);
+}
+
+/// #2156 / #2166：严格上游明确拒收时合并一次，换到下一个候选后重新透传。
+#[tokio::test]
+async fn responses_tool_search_namespace_retry_is_scoped_to_rejecting_candidate() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let _lock = settings_path_test_lock();
+    let first = MockServer::start().await;
+    let next = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {
+            "type": "invalid_request_error",
+            "message": "Duplicate namespace name 'mcp__demo' in input[3].tools[0]. Namespace names must be unique."
+        }})))
+        .mount(&first)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "completed", "output": []})))
+        .mount(&next)
+        .await;
+    let mut settings = aggregate_proxy_settings(
+        "namespace-retry",
+        format!("{}/v1", first.uri()),
+        format!("{}/v1", next.uri()),
+    );
+    settings.aggregate_relay_profiles[0].strategy = AggregateRelayStrategy::Failover;
+    for relay in &mut settings.relay_profiles {
+        relay.user_agent = relay.id.clone();
+    }
+    let mut body = tool_search_continuation();
+    body["stream"] = json!(false);
+    let result = open_responses_proxy_request_with_settings(&body.to_string(), settings).await.unwrap();
+    assert_eq!(result.status_code, 200);
+    let requests = first.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body_json::<Value>().unwrap()["input"], body["input"]);
+    let merged = requests[1].body_json::<Value>().unwrap();
+    assert_eq!(merged["input"][1]["tools"][0]["tools"][1]["name"], "lookup_beta");
+    assert_eq!(merged["input"][3]["call_id"], "second");
+    assert_eq!(merged["input"][3]["tools"], json!([]));
+    let requests = next.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body_json::<Value>().unwrap()["input"], body["input"]);
+}
+
+#[tokio::test]
+async fn responses_tool_search_unrelated_errors_keep_original_history() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let repeated = tool_search_continuation();
+    let mut distinct = repeated.clone();
+    distinct["input"][3]["tools"][0]["name"] = json!("mcp__other");
+    for (body, status, message) in [
+        (&repeated, 400, "Duplicate tool output for call_id 'first'"),
+        (&distinct, 400, "Duplicate namespace name 'mcp__demo' in input[3].tools[0]."),
+        (
+            &repeated,
+            409,
+            "continuation requires the pending tool results or their unchanged transcript",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let error = json!({"error": {"type": "invalid_request_error", "message": message}});
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(error.clone()))
+            .mount(&server)
+            .await;
+        let mut settings = single_relay_proxy_settings(&format!("{}/v1", server.uri()));
+        settings.relay_profiles[0].user_agent = settings.active_relay_id.clone();
+        let mut result = open_responses_proxy_request_with_settings(&body.to_string(), settings).await.unwrap();
+        assert_eq!(result.status_code, status);
+        assert_eq!(serde_json::from_slice::<Value>(&result.read_body().await.unwrap()).unwrap(), error);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body_json::<Value>().unwrap()["input"], body["input"]);
+    }
+}
+
 #[tokio::test]
 async fn proxy_auto_retry_does_not_retry_http_status_errors() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -9037,6 +9241,80 @@ async fn proxy_auto_retry_recovers_from_capacity_error_inside_200_stream() {
         started.elapsed() >= Duration::from_millis(200),
         "流内重试也要有最小退避"
     );
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_recovers_from_eof_before_first_output() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let interrupted = ": ping\r\n\r\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"lost\"}}\n\n";
+    let server = tokio::spawn(serve_scripted_responses(
+        listener,
+        vec![proxy_sse_response(interrupted), proxy_sse_response(&success_stream())],
+    ));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+    let trace = result.request_trace.as_ref().unwrap();
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.retry_reasons, ["upstream_stream_failed:stream_incomplete"]);
+    assert_eq!(result.read_body().await.unwrap(), success_stream().as_bytes());
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_does_not_replay_partial_output_on_eof() {
+    for interrupted in [
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\"}\n\n",
+        "data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"resp",
+        "data: [DONE]\n\n",
+    ] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_scripted_responses(listener, vec![proxy_sse_response(interrupted)]));
+        let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+        settings.protocol_proxy_auto_retry = true;
+        settings.protocol_proxy_auto_retry_max_attempts = 2;
+        settings.protocol_proxy_auto_retry_commit_delay_ms = 1000;
+        let mut result = open_responses_proxy_request_with_settings(
+            r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+            settings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
+        assert_eq!(result.read_body().await.unwrap(), interrupted.as_bytes());
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn buffered_mode_recognizes_json_completion_with_generic_event_name() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = success_stream().replace("event: response.completed", "event: message");
+    let server = tokio::spawn(serve_scripted_responses(listener, vec![proxy_sse_response(&body)]));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry_mode = "buffered".to_string();
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
+    assert_eq!(result.read_body().await.unwrap(), body.as_bytes());
+    assert_eq!(server.await.unwrap().len(), 1);
 }
 
 #[tokio::test]

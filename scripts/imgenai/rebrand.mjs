@@ -101,6 +101,8 @@ const FILE_RULES = {
   "crates/codex-plus-core/src/update.rs": [
     { name: "更新源仓库", from: /"BigPizzaV3\/CodexPlusPlus"/g, to: JSON.stringify(updateRepo) },
     { name: "更新源 latest.json", from: /https:\/\/github\.com\/BigPizzaV3\/CodexPlusPlus\/releases/g, to: `https://github.com/${updateRepo}/releases` },
+    // 设置里选「Beta」更新通道时读 GitHub Releases API（上游 2.9.12 起），也要指向我们自己的仓库。
+    { name: "更新源 Releases API", from: /https:\/\/api\.github\.com\/repos\/BigPizzaV3\/CodexPlusPlus\/releases/g, to: `https://api.github.com/repos/${updateRepo}/releases` },
     // 自动更新从发布附件里挑安装包时要求文件名同时含 codex 和 plus；我们的安装包叫 imgenaiCode-…，换成认 imgenai。
     {
       name: "更新包文件名识别",

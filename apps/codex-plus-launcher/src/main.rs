@@ -1128,13 +1128,11 @@ async fn activate_existing_codex_app(options: &LaunchOptions) -> anyhow::Result<
     // 于是「切换登录方式后 model_provider 没跟着切换」「历史会话没被自动修复」，
     // 只有管理工具的「重启」才生效（issue #2080）。失败不阻断激活，只记日志。
     run_activation_provider_sync(&hooks, &settings).await;
-    if settings.chatgpt_compat_enabled {
-        codex_plus_core::launcher::ensure_chatgpt_compat_reconciled(
-            &codex_plus_core::relay_config::default_codex_home_dir(),
-            &settings,
-        )
-        .await;
-    }
+    codex_plus_core::launcher::ensure_chatgpt_compat_reconciled(
+        &codex_plus_core::relay_config::default_codex_home_dir(),
+        &settings,
+    )
+    .await;
     if let Err(error) = codex_plus_core::relay_config::ensure_managed_session_provider_in_home(
         &codex_plus_core::relay_config::default_codex_home_dir(),
         &settings,
@@ -1703,12 +1701,14 @@ impl BridgeDataService for LauncherDataService {
         session.require_local_delete()?;
         let db_paths = self.candidate_db_paths();
         let backup_store = codex_plus_data::BackupStore::new(self.backup_dir.clone());
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
         tokio::task::spawn_blocking(move || {
+            // 数据层入口持有共享生命周期锁，覆盖备份、删除以及索引回退。
             codex_plus_data::delete_local_from_paths(
                 db_paths,
                 backup_store,
                 &session,
-                Some(&codex_plus_core::codex_sqlite::default_codex_home_dir()),
+                Some(&home),
             )
         })
         .await
@@ -1717,6 +1717,7 @@ impl BridgeDataService for LauncherDataService {
 
     async fn undo(&self, undo_token: String) -> anyhow::Result<DeleteResult> {
         let adapter = self.storage_adapter();
+        // 同一个数据层入口持锁并在写入前登记所有备份的恢复保护。
         tokio::task::spawn_blocking(move || adapter.undo(&undo_token))
             .await
             .map_err(|error| anyhow::anyhow!("undo task failed: {error}"))
@@ -1846,6 +1847,13 @@ impl BridgeDataService for LauncherDataService {
     }
 
     async fn clear_usage_history(&self) {
+        let _ = tokio::task::spawn_blocking(|| {
+            let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+            codex_plus_data::usage_history::clear_query_cache(&home);
+        }).await;
+    }
+
+    async fn disable_usage_history(&self) {
         let _ = tokio::task::spawn_blocking(clear_usage_history).await;
     }
 
@@ -2009,6 +2017,10 @@ impl LauncherRuntimeService {
 
 #[async_trait::async_trait]
 impl BridgeRuntimeService for LauncherRuntimeService {
+    fn user_script_manager(&self) -> anyhow::Result<&UserScriptManager> {
+        Ok(&self.user_scripts)
+    }
+
     async fn user_script_inventory(&self) -> anyhow::Result<Value> {
         self.user_scripts.inventory()
     }
@@ -2019,26 +2031,6 @@ impl BridgeRuntimeService for LauncherRuntimeService {
     ) -> anyhow::Result<Value> {
         self.user_scripts
             .inventory_with_runtime_status(payload.get("runtime_status"))
-    }
-
-    async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value> {
-        self.user_scripts.set_global_enabled(enabled)?;
-        self.user_scripts.inventory()
-    }
-
-    async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value> {
-        let result = self.user_scripts.set_script_enabled(&key, enabled);
-        // 与管理器一致：拓展带的钩子 / Codex 资产跟着启停写回 Codex 配置。
-        codex_plus_core::extension_hooks::sync_default(&self.user_scripts);
-        result?;
-        self.user_scripts.inventory()
-    }
-
-    async fn delete_user_script(&self, key: String) -> anyhow::Result<Value> {
-        let result = self.user_scripts.delete_user_script(&key);
-        codex_plus_core::extension_hooks::sync_default(&self.user_scripts);
-        result?;
-        self.user_scripts.inventory()
     }
 
     async fn load_user_scripts(&self) -> anyhow::Result<Value> {
@@ -2205,6 +2197,7 @@ async fn try_inject_with_context(
     // 再加上本启动器才有的用户脚本启动器。
     let mut new_document_scripts = codex_plus_core::launcher::injection_document_scripts(helper_port);
     new_document_scripts.push(codex_plus_core::user_scripts::BOOTSTRAP_SCRIPT.to_string());
+    let ctx = ctx.with_helper_port(helper_port);
     codex_plus_core::bridge::install_bridge(
         websocket_url,
         codex_plus_core::bridge::BRIDGE_BINDING_NAME,

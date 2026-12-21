@@ -19,7 +19,8 @@ use codex_plus_core::gateway::key_pool::{self, PoolSnapshot};
 use codex_plus_core::gateway::meta_sync;
 use codex_plus_core::gateway::model_sync;
 use codex_plus_core::gateway::store::{
-    AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode, new_client_token,
+    AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode,
+    MultiAgentRouting, new_client_token,
 };
 use codex_plus_core::settings::{BackendSettings, RelayProfile, RelayProtocol, SettingsStore};
 use codex_plus_core::tools::ToolId;
@@ -79,6 +80,10 @@ pub struct GatewayPoolEntry {
     pub strip_responses_output_encrypted_content: bool,
     /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG。
     pub image_compress: bool,
+    /// 上游 Zstd 请求体压缩（#3578）。
+    pub zstd_request_compression: bool,
+    /// 供应商专属压缩模型（#3575）。
+    pub compaction_model: String,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）。
     pub disable_tool_search: bool,
     /// 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。
@@ -100,6 +105,7 @@ pub struct GatewayPoolEntry {
     /// new-api 访问令牌（打码，#2793）；没配置为空。令牌原文不传给界面。
     pub newapi_access: Option<apply::NewApiAccessView>,
     /// 自定义请求头（#3075）：敏感头只给打码后的样子；订阅账号、官方登录等不开放编辑的为空。
+    pub responses_files: bool,
     pub custom_headers: Vec<codex_plus_core::gateway::provider_headers::ProviderHeaderView>,
     /// 归哪个 Agent 的页面：`codex`（引用 Codex 直连供应商的）、`claude`（从 Claude 页添加或导入的），
     /// 在「本地服务」页添加的为空。两边供应商页的「显示其他 Agent 的供应商」按它筛。
@@ -355,6 +361,8 @@ fn pool_entry(
         strip_responses_image_detail: relay.strip_responses_image_detail,
         strip_responses_output_encrypted_content: relay.strip_responses_output_encrypted_content,
         image_compress: relay.image_compress,
+        zstd_request_compression: relay.zstd_request_compression,
+        compaction_model: relay.compaction_model.clone(),
         disable_tool_search: relay.disable_tool_search,
         multi_agent: relay.multi_agent.clone(),
         upstream_new: upstream.0,
@@ -365,6 +373,7 @@ fn pool_entry(
         subscription_block_reason: None,
         balance_api: codex_plus_core::gateway::balance::has_balance_api(relay),
         newapi_access: None,
+        responses_files: false,
         custom_headers: codex_plus_core::gateway::provider_headers::view(relay),
         owner: None,
         linked_codex_relay: None,
@@ -475,6 +484,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         .providers
         .iter()
         .map(|provider| GatewayPoolEntry {
+            responses_files: provider.extra.get("responsesFiles").and_then(serde_json::Value::as_bool) == Some(true),
             keys: apply::provider_keys(&provider.relay),
             newapi_access: apply::provider_newapi_access(provider),
             subscription_policy: provider.subscription_policy.clone(),
@@ -1067,7 +1077,8 @@ pub(crate) fn refresh_after_codex_profiles_changed() {
 
 fn refresh_group_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     let saved = result?;
-    apply::refresh_enabled(&context()).context("模型组设置已保存，但 Agent 配置刷新失败")?;
+    apply::refresh_enabled_coalesced_wait(&context())
+        .context("模型组设置已保存，但 Agent 配置刷新失败")?;
     Ok(saved)
 }
 
@@ -1472,12 +1483,77 @@ pub fn save_gateway_options(
 #[tauri::command]
 pub fn save_gateway_subagent_model_policy(
     follow_request: bool,
+    prefer_parent_provider: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let result = GatewayStore::default().update(|gateway| {
         gateway.subagent_model_follow_request = follow_request;
+        if let Some(prefer) = prefer_parent_provider {
+            gateway.subagent_prefer_parent_provider = prefer;
+        }
         Ok(())
     });
     respond("子智能体模型策略已保存。", "保存子智能体模型策略失败", result)
+}
+
+#[tauri::command]
+pub fn save_gateway_multi_agent_routing(
+    routing: MultiAgentRouting,
+) -> CommandResult<Option<GatewayPayload>> {
+    let store = GatewayStore::default();
+    let result = store.load().map(|gateway| gateway.multi_agent_routing).and_then(
+        |previous| {
+            store
+                .update(|gateway| {
+                    routing.validate_for_codex(gateway)?;
+                    gateway.multi_agent_routing = routing.clone();
+                    Ok(())
+                })
+                .and_then(|saved| {
+                    let home = codex_plus_core::codex_home::default_codex_home_dir();
+                    let state_dir = codex_plus_core::paths::default_app_state_dir();
+                    if let Err(sync_error) =
+                        codex_plus_core::gateway::sync_agent_role_configs(&home, &state_dir, &routing)
+                    {
+                        let rollback = store.update(|gateway| {
+                            if gateway.multi_agent_routing != routing {
+                                anyhow::bail!("角色路由已被另一项设置更改，无法自动回滚");
+                            }
+                            gateway.multi_agent_routing = previous.clone();
+                            Ok(())
+                        });
+                        if let Err(rollback_error) = rollback {
+                            return Err(sync_error.context(format!(
+                                "角色文件同步失败，且 Gateway 回滚失败：{rollback_error:#}"
+                            )));
+                        }
+                        let recovery = codex_plus_core::gateway::sync_agent_role_configs(
+                            &home,
+                            &state_dir,
+                            &routing,
+                        )
+                        .and_then(|()| {
+                            codex_plus_core::gateway::sync_agent_role_configs(
+                                &home,
+                                &state_dir,
+                                &previous,
+                            )
+                        });
+                        if let Err(recovery_error) = recovery {
+                            return Err(sync_error.context(format!(
+                                "Gateway 设置已回滚，但角色文件恢复失败：{recovery_error:#}"
+                            )));
+                        }
+                        return Err(sync_error.context("Gateway 设置已回滚，角色文件没有应用"));
+                    }
+                    Ok(saved)
+                })
+        },
+    );
+    respond(
+        "多智能体角色模型路由已保存。",
+        "保存多智能体角色模型路由失败",
+        result,
+    )
 }
 
 /// 「多家自动切换」开关：多家都有的模型额外列一份按顺序自动切换的入口。改完重写开着的 Agent 配置。
@@ -1653,7 +1729,7 @@ pub fn save_gateway_image_model(
             Ok(())
         })?;
         if agent == ToolId::Codex {
-            apply::refresh_enabled(&context())
+            apply::refresh_enabled_coalesced_wait(&context())
                 .context("生图模型已保存，但应用 Codex 配置失败")?;
         }
         Ok(())
@@ -1829,7 +1905,17 @@ pub fn save_gateway_favorites(models: Vec<String>) -> CommandResult<Option<Gatew
 /// 用内置预设或手填的地址、Key 新建网关供应商。`owner` 是从哪个 Agent 的页面加的（Claude 页传 `claude`，
 /// 其它页面不传），两边供应商页的「显示其他 Agent 的供应商」按它筛。
 #[tauri::command]
-pub fn create_gateway_provider(
+pub async fn create_gateway_provider(
+    input: ProviderInput,
+    source: String,
+    skip_agents: Option<Vec<String>>,
+    owner: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || create_gateway_provider_blocking(input, source, skip_agents, owner))
+        .await
+}
+
+fn create_gateway_provider_blocking(
     input: ProviderInput,
     source: String,
     skip_agents: Option<Vec<String>>,
@@ -2228,7 +2314,7 @@ fn save_gateway_provider_windows_blocking(
             None => Ok(saved),
         })
         .and_then(|saved| {
-            apply::refresh_enabled(&context())
+            apply::refresh_enabled_coalesced_wait(&context())
                 .context("窗口已保存，但刷新 Agent 配置失败")?;
             notify_codex_model_catalog_changed();
             Ok(saved)
@@ -2314,7 +2400,7 @@ pub async fn apply_gateway_provider_windows_sync(
     run_provider_save(move || {
         let result = meta_sync::apply_window_sync(&GatewayStore::default(), &id, &picks)
             .and_then(|saved| {
-                apply::refresh_enabled(&context())
+                apply::refresh_enabled_coalesced_wait(&context())
                     .context("窗口已同步，但刷新 Agent 配置失败")?;
                 notify_codex_model_catalog_changed();
                 Ok(saved)
@@ -2749,6 +2835,29 @@ pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayloa
     )
 }
 
+/// 开启文件上传只对单 Key 的 Responses API 供应商生效。每次上传仍需明确指定目标。
+#[tauri::command]
+pub fn set_gateway_responses_files(id: String, enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+    let result = GatewayStore::default().update(|gateway| {
+        let provider = gateway.providers.iter_mut().find(|p| p.relay.id == id)
+            .context("供应商不存在")?;
+        if enabled {
+            let relay = &provider.relay;
+            if relay.protocol != RelayProtocol::Responses || relay.api_key.trim().is_empty()
+                || relay.api_keys.len() > 1 || relay.no_auth || !relay.custom_headers.is_empty()
+                || codex_plus_core::gateway::accounts::relay_account_kind(relay).is_some()
+            {
+                anyhow::bail!("文件上传仅支持无自定义请求头的单 Key Responses 供应商");
+            }
+            provider.extra.insert("responsesFiles".into(), serde_json::Value::Bool(true));
+        } else {
+            provider.extra.remove("responsesFiles");
+        }
+        Ok(())
+    });
+    respond("文件上传设置已保存。", "保存文件上传设置失败", result)
+}
+
 /// 打开或关掉池里的某个供应商。
 #[tauri::command]
 pub fn set_gateway_provider_enabled(
@@ -2830,6 +2939,8 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -3504,7 +3615,7 @@ mod tests {
     }
 }
 
-/// 用量汇总。`range`：`today` / `7d` / `30d` / `all`。
+/// 用量汇总。`range`：`today` / `yesterday` / `7d` / `30d` / `all`。
 /// 用量页、托盘和 Agent 概览都会轮询：读用量文件放到阻塞线程池里，不卡界面线程。
 #[tauri::command]
 pub async fn load_gateway_usage(
@@ -3568,13 +3679,7 @@ fn warm_public_catalog() {
 fn load_gateway_usage_blocking(
     range: &str,
 ) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
-    use codex_plus_core::gateway::usage::{UsageStore, local_day};
-    let days = match range {
-        "today" => Some(1),
-        "7d" => Some(7),
-        "all" => None,
-        _ => Some(30),
-    };
+    use codex_plus_core::gateway::usage::{UsageStore, local_day, usage_range};
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis() as u64)
@@ -3584,7 +3689,8 @@ fn load_gateway_usage_blocking(
     // 公开价格表（models.dev）兜底（#3464）：单次读用量文件，窗口内真的遇到「已删除且无价格存档」
     // 的供应商行才读价格表缓存（阻塞线程、只读盘不联网）；缓存缺失时只后台预热一次（带冷却），
     // 绝不在轮询路径等待网络。
-    let result = store.summary_with_fallback(&local_day(now), days, &gateway, || {
+    let (end_day, days) = usage_range(&local_day(now), range);
+    let result = store.summary_with_fallback(&end_day, days, &gateway, || {
         match usage_public_catalog() {
             Some(catalog) => Some(catalog),
             None => {
@@ -4186,7 +4292,13 @@ fn add_account_provider(
         .lines()
         .filter(|line| !line.trim().is_empty())
         .count();
+    let plan = codex_plus_core::gateway::accounts::account_plan(&relay);
     apply::add_provider(&store, relay, &format!("login:{kind}"), skip_agents)?;
+    if kind == "copilot" && count == 0 && plan == "Copilot Student" {
+        return Ok(format!(
+            "已添加「{name}」（Copilot Student），0 个可选模型：GitHub 限制该套餐仅使用 Copilot Fusion 自动路由，当前暂未适配手动选择独立模型。"
+        ));
+    }
     Ok(format!("已添加「{name}」，{count} 个模型。"))
 }
 
@@ -4405,7 +4517,7 @@ pub fn start_from_saved_state() {
     let ctx = ApplyContext::default_paths(port);
     // 启动默认不改写 Agent 配置：仅在上次退出/更新前实际还原过直连时接回，其余情况只在端口变化时更新。
     let result = if gateway.restored_at_exit {
-        apply::reapply_enabled(&ctx)
+        apply::reapply_enabled_after_restore(&ctx)
     } else {
         apply::reapply_if_port_changed(&ctx)
     }
@@ -4590,7 +4702,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 ));
                 serde_json::json!({ "status": value["status"] })
             }
-            "create_gateway_provider" => to_value(create_gateway_provider(
+            "create_gateway_provider" => to_value(create_gateway_provider_blocking(
                 arg(&args, "input")?,
                 arg::<Option<String>>(&args, "source")?.unwrap_or_else(|| "custom".to_string()),
                 arg(&args, "skipAgents")?,
@@ -4699,5 +4811,23 @@ pub async fn load_gateway_quota_history(
     match result {
         Ok(Ok(points)) => Ok(points),
         _ => Err("quota_history_unavailable".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn load_gateway_quota_value(
+    id: String,
+) -> Result<codex_plus_core::gateway::quota_value::QuotaValueSummary, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let gateway = GatewayStore::default().load()?;
+        let provider = gateway
+            .provider(&id)
+            .ok_or_else(|| anyhow::anyhow!("missing provider"))?;
+        codex_plus_core::gateway::quota_value::compute_for_provider(provider)
+    })
+    .await;
+    match result {
+        Ok(Ok(summary)) => Ok(summary),
+        _ => Err("quota_value_unavailable".to_string()),
     }
 }

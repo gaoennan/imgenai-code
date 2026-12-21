@@ -415,7 +415,7 @@ it("同一菜单扫描保留当前供应商，重新打开时回到供应商入�
     observe(list: unknown) { observed.push(list); }
     disconnect() { disconnected++; }
   }
-  const state = { activeList: firstList, activeGroupId: "b", observer: new Observer() };
+  const state = { activeList: firstList, activeGroupId: "b", collapsed: new Set(["a"]), observer: new Observer() };
   const observe = new Function(
     "codexPlusModelPickerGroupsState", "codexPlusModelPickerClear", "MutationObserver",
     "codexPlusModelPickerNeedsRescan", "codexPlusModelPickerScheduleRescan",
@@ -428,6 +428,7 @@ it("同一菜单扫描保留当前供应商，重新打开时回到供应商入�
   observe(secondList);
   assert.equal(state.activeGroupId, "");
   assert.equal(state.activeList, secondList);
+  assert.deepEqual([...state.collapsed], ["a"], "换列表不能清空已折叠的分组");
   assert.deepEqual(cleared, [firstList]);
   assert.deepEqual(observed, [secondList]);
   assert.equal(disconnected, 1);
@@ -644,9 +645,16 @@ it("右侧推理强度与原生滑杆同源：档位、当前档、中文文案�
   assert.match(source, /Date\.now\(\) - \(state\.selectedEffortOverrideAt \|\| 0\) < 1500/);
   // 中文与 Codex 原生一致。
   assert.match(source, /reasoningTitle: "推理强度"/);
-  for (const label of ['low: "轻度"', 'medium: "中"', 'high: "高"', 'xhigh: "极高"', 'max: "Max"', 'ultra: "Ultra"']) {
+  for (const label of ['low: "轻度"', 'medium: "中"', 'high: "高"', 'xhigh: "极高"', 'max: "Max"', 'ultra: "Ultra"', 'persistent: "Persistent"']) {
     assert.ok(source.includes(label), label);
   }
+  const normalize = new Function(
+    `${functionSource(source, "codexPlusModelPickerNormalizeEffort")}\nreturn codexPlusModelPickerNormalizeEffort;`,
+  )();
+  assert.equal(normalize("persistent"), "persistent");
+  assert.equal(normalize("Persistent"), "persistent");
+  assert.equal(normalize("循环思考"), "persistent");
+  assert.equal(normalize("持续"), "persistent");
 });
 
 it("重注入复用并更新已有样式，包含三栏壳、左侧图标栏、搜索框与右侧推理面板样式", async () => {

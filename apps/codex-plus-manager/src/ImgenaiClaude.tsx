@@ -334,11 +334,8 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                           `${askChannel.label} uses quota at ${askChannel.ratio}×.`,
                         )
                       : plan.channel === "pure"
-                        ? L("不附加任何提示词，全部型号可用，额度扣得更快。", "No added prompt, all models, uses quota faster.")
-                        : L(
-                            "额度耐用，适合日常；由第三方平台转接，自带平台的提示词。",
-                            "Quota lasts longer; relayed by a third-party platform with its own prompt.",
-                          )}
+                        ? L("适合难题和长任务，全部型号可用。", "For hard problems and long tasks. All models available.")
+                        : L("额度耐用，适合日常使用。", "Quota lasts longer. Good for everyday use.")}
                   </div>
                 </div>
                 {askChannel ? (

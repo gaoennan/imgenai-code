@@ -20,6 +20,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use crate::imgenai_antigravity_line::{AntigravityLine, default_config_path};
+use crate::imgenai_claude_line::{self, ClaudeLine};
 
 const DEFAULT_SITE: &str = "https://imgenai.net";
 /// 客户端专用的中转密钥名：登录后找这个名字的密钥，没有就新建一把。
@@ -87,6 +88,10 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "antigravityStatus" => account.antigravity_status().await,
         "launchAntigravity" => account.launch_antigravity(params).await,
         "antigravityKeepLine" => account.antigravity_keep_line(params).await,
+        "claudeStatus" => account.claude_status().await,
+        "launchClaude" => account.launch_claude(params).await,
+        "installClaude" => account.install_claude(),
+        "claudeKeepLine" => account.claude_keep_line(params).await,
         "unreadMessages" => account.unread_messages().await,
         "messages" => account.messages().await,
         "readMessage" => account.read_message(params).await,
@@ -386,8 +391,9 @@ impl Account {
         }
         sessions.active = sessions.accounts.first().and_then(entry_id);
         self.write_sessions(&sessions)?;
-        // 退出登录后 Antigravity 也不再用这个账号的密钥；还有别的账号时，下次刷新状态会换成它的。
+        // 退出登录后 Antigravity 和 Claude Code 也不再用这个账号的密钥；还有别的账号时，下次刷新状态会换成它的。
         log_line_error("logout", self.antigravity_line().restore());
+        log_claude_line_error("logout", self.claude_line().restore());
         Ok(json!({ "loggedIn": sessions.active.is_some(), "user": sessions.user(), "accounts": sessions.summary() }))
     }
 
@@ -715,6 +721,99 @@ impl Account {
         AntigravityLine::new(default_config_path(), &self.data_dir)
     }
 
+    /// 当前账号能不能用 Claude、线路和本机 Claude Code 的情况（只返回打码密钥）。
+    /// 能不能用看密钥的型号列表里有没有 claude-*；没有的账号页面不显示这个入口。
+    async fn claude_status(&self) -> ApiResult<Value> {
+        if self.read_sessions().active_entry().is_none() {
+            return Ok(json!({ "loggedIn": false }));
+        }
+        let token = self.current_token().await?;
+        let key = token.as_ref().and_then(usable_key);
+        let models = match key.as_deref() {
+            Some(key) => claude_models(key).await?,
+            None => Vec::new(),
+        };
+        let line = self.claude_line();
+        log_claude_line_error("refresh", line.refresh(key.as_deref().filter(|_| !models.is_empty())));
+        let cli = crate::imgenai_claude::detect_cli();
+        Ok(json!({
+            "loggedIn": true,
+            "available": !models.is_empty(),
+            "models": models,
+            "keyName": token.as_ref().and_then(|token| token.get("name").and_then(text_value)).unwrap_or_default(),
+            "keyMasked": key.as_deref().map(mask_key).unwrap_or_default(),
+            "baseUrl": imgenai_claude_line::BASE_URL,
+            "keepLine": line.keep(),
+            "lineActive": line.active(),
+            "settingsPath": line.settings_path().display().to_string(),
+            "cliPath": cli.map(|path| path.display().to_string()),
+            "installCommand": crate::imgenai_claude::install_command(),
+        }))
+    }
+
+    /// 写好线路，再在新终端里打开 Claude Code。`cwd` 是用户选的项目目录，为空时在用户目录打开。
+    async fn launch_claude(&self, params: &Value) -> ApiResult<Value> {
+        let Some(executable) = crate::imgenai_claude::detect_cli() else {
+            return Err(ApiError::code("本机还没有安装 Claude Code，请先安装", "CLAUDE_NOT_INSTALLED"));
+        };
+        self.save_claude_line().await?;
+        let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or_default();
+        crate::imgenai_claude::launch(&executable, cwd, &self.data_dir.join("tmp"))
+            .map_err(|error| ApiError::code(format!("打开终端失败：{error:#}"), "LAUNCH_FAILED"))?;
+        Ok(json!({ "message": "已在新的终端窗口打开 Claude Code（走 imgenai 线路）", "lineActive": true, "keepLine": true }))
+    }
+
+    fn install_claude(&self) -> ApiResult<Value> {
+        match crate::imgenai_claude::install(&self.data_dir.join("tmp")) {
+            Ok(true) => Ok(json!({ "message": "已在新的终端窗口开始安装，跑完后回来点「重新检测」" })),
+            Ok(false) => Err(ApiError::code("本机还没有 Node.js，请先安装 Node.js 再回来点安装", "NODE_NOT_INSTALLED")),
+            Err(error) => Err(ApiError::code(format!("打开终端失败：{error:#}"), "LAUNCH_FAILED")),
+        }
+    }
+
+    /// 「一直使用 imgenai 线路」开关：打开就写进 Claude Code 的配置文件，关闭就放回原来的设置。
+    async fn claude_keep_line(&self, params: &Value) -> ApiResult<Value> {
+        let Some(keep) = params.get("keep").and_then(Value::as_bool) else {
+            return Err(ApiError::code("缺少开关状态", "INVALID_INPUT"));
+        };
+        let line = self.claude_line();
+        if keep {
+            self.save_claude_line().await?;
+        } else {
+            line.set_keep(false, None).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
+        }
+        Ok(json!({ "keepLine": line.keep(), "lineActive": line.active() }))
+    }
+
+    async fn save_claude_line(&self) -> ApiResult<()> {
+        let key = self.current_token().await?.as_ref().and_then(usable_key);
+        let Some(key) = key else {
+            return Err(ApiError::code("没有拿到中转密钥，请先到「imgenai 账户」页面确认密钥", "KEY_UNAVAILABLE"));
+        };
+        if claude_models(&key).await?.is_empty() {
+            return Err(ApiError::code("当前账号暂未开通 Claude", "CLAUDE_NOT_ENABLED"));
+        }
+        let line = self.claude_line();
+        line.set_keep(true, Some(&key)).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
+        log_claude_line_error("onboarding", line.skip_onboarding());
+        Ok(())
+    }
+
+    /// 当前账号正在用的 Codex / Claude 密钥，和 [`Self::ensure_key`] 选的是同一把，只是没有时不新建。
+    async fn current_token(&self) -> ApiResult<Option<Value>> {
+        let tokens = self.list_tokens().await?;
+        let preferred = self.preferred_key().and_then(|id| {
+            tokens.iter().find(|token| {
+                !is_gemini_token(token) && token_id(token).as_deref() == Some(id.as_str()) && usable_key(token).is_some()
+            })
+        });
+        Ok(preferred.or_else(|| pick_token(&tokens)).cloned())
+    }
+
+    fn claude_line(&self) -> ClaudeLine {
+        ClaudeLine::new(imgenai_claude_line::default_paths(), &self.data_dir)
+    }
+
     /// 打开官网的某个页面（注册、找回密码、财务中心等都在官网完成）。
     fn open_site(&self, params: &Value) -> ApiResult<Value> {
         let hash = params.get("hash").and_then(text_value).unwrap_or_default();
@@ -918,12 +1017,40 @@ impl Account {
 
 /// 保留线路失败不影响登录、启动这些主要操作，只记日志。
 fn log_line_error(step: &str, result: anyhow::Result<()>) {
+    log_error("imgenai.antigravity_line_failed", step, result);
+}
+
+fn log_claude_line_error(step: &str, result: anyhow::Result<()>) {
+    log_error("imgenai.claude_line_failed", step, result);
+}
+
+fn log_error(event: &str, step: &str, result: anyhow::Result<()>) {
     if let Err(error) = result {
         let _ = crate::diagnostic_log::append_diagnostic_log(
-            "imgenai.antigravity_line_failed",
+            event,
             json!({ "step": step, "message": format!("{error:#}") }),
         );
     }
+}
+
+/// 这把密钥能用的 Claude 型号。请求没成功时返回错误，不能当成「没开通」，否则断网一次就会把线路撤掉。
+async fn claude_models(key: &str) -> ApiResult<Vec<String>> {
+    let url = format!("{}/v1/models", imgenai_claude_line::BASE_URL);
+    let request = client_for(&url)?.get(&url).header("Accept", "application/json").bearer_auth(key);
+    let (status, _, bytes) = send(request, MAX_JSON_BYTES).await?;
+    let list: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let Some(list) = list.get("data").and_then(Value::as_array).filter(|_| status == 200) else {
+        return Err(ApiError { status, ..ApiError::code(format!("读取型号列表失败（HTTP {status}）"), "MODELS_UNAVAILABLE") });
+    };
+    Ok(claude_model_ids(list))
+}
+
+fn claude_model_ids(list: &[Value]) -> Vec<String> {
+    list.iter()
+        .filter_map(|model| model.get("id")?.as_str())
+        .filter(|id| id.starts_with("claude-"))
+        .map(str::to_string)
+        .collect()
 }
 
 /// 在系统浏览器里打开：只接受 http(s) 地址。
@@ -1264,6 +1391,13 @@ mod tests {
         assert_eq!(usable_key(&list[0]), None, "打码的密钥用不了");
         assert_eq!(normalize_key("plain"), "sk-plain");
         assert_eq!(normalize_key("sk-x"), "sk-x");
+    }
+
+    #[test]
+    fn only_claude_models_open_the_claude_page() {
+        let list = [json!({ "id": "gpt-6-luna" }), json!({ "id": "claude-opus-5-5" }), json!({ "object": "model" })];
+        assert_eq!(claude_model_ids(&list), ["claude-opus-5-5"]);
+        assert!(claude_model_ids(&list[..1]).is_empty());
     }
 
     #[test]

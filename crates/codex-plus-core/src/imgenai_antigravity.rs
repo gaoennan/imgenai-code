@@ -590,7 +590,7 @@ fn detect_vscode_extension_in(extensions_dir: &Path) -> bool {
     })
 }
 
-fn resolve_in_path(command: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_in_path(command: &str) -> Option<PathBuf> {
     let search_path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&search_path) {
         if dir.as_os_str().is_empty() {
@@ -613,7 +613,7 @@ fn resolve_in_path(command: &str) -> Option<PathBuf> {
     None
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };

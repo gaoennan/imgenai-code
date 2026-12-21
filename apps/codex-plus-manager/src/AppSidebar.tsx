@@ -56,6 +56,7 @@ import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { guideLabel } from "./ImgenaiGuide";
 import { siteMessagesLabel } from "./ImgenaiSiteMessages";
 import type { AntigravitySidebarRun } from "./ImgenaiAntigravity";
+import type { ClaudeSidebarEntry } from "./ImgenaiClaude";
 import { ImgenaiSidebarAccount } from "./ImgenaiAccountScreen";
 import type { ImgenaiAccountSnapshot } from "./ImgenaiAccountStore";
 import { IMGENAI_ACCOUNT_KEY } from "./imgenai-guide-model";
@@ -157,6 +158,7 @@ export function AppSidebar({
   codexRun,
   claudeRun,
   antigravityRun,
+  claudeEntry,
   imgenaiAccount,
   onOpenAccount,
   extensionPages = [],
@@ -181,6 +183,8 @@ export function AppSidebar({
   claudeRun: { running: boolean; busy: boolean; unavailableReason: string | null; onStart: () => void; onStop: () => void };
   /** imgenai：Antigravity 行的状态与快捷启动按钮。 */
   antigravityRun?: AntigravitySidebarRun;
+  /** imgenai：账号开通了 Claude 时才有，没有就不显示 Claude Code 行。 */
+  claudeEntry?: ClaudeSidebarEntry | null;
   /** imgenai：侧栏底部原生账号胶囊状态与跳转。 */
   imgenaiAccount?: ImgenaiAccountSnapshot;
   onOpenAccount?: () => void;
@@ -570,6 +574,22 @@ export function AppSidebar({
               {antigravityRun?.busy ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Play aria-hidden="true" />}
             </button>
           </div>
+          {claudeEntry ? (
+            <div className="cx-side-agent" data-agent-row="claudeConnect">
+              <button
+                aria-current={route === "claudeConnect" ? "page" : undefined}
+                className={`cx-side-item ${route === "claudeConnect" ? "active" : ""}`.trim()}
+                data-nav="claudeConnect"
+                onClick={() => onNavigate("claudeConnect")}
+                title={claudeEntry.hint}
+                type="button"
+              >
+                <AgentGlyph agent="claude" className="cx-side-icon" />
+                <span className="cx-side-label">Claude Code</span>
+                {!gatewayInUse ? null : <i aria-hidden="true" className="side-dot" data-tone={claudeEntry.active ? "ok" : "off"} />}
+              </button>
+            </div>
+          ) : null}
         </div>
 
         {extensionItems.length ? (

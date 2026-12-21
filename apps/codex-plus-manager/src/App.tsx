@@ -30,6 +30,7 @@ import { isRouteAlias, resolveRouteAlias } from "./route-aliases";
 import { CodexLaunchButton, type CodexLaunchState } from "./CodexLaunchButton";
 import { ImgenaiGuideCard, ImgenaiGuidePanel, readGuideRecord, readNoAutoOpen, writeGuideRecord, type GuideActions } from "./ImgenaiGuide";
 import { ImgenaiAntigravityPage, useAntigravitySidebarRun } from "./ImgenaiAntigravity";
+import { ImgenaiClaudePage, useClaudeSidebarEntry } from "./ImgenaiClaude";
 import { ImgenaiCodexPage } from "./ImgenaiCodex";
 import { ImgenaiAccountScreen, imgenaiAccountTitle } from "./ImgenaiAccountScreen";
 import { useImgenaiAccountSummary } from "./ImgenaiAccountStore";
@@ -4041,6 +4042,7 @@ export function App() {
     ? imgenaiAccountScript.package.config.apiKey
     : "";
   const antigravityRun = useAntigravitySidebarRun(showNotice, route, imgenaiAccount.revision);
+  const claudeEntry = useClaudeSidebarEntry(route, imgenaiAccount.revision);
   const onboardingSetup = guideRecord === null ? (
     <ImgenaiGuideCard cardSlot={setupSlot} env={guideEnv} hidden={guidePanel !== null} onOpen={() => setGuidePanel("guide")} onRecord={recordGuide} />
   ) : null;
@@ -4083,6 +4085,7 @@ export function App() {
         codexRun={codexRun}
         claudeRun={claudeRun}
         antigravityRun={antigravityRun}
+        claudeEntry={claudeEntry}
         imgenaiAccount={imgenaiAccount}
         onOpenAccount={() => void navigate("account")}
       />
@@ -4483,6 +4486,12 @@ export function App() {
           ) : null}
           {route === "antigravity" ? (
             <ImgenaiAntigravityPage
+              notify={actions.showMessage}
+              onOpenAccount={() => void navigate("account")}
+            />
+          ) : null}
+          {route === "claudeConnect" ? (
+            <ImgenaiClaudePage
               notify={actions.showMessage}
               onOpenAccount={() => void navigate("account")}
             />

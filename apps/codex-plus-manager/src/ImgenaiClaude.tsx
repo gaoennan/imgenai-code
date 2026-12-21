@@ -1,0 +1,367 @@
+/**
+ * imgenai：侧栏「Claude Code」专属页面。
+ *
+ * 和 `ImgenaiAntigravity.tsx` 一样走内置拓展 `imgenai-account` 的 Rust 后台，不新增 Tauri 命令。
+ * 当前账号的密钥能用 Claude 型号时侧栏才出现这个入口（`available`），没开通的账号看不到。
+ */
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { Copy, Download, ExternalLink, FolderOpen, Loader2, Play, RefreshCw } from "lucide-react";
+import { getLanguage } from "./i18n";
+import { AGENT_ICONS, type Notify } from "./gateway-ui";
+import { IMGENAI_ACCOUNT_KEY } from "./imgenai-guide-model";
+import "./ImgenaiAntigravity.css";
+
+const L = (zh: string, en: string) => (getLanguage() === "en" ? en : zh);
+const TITLE = "Claude Code";
+const FOLDER_KEY = "imgenai-claude-folder";
+const NODE_URL = "https://nodejs.org/zh-cn/download";
+
+export const claudeConnectSubtitle = () =>
+  L(
+    "用 imgenai 账号直接使用 Claude Code，不用注册或登录 Anthropic 账号",
+    "Use Claude Code with your imgenai account, no Anthropic sign-in needed",
+  );
+
+export type ClaudeStatus = {
+  ok?: boolean;
+  loggedIn?: boolean;
+  /** 当前账号的密钥能不能用 Claude 型号。 */
+  available?: boolean;
+  models?: string[];
+  keyName?: string;
+  keyMasked?: string;
+  baseUrl?: string;
+  /** 「一直使用 imgenai 线路」开关。 */
+  keepLine?: boolean;
+  /** Claude Code 的配置文件里现在是不是 imgenai 线路。 */
+  lineActive?: boolean;
+  settingsPath?: string;
+  cliPath?: string | null;
+  installCommand?: string;
+  code?: string;
+  message?: string;
+};
+
+type ActionResult = { ok?: boolean; keepLine?: boolean; lineActive?: boolean; code?: string; message?: string };
+
+function callAccount<T>(method: string, params: Record<string, unknown> = {}) {
+  return invoke<T>("extension_manager_backend_call", { key: IMGENAI_ACCOUNT_KEY, method, params });
+}
+
+function readFolder(): string {
+  try {
+    return localStorage.getItem(FOLDER_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export type ClaudeSidebarEntry = { active: boolean; hint: string };
+
+/** 侧栏 Claude Code 行：账号没开通时返回 null，不显示。只在切到这些页面或账号变了时刷新，不轮询。 */
+export function useClaudeSidebarEntry(route: string, accountRevision = 0): ClaudeSidebarEntry | null {
+  const [status, setStatus] = useState<ClaudeStatus | null>(null);
+
+  useEffect(() => {
+    if (route !== "home" && route !== "account" && route !== "claudeConnect") return;
+    let stale = false;
+    callAccount<ClaudeStatus>("claudeStatus")
+      .then((result) => {
+        // 断网时保留上一次的结果，入口不要一会儿有一会儿没有。
+        if (!stale && result?.ok) setStatus(result);
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [route, accountRevision]);
+
+  if (!status?.available) return null;
+  return {
+    active: status.lineActive === true,
+    hint: status.lineActive ? L("Claude Code（已走 imgenai 线路）", "Claude Code (using imgenai)") : TITLE,
+  };
+}
+
+export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; onOpenAccount: () => void }) {
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<"launch" | "install" | "line" | null>(null);
+  const [status, setStatus] = useState<ClaudeStatus | null>(null);
+  const [errorText, setErrorText] = useState("");
+  const [needNode, setNeedNode] = useState(false);
+  const [folder, setFolder] = useState(readFolder);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await callAccount<ClaudeStatus>("claudeStatus");
+      if (result?.ok) {
+        setStatus(result);
+        setErrorText("");
+      } else {
+        setErrorText(result?.message || L("读取状态失败", "Failed to load status"));
+      }
+    } catch (error) {
+      setErrorText(String((error as Error)?.message || error));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const run = async (kind: "launch" | "install" | "line", method: string, params: Record<string, unknown>, done?: string) => {
+    if (busy) return;
+    setBusy(kind);
+    try {
+      const result = await callAccount<ActionResult>(method, params);
+      setNeedNode(result?.code === "NODE_NOT_INSTALLED");
+      if (result?.ok) {
+        if (typeof result.keepLine === "boolean") {
+          setStatus((current) => (current ? { ...current, keepLine: result.keepLine, lineActive: result.lineActive } : current));
+        }
+        void notify(TITLE, done ?? result.message ?? L("完成", "Done"), "ok");
+      } else {
+        void notify(TITLE, result?.message || L("操作失败", "Failed"), "failed");
+      }
+    } catch (error) {
+      void notify(TITLE, String((error as Error)?.message || error), "failed");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const pickFolder = async () => {
+    try {
+      const picked = await openDialog({ directory: true, multiple: false, title: L("选择项目文件夹", "Choose a project folder") });
+      if (typeof picked !== "string") return;
+      setFolder(picked);
+      localStorage.setItem(FOLDER_KEY, picked);
+    } catch (error) {
+      void notify(TITLE, String((error as Error)?.message || error), "failed");
+    }
+  };
+
+  const copyInstall = async () => {
+    try {
+      await navigator.clipboard.writeText(status?.installCommand ?? "");
+      void notify(TITLE, L("安装命令已复制", "Install command copied"), "ok");
+    } catch (error) {
+      void notify(TITLE, String((error as Error)?.message || error), "failed");
+    }
+  };
+
+  const loggedIn = status?.loggedIn === true;
+  const available = loggedIn && status?.available === true;
+  const installed = Boolean(status?.cliPath);
+  const keepLine = status?.keepLine !== false;
+  const lineActive = status?.lineActive === true;
+  const models = status?.models ?? [];
+
+  const badge = !status
+    ? null
+    : !loggedIn
+      ? { cls: "", text: L("未登录", "Signed out") }
+      : !available
+        ? { cls: "is-warn", text: L("暂未开通", "Not enabled") }
+        : lineActive
+          ? { cls: "is-ok", text: L("已走 imgenai 线路", "Using imgenai") }
+          : { cls: "is-ok", text: L("已开通", "Enabled") };
+
+  const subtitle = errorText
+    ? errorText
+    : !status
+      ? L("正在检查账号与本机 Claude Code…", "Checking account and local Claude Code…")
+      : !loggedIn
+        ? L("请先登录 imgenai 账号。", "Sign in to imgenai first.")
+        : !available
+          ? L("当前账号暂未开通 Claude。", "Claude is not enabled for this account.")
+          : L(
+              `密钥${status.keyName ? `「${status.keyName}」` : ""}（${status.keyMasked}） · ${models.length} 个模型`,
+              `Key ${status.keyName} (${status.keyMasked}) · ${models.length} models`,
+            );
+
+  const icon = (kind: "launch" | "install", Icon: typeof Play) =>
+    busy === kind ? <Loader2 className="spin" size={14} /> : <Icon size={14} />;
+
+  return (
+    <div className="imgenai-agy-page">
+      <div className="imgenai-agy-card">
+        <div className="imgenai-agy-head">
+          <div className="imgenai-agy-identity">
+            <div aria-hidden="true" className="imgenai-agy-logo">
+              <img alt="" height={20} src={AGENT_ICONS.claude} width={20} />
+            </div>
+            <div className="imgenai-agy-row-main">
+              <div className="imgenai-agy-title-row">
+                <strong>{TITLE}</strong>
+                {badge ? <span className={`imgenai-agy-badge ${badge.cls}`}>{badge.text}</span> : null}
+              </div>
+              <div className="imgenai-agy-sub">{subtitle}</div>
+            </div>
+          </div>
+          <div className="imgenai-agy-actions">
+            {status && !loggedIn ? (
+              <button className="imgenai-agy-btn is-primary" onClick={onOpenAccount} type="button">
+                {L("去登录 imgenai 账户", "Sign in to imgenai")}
+              </button>
+            ) : null}
+            {available && installed ? (
+              <button
+                className="imgenai-agy-btn is-primary"
+                disabled={busy !== null}
+                onClick={() => void run("launch", "launchClaude", { cwd: folder })}
+                type="button"
+              >
+                {icon("launch", Play)}
+                <span>{L("用 imgenai 打开 Claude Code", "Open Claude Code")}</span>
+              </button>
+            ) : null}
+            {available && !installed ? (
+              <button
+                className="imgenai-agy-btn is-primary"
+                disabled={busy !== null}
+                onClick={() => void run("install", "installClaude", {})}
+                type="button"
+              >
+                {icon("install", Download)}
+                <span>{L("安装 Claude Code", "Install Claude Code")}</span>
+              </button>
+            ) : null}
+            <button
+              aria-label={L("重新检测", "Refresh")}
+              className="imgenai-agy-icon-btn"
+              disabled={loading || busy !== null}
+              onClick={() => void load()}
+              title={L("重新检测", "Refresh")}
+              type="button"
+            >
+              <RefreshCw size={14} />
+            </button>
+          </div>
+        </div>
+
+        {needNode ? (
+          <div className="imgenai-agy-warn" role="status">
+            {L(
+              "安装 Claude Code 需要 Node.js。请先下载安装 Node.js（选 LTS 版，一路下一步），再回来点「安装 Claude Code」。",
+              "Installing Claude Code needs Node.js. Install the LTS version first, then come back and click Install.",
+            )}{" "}
+            <button className="imgenai-agy-link" onClick={() => void callAccount("openUrl", { url: NODE_URL }).catch(() => {})} type="button">
+              <span>{L("下载 Node.js", "Download Node.js")}</span>
+              <ExternalLink size={13} />
+            </button>
+          </div>
+        ) : null}
+
+        {available ? (
+          <>
+            <div className="imgenai-agy-row">
+              <div className="imgenai-agy-row-main">
+                <div className="imgenai-agy-row-label">{L("一直使用 imgenai 线路", "Always use the imgenai line")}</div>
+                <div className="imgenai-agy-row-detail">
+                  {!keepLine
+                    ? L(
+                        "已关闭：Claude Code 用的是你原来的设置。",
+                        "Off: Claude Code uses your original settings.",
+                      )
+                    : lineActive
+                      ? L(
+                          "已生效：在任何终端输入 claude 都走 imgenai，不开本客户端也能用。关掉就恢复成你原来的设置。",
+                          "Active: claude uses imgenai in any terminal, even when this app is closed. Turn off to restore your original settings.",
+                        )
+                      : L(
+                          "还没写入：点上面的「用 imgenai 打开」，或者点右边的「立即生效」。",
+                          "Not written yet: open Claude Code from here, or click Apply now.",
+                        )}
+                </div>
+              </div>
+              {keepLine && !lineActive ? (
+                <button
+                  className="imgenai-agy-btn"
+                  disabled={busy !== null}
+                  onClick={() => void run("line", "claudeKeepLine", { keep: true }, L("线路已保存，新打开的 Claude Code 就走 imgenai", "Saved. New Claude Code sessions use imgenai"))}
+                  type="button"
+                >
+                  {L("立即生效", "Apply now")}
+                </button>
+              ) : (
+                <label className="imgenai-agy-checkbox">
+                  <input
+                    checked={keepLine}
+                    disabled={busy !== null}
+                    onChange={(event) =>
+                      void run(
+                        "line",
+                        "claudeKeepLine",
+                        { keep: event.target.checked },
+                        event.target.checked
+                          ? L("线路已保存，新打开的 Claude Code 就走 imgenai", "Saved. New Claude Code sessions use imgenai")
+                          : L("已恢复成你原来的设置，重新打开 Claude Code 后生效", "Original settings restored. Reopen Claude Code to apply"),
+                      )
+                    }
+                    type="checkbox"
+                  />
+                  <span>{keepLine ? L("已开启", "On") : L("已关闭", "Off")}</span>
+                </label>
+              )}
+            </div>
+
+            <div className="imgenai-agy-row">
+              <div className="imgenai-agy-row-main">
+                <div className="imgenai-agy-row-label">{L("项目文件夹", "Project folder")}</div>
+                <div className="imgenai-agy-row-detail imgenai-agy-mono">
+                  {folder || L("没有选，会在你的用户目录里打开", "Not set — opens in your home folder")}
+                </div>
+              </div>
+              <button className="imgenai-agy-btn" onClick={() => void pickFolder()} type="button">
+                <FolderOpen size={14} />
+                <span>{L("选择", "Choose")}</span>
+              </button>
+            </div>
+
+            <div className="imgenai-agy-row">
+              <div className="imgenai-agy-row-main">
+                <div className="imgenai-agy-row-label">{L("本机的 Claude Code", "Local Claude Code")}</div>
+                <div className="imgenai-agy-row-detail imgenai-agy-mono">
+                  {status?.cliPath || L("没有找到。点上面的「安装 Claude Code」，或自己在终端运行下面的命令", "Not found. Click Install above, or run the command below")}
+                </div>
+                {!installed ? <div className="imgenai-agy-row-detail imgenai-agy-mono">{status?.installCommand}</div> : null}
+              </div>
+              {installed ? (
+                <span className="imgenai-agy-badge is-ok">{L("已安装", "Installed")}</span>
+              ) : (
+                <button className="imgenai-agy-btn" onClick={() => void copyInstall()} type="button">
+                  <Copy size={14} />
+                  <span>{L("复制命令", "Copy")}</span>
+                </button>
+              )}
+            </div>
+          </>
+        ) : null}
+      </div>
+
+      {available ? (
+        <div className="imgenai-agy-card">
+          <div className="imgenai-agy-head" style={{ paddingBottom: 12 }}>
+            <div>
+              <div className="imgenai-agy-row-label">{L("可用模型", "Available models")}</div>
+              <div className="imgenai-agy-sub">
+                {L("在 Claude Code 里输入 /model 切换，也可以直接输入下面的型号名，例如 /model claude-fable-5-2", "Switch with /model in Claude Code, or type a model name such as /model claude-fable-5-2")}
+              </div>
+            </div>
+          </div>
+          <div className="imgenai-agy-models">
+            {models.map((model) => (
+              <span className="imgenai-agy-model-chip" key={model}>{model}</span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

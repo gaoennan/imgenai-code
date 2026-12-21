@@ -119,7 +119,7 @@ pub fn run_extension_creator_mcp(args: &[std::ffi::OsString]) -> anyhow::Result<
 /// 卸载清理：把走网关的 Agent 恢复成直连（见 [`gateway_commands::restore_for_uninstall`]）。
 pub fn restore_gateway_for_uninstall() {
     gateway_commands::restore_for_uninstall();
-    imgenai::restore_antigravity_for_uninstall();
+    imgenai::restore_lines_for_uninstall();
 }
 
 pub use imgenai::LINE_GUARD_FLAG as IMGENAI_LINE_GUARD_FLAG;

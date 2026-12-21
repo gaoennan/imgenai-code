@@ -145,6 +145,8 @@ pub mod extension_backend;
 pub mod imgenai_account;
 pub mod imgenai_antigravity;
 pub mod imgenai_antigravity_line;
+pub mod imgenai_claude;
+pub mod imgenai_claude_line;
 pub mod imgenai_codex_direct;
 pub mod imgenai_loopback_proxy;
 pub mod imgenai_update_mirror;

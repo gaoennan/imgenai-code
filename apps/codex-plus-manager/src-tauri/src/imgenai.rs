@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use codex_plus_core::bundled_extensions::IMGENAI_ACCOUNT_KEY;
 use codex_plus_core::imgenai_antigravity_line::{AntigravityLine, default_config_path};
+use codex_plus_core::imgenai_claude_line::{self, ClaudeLine};
 use codex_plus_core::imgenai_codex_direct;
 use serde_json::json;
 
@@ -239,12 +240,15 @@ fn port_after_unexpected_exit(input: impl BufRead) -> Option<u16> {
     port
 }
 
-/// 卸载时：把 Antigravity 的配置放回原来的样子（Google 登录），卸载后没有地方能关这个开关了。
-pub fn restore_antigravity_for_uninstall() {
+/// 卸载时：把 Antigravity 和 Claude Code 的配置放回原来的样子，卸载后没有地方能关这些开关了。
+pub fn restore_lines_for_uninstall() {
     let data_dir = codex_plus_core::extension_backend::imgenai_account_data_dir(&crate::commands::default_user_script_manager());
     let line = AntigravityLine::new(default_config_path(), &data_dir);
     if let Err(error) = line.restore() {
         log("imgenai.antigravity_line_failed", json!({ "step": "uninstall", "message": format!("{error:#}") }));
+    }
+    if let Err(error) = ClaudeLine::new(imgenai_claude_line::default_paths(), &data_dir).restore() {
+        log("imgenai.claude_line_failed", json!({ "step": "uninstall", "message": format!("{error:#}") }));
     }
 }
 

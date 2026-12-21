@@ -36,6 +36,7 @@ import { agentTabGroups, agentTarget } from "./page-groups";
 import type { RouteAlias } from "./route-aliases";
 import { normalizeHiddenSidebarAgents, resolveVisibleActiveTool } from "./sidebar-agents";
 import { antigravitySubtitle } from "./ImgenaiAntigravity";
+import { claudeConnectSubtitle } from "./ImgenaiClaude";
 import { imgenaiCodexSubtitle, imgenaiCodexTitle } from "./ImgenaiCodex";
 import { imgenaiAccountSubtitle, imgenaiAccountTitle } from "./ImgenaiAccountScreen";
 import { getLanguage, t } from "@/i18n";
@@ -43,7 +44,7 @@ import { getLanguage, t } from "@/i18n";
 /** 左侧 Agent 切换栏的工具标识。后端 `list_tools` 返回同名字符串。 */
 export type ToolId = string;
 
-export type Route = "home" | "account" | "codexConnect" | "relay" | "claudeProviders" | "claudeDesktopProviders" | "multiLaunch" | "claude" | "claudePatch" | "requestLog" | "sessions" | "context" | "skills" | "prompts" | "weixin" | "enhance" | "dreamSkin" | "userScripts" | "claudeExtensions" | "pluginMarket" | "agentCache" | "agentCollaboration" | "computerUse" | "remoteControl" | "hub" | "gateway" | "antigravity" | "gatewayProviders" | "gatewayRouting" | "gatewayUsage" | "gatewaySettings" | "settings" | "agentSettings" | "extension";
+export type Route = "home" | "account" | "codexConnect" | "relay" | "claudeProviders" | "claudeDesktopProviders" | "multiLaunch" | "claude" | "claudePatch" | "requestLog" | "sessions" | "context" | "skills" | "prompts" | "weixin" | "enhance" | "dreamSkin" | "userScripts" | "claudeExtensions" | "pluginMarket" | "agentCache" | "agentCollaboration" | "computerUse" | "remoteControl" | "hub" | "gateway" | "antigravity" | "claudeConnect" | "gatewayProviders" | "gatewayRouting" | "gatewayUsage" | "gatewaySettings" | "settings" | "agentSettings" | "extension";
 /** 进来的路由可以是旧 id（见 route-aliases.ts），由 `navigate` 换成现在的页面。 */
 export type RouteTarget = Route | RouteAlias;
 export const isKnownRoute = (target: string): target is Route => routes.some((item) => item.id === target);
@@ -105,6 +106,8 @@ export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: 
   { id: "gatewayProviders", get label() { return t("共享供应商"); }, icon: Server },
   { id: "gateway", get label() { return t("服务与接入"); }, icon: Plug },
   { id: "antigravity", get label() { return "Antigravity"; }, icon: Plug },
+  // imgenai Claude Code 专属接入页：账号开通了 Claude 时侧栏才出现。
+  { id: "claudeConnect", get label() { return "Claude Code"; }, icon: Plug },
   { id: "gatewayRouting", get label() { return t("路由"); }, icon: Split },
   { id: "gatewayUsage", get label() { return t("用量"); }, icon: BarChart3 },
   { id: "gatewaySettings", get label() { return t("设置"); }, icon: SlidersHorizontal },
@@ -140,7 +143,7 @@ export const lastAgentRoute = new Map<string, Route>();
  * Computer Use 同时接入 Claude Code / Claude Desktop / DSH 等多个客户端，不属于任何一个 Agent，
  * 所以和「工具与提示词」一样是侧栏第一组里的一项，而不是重复出现在每个 Agent 的页面里。
  */
-export const globalNavigationRoutes: Route[] = ["home", "account", "codexConnect", "extension", "hub", "gatewayProviders", "gateway", "antigravity", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "prompts", "computerUse", "agentCollaboration", "agentCache", "settings"];
+export const globalNavigationRoutes: Route[] = ["home", "account", "codexConnect", "extension", "hub", "gatewayProviders", "gateway", "antigravity", "claudeConnect", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "prompts", "computerUse", "agentCollaboration", "agentCache", "settings"];
 /** 本地服务的几页：⌘K 里的顺序（供应商在各 Agent 页管理，服务设置已并入「服务与接入」）。 */
 // 「用量」并进全局管理：统计（gatewayUsage）与请求日志（requestLog）是同一页的两个页签。
 export const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayRouting"];
@@ -247,6 +250,7 @@ export function routeSubtitle(route: Route) {
     hub: t("任意 Agent 经 Codex++ 接入任意供应商：谁在用、走哪家、是否健康，一屏看全"),
     gateway: t("选择哪些 Agent 经 Codex++ 本地服务接入，以及它们默认用哪个模型"),
     antigravity: antigravitySubtitle(),
+    claudeConnect: claudeConnectSubtitle(),
     gatewayProviders: t("接入本地服务的 Agent 共用的供应商：多 Key 轮换、出错换下一家、协议自动转换"),
     gatewayRouting: t("多家都有的模型怎么分、你建的组怎么走：路由方式、会话固定、出错换谁"),
     gatewayUsage: t("调用统计与每条请求：按 Agent、供应商与模型汇总 token、缓存与费用"),

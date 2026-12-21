@@ -27,3 +27,10 @@ test("价格、额度和渠道倍数都用网站返回的值，扣得更快的�
   assert.doesNotMatch(page, /¥\d|\$\d{2}\b|\d+\s*倍/);
   assert.match(page, /if \(item\.ratio > 1\) setAskChannel\(item\);\s*else void switchChannel\(item\);/);
 });
+
+test("没开通 Claude 也能看到桌面版下载，按系统给对应的安装包", () => {
+  const page = read("ImgenaiClaude.tsx");
+  assert.match(page, /"https:\/\/claudeapp\.agentsmirror\.com\/latest\/"/);
+  for (const file of ["win-x64", "win-arm64", "mac"]) assert.match(page, new RegExp(`file: "${file}"`));
+  assert.match(page, /\) : null\}\s*<div className="imgenai-agy-row">\s*<div className="imgenai-agy-row-main">\s*<div className="imgenai-agy-row-label">\{L\("Claude 桌面版"/);
+});

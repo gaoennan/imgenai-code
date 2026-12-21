@@ -10,6 +10,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { Copy, Download, ExternalLink, FolderOpen, Loader2, Play, RefreshCw } from "lucide-react";
 import { getLanguage } from "./i18n";
 import { AGENT_ICONS, type Notify } from "./gateway-ui";
+import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { IMGENAI_ACCOUNT_KEY } from "./imgenai-guide-model";
 import "./ImgenaiAntigravity.css";
 
@@ -17,6 +18,15 @@ const L = (zh: string, en: string) => (getLanguage() === "en" ? en : zh);
 const TITLE = "Claude Code";
 const FOLDER_KEY = "imgenai-claude-folder";
 const NODE_URL = "https://nodejs.org/zh-cn/download";
+/** Claude 桌面版官方安装包的国内镜像，地址固定指向最新版；网站 Claude 专区用的是同一家。 */
+const DESKTOP_MIRROR = "https://claudeapp.agentsmirror.com/latest/";
+/** 只列当前系统能装的包。 */
+const DESKTOP_PACKAGES = enhancementPlatformFromUserAgent(navigator.userAgent) === "windows"
+  ? [
+      { file: "win-x64", zh: "下载 Windows 版", en: "Download for Windows" },
+      { file: "win-arm64", zh: "ARM64 版", en: "ARM64" },
+    ]
+  : [{ file: "mac", zh: "下载 Mac 版", en: "Download for Mac" }];
 
 export const claudeConnectSubtitle = () =>
   L(
@@ -455,6 +465,28 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
             </div>
           </>
         ) : null}
+
+        <div className="imgenai-agy-row">
+          <div className="imgenai-agy-row-main">
+            <div className="imgenai-agy-row-label">{L("Claude 桌面版", "Claude desktop app")}</div>
+            <div className="imgenai-agy-row-detail">
+              {L("官方安装包，国内镜像直连下载，下载后双击安装。", "Official installer from a mirror. Double-click it to install.")}
+            </div>
+          </div>
+          <div className="imgenai-agy-actions">
+            {DESKTOP_PACKAGES.map((item) => (
+              <button
+                className="imgenai-agy-link"
+                key={item.file}
+                onClick={() => void callAccount("openUrl", { url: DESKTOP_MIRROR + item.file }).catch(() => {})}
+                type="button"
+              >
+                <span>{L(item.zh, item.en)}</span>
+                <ExternalLink size={13} />
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
       {available ? (

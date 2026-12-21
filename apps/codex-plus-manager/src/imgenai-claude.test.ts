@@ -16,7 +16,7 @@ test("网站对账号开放了 Claude 时侧栏才出现 Claude Code 入口，�
 
 test("Claude Code 页面只调用内置账户后台的方法，不接触明文密钥", () => {
   const page = read("ImgenaiClaude.tsx");
-  for (const method of ["claudeStatus", "launchClaude", "installClaude", "claudeKeepLine", "claudeChannel"]) {
+  for (const method of ["claudeStatus", "launchClaude", "installClaude", "claudeKeepLine", "claudeChannel", "openClaudeDesktop", "restoreClaudeDesktop"]) {
     assert.match(page, new RegExp(`"${method}"`));
   }
   assert.doesNotMatch(page, /ANTHROPIC_AUTH_TOKEN|apiKey/);
@@ -32,5 +32,15 @@ test("没开通 Claude 也能看到桌面版下载，按系统给对应的安装
   const page = read("ImgenaiClaude.tsx");
   assert.match(page, /"https:\/\/claudeapp\.agentsmirror\.com\/latest\/"/);
   for (const file of ["win-x64", "win-arm64", "mac"]) assert.match(page, new RegExp(`file: "${file}"`));
-  assert.match(page, /\) : null\}\s*<div className="imgenai-agy-row">\s*<div className="imgenai-agy-row-main">\s*<div className="imgenai-agy-row-label">\{L\("Claude 桌面版"/);
+  assert.match(
+    page,
+    /\) : null\}\s*<div className="imgenai-agy-row">\s*<div className="imgenai-agy-row-main">\s*<div className="imgenai-agy-title-row">\s*<div className="imgenai-agy-row-label">\{L\("Claude 桌面版"/,
+  );
+});
+
+test("桌面版正开着时先问一句，用户点了才重启它", () => {
+  const page = read("ImgenaiClaude.tsx");
+  assert.match(page, /setAskRestart\(result\?\.code === "DESKTOP_RUNNING"\);/);
+  assert.equal(page.match(/restart: true/g)?.length, 1);
+  assert.match(page, /\{askRestart \? \(\s*<div className="imgenai-agy-actions">\s*<button[\s\S]{0,260}restart: true/);
 });

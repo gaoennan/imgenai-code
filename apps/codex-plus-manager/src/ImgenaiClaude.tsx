@@ -64,13 +64,22 @@ export type ClaudeStatus = {
   /** Claude Code 的配置文件里现在是不是 imgenai 线路。 */
   lineActive?: boolean;
   settingsPath?: string;
+  /** Claude 桌面版现在用的是不是 imgenai 线路。 */
+  desktopConnected?: boolean;
   cliPath?: string | null;
   installCommand?: string;
   code?: string;
   message?: string;
 };
 
-type ActionResult = { ok?: boolean; keepLine?: boolean; lineActive?: boolean; code?: string; message?: string };
+type ActionResult = {
+  ok?: boolean;
+  keepLine?: boolean;
+  lineActive?: boolean;
+  desktopConnected?: boolean;
+  code?: string;
+  message?: string;
+};
 
 function callAccount<T>(method: string, params: Record<string, unknown> = {}) {
   return invoke<T>("extension_manager_backend_call", { key: IMGENAI_ACCOUNT_KEY, method, params });
@@ -113,8 +122,9 @@ export function useClaudeSidebarEntry(route: string, accountRevision = 0): Claud
 
 export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; onOpenAccount: () => void }) {
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<"launch" | "install" | "line" | "channel" | null>(null);
+  const [busy, setBusy] = useState<"launch" | "install" | "line" | "channel" | "desktop" | null>(null);
   const [askChannel, setAskChannel] = useState<ClaudeChannel | null>(null);
+  const [askRestart, setAskRestart] = useState(false);
   const [status, setStatus] = useState<ClaudeStatus | null>(null);
   const [errorText, setErrorText] = useState("");
   const [needNode, setNeedNode] = useState(false);
@@ -141,13 +151,19 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
     void load();
   }, [load]);
 
-  const run = async (kind: "launch" | "install" | "line", method: string, params: Record<string, unknown>, done?: string) => {
+  const run = async (kind: "launch" | "install" | "line" | "desktop", method: string, params: Record<string, unknown>, done?: string) => {
     if (busy) return;
     setBusy(kind);
     try {
       const result = await callAccount<ActionResult>(method, params);
       setNeedNode(result?.code === "NODE_NOT_INSTALLED");
+      // 桌面版正开着：换成一句确认，由用户决定要不要现在重启它。
+      setAskRestart(result?.code === "DESKTOP_RUNNING");
+      if (result?.code === "DESKTOP_RUNNING") return;
       if (result?.ok) {
+        if (typeof result.desktopConnected === "boolean") {
+          setStatus((current) => (current ? { ...current, desktopConnected: result.desktopConnected } : current));
+        }
         if (typeof result.keepLine === "boolean") {
           setStatus((current) => (current ? { ...current, keepLine: result.keepLine, lineActive: result.lineActive } : current));
         }
@@ -208,6 +224,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   const installed = Boolean(status?.cliPath);
   const keepLine = status?.keepLine !== false;
   const lineActive = status?.lineActive === true;
+  const desktopConnected = available && status?.desktopConnected === true;
   const models = status?.models ?? [];
   const plan = status?.plan ?? {};
   const channels = plan.channels ?? [];
@@ -468,24 +485,89 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
 
         <div className="imgenai-agy-row">
           <div className="imgenai-agy-row-main">
-            <div className="imgenai-agy-row-label">{L("Claude 桌面版", "Claude desktop app")}</div>
-            <div className="imgenai-agy-row-detail">
-              {L("官方安装包，国内镜像直连下载，下载后双击安装。", "Official installer from a mirror. Double-click it to install.")}
+            <div className="imgenai-agy-title-row">
+              <div className="imgenai-agy-row-label">{L("Claude 桌面版", "Claude desktop app")}</div>
+              {desktopConnected ? <span className="imgenai-agy-badge is-ok">{L("已接入", "Connected")}</span> : null}
             </div>
+            <div className="imgenai-agy-row-detail">
+              {askRestart
+                ? L(
+                    "桌面版正开着，要关掉重开才能接入，没发出去的内容会丢。",
+                    "The desktop app is open. It has to restart to connect, and unsent text will be lost.",
+                  )
+                : !available
+                  ? L("官方安装包，国内镜像直连下载，下载后双击安装。", "Official installer from a mirror. Double-click it to install.")
+                  : desktopConnected
+                    ? L(
+                        "直接打开桌面版就走 imgenai，不用登录 Anthropic 账号。",
+                        "Open the desktop app as usual. It uses imgenai with no Anthropic sign-in.",
+                      )
+                    : L(
+                        "先下载安装，再点「接入并打开」，线路会自动配好，不用登录 Anthropic 账号。",
+                        "Install it first, then click Connect and open. No Anthropic sign-in needed.",
+                      )}
+            </div>
+            {available && !askRestart ? (
+              <div className="imgenai-agy-row-detail">
+                {L(
+                  "第一次对话时桌面版要下载自己的组件，下不动就开一下代理，下完就不用了。",
+                  "The first chat downloads the app's own components. If that stalls, turn on a proxy once.",
+                )}
+              </div>
+            ) : null}
           </div>
-          <div className="imgenai-agy-actions">
-            {DESKTOP_PACKAGES.map((item) => (
+          {askRestart ? (
+            <div className="imgenai-agy-actions">
               <button
-                className="imgenai-agy-link"
-                key={item.file}
-                onClick={() => void callAccount("openUrl", { url: DESKTOP_MIRROR + item.file }).catch(() => {})}
+                className="imgenai-agy-btn is-primary"
+                disabled={busy !== null}
+                onClick={() => void run("desktop", "openClaudeDesktop", { restart: true })}
                 type="button"
               >
-                <span>{L(item.zh, item.en)}</span>
-                <ExternalLink size={13} />
+                {busy === "desktop" ? <Loader2 className="spin" size={14} /> : null}
+                <span>{L("重启并接入", "Restart and connect")}</span>
               </button>
-            ))}
-          </div>
+              <button className="imgenai-agy-btn" disabled={busy !== null} onClick={() => setAskRestart(false)} type="button">
+                {L("取消", "Cancel")}
+              </button>
+            </div>
+          ) : (
+            <div className="imgenai-agy-actions">
+              {desktopConnected ? (
+                <button
+                  className="imgenai-agy-link"
+                  disabled={busy !== null}
+                  onClick={() => void run("desktop", "restoreClaudeDesktop", {})}
+                  type="button"
+                >
+                  {L("恢复原设置", "Restore original settings")}
+                </button>
+              ) : (
+                DESKTOP_PACKAGES.map((item) => (
+                  <button
+                    className="imgenai-agy-link"
+                    key={item.file}
+                    onClick={() => void callAccount("openUrl", { url: DESKTOP_MIRROR + item.file }).catch(() => {})}
+                    type="button"
+                  >
+                    <span>{L(item.zh, item.en)}</span>
+                    <ExternalLink size={13} />
+                  </button>
+                ))
+              )}
+              {available ? (
+                <button
+                  className="imgenai-agy-btn"
+                  disabled={busy !== null}
+                  onClick={() => void run("desktop", "openClaudeDesktop", {})}
+                  type="button"
+                >
+                  {busy === "desktop" ? <Loader2 className="spin" size={14} /> : <Play size={14} />}
+                  <span>{desktopConnected ? L("打开桌面版", "Open desktop app") : L("接入并打开", "Connect and open")}</span>
+                </button>
+              ) : null}
+            </div>
+          )}
         </div>
       </div>
 

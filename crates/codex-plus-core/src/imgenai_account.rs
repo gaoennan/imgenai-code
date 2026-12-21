@@ -20,6 +20,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use crate::imgenai_antigravity_line::{AntigravityLine, default_config_path};
+use crate::imgenai_claude_desktop::{self, ClaudeDesktop};
 use crate::imgenai_claude_line::{self, ClaudeLine};
 
 const DEFAULT_SITE: &str = "https://imgenai.net";
@@ -93,6 +94,8 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "installClaude" => account.install_claude(),
         "claudeKeepLine" => account.claude_keep_line(params).await,
         "claudeChannel" => account.claude_channel(params).await,
+        "openClaudeDesktop" => account.open_claude_desktop(params).await,
+        "restoreClaudeDesktop" => account.restore_claude_desktop(),
         "unreadMessages" => account.unread_messages().await,
         "messages" => account.messages().await,
         "readMessage" => account.read_message(params).await,
@@ -392,9 +395,10 @@ impl Account {
         }
         sessions.active = sessions.accounts.first().and_then(entry_id);
         self.write_sessions(&sessions)?;
-        // 退出登录后 Antigravity 和 Claude Code 也不再用这个账号的密钥；还有别的账号时，下次刷新状态会换成它的。
+        // 退出登录后 Antigravity 和 Claude 也不再用这个账号的密钥；还有别的账号时，下次刷新状态会换成它的。
         log_line_error("logout", self.antigravity_line().restore());
         log_claude_line_error("logout", self.claude_line().restore());
+        log_claude_line_error("logout", self.claude_desktop().restore());
         Ok(json!({ "loggedIn": sessions.active.is_some(), "user": sessions.user(), "accounts": sessions.summary() }))
     }
 
@@ -738,6 +742,8 @@ impl Account {
         let key = token.as_ref().and_then(usable_key);
         let line = self.claude_line();
         log_claude_line_error("refresh", line.refresh(key.as_deref()));
+        let desktop = self.claude_desktop();
+        log_claude_line_error("refresh", desktop.refresh(key.as_deref().map(|key| (key, plan.models.as_slice()))));
         let cli = crate::imgenai_claude::detect_cli();
         let mut status = json!({
             "loggedIn": true,
@@ -750,6 +756,7 @@ impl Account {
             "keepLine": line.keep(),
             "lineActive": line.active(),
             "settingsPath": line.settings_path().display().to_string(),
+            "desktopConnected": desktop.connected(),
             "cliPath": cli.map(|path| path.display().to_string()),
             "installCommand": crate::imgenai_claude::install_command(),
         });
@@ -819,13 +826,37 @@ impl Account {
         Ok(json!({ "keepLine": line.keep(), "lineActive": line.active() }))
     }
 
-    async fn save_claude_line(&self) -> ApiResult<()> {
-        if !self.claude_plan().await?.active {
+    /// 给桌面版配好线路再打开。桌面版只在启动时读配置，正开着又要改配置时先让页面问一句（`restart`）。
+    async fn open_claude_desktop(&self, params: &Value) -> ApiResult<Value> {
+        let restart = params.get("restart").and_then(Value::as_bool) == Some(true);
+        let (key, models) = self.claude_access().await?;
+        let desktop = self.claude_desktop();
+        // 查安装位置、等旧进程退出都可能要好几秒。
+        tokio::task::spawn_blocking(move || connect_and_open_desktop(&desktop, &key, &models, restart))
+            .await
+            .map_err(|error| ApiError::code(format!("打开桌面版失败：{error}"), "LAUNCH_FAILED"))?
+    }
+
+    fn restore_claude_desktop(&self) -> ApiResult<Value> {
+        let desktop = self.claude_desktop();
+        desktop.disconnect().map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
+        Ok(json!({ "message": "已恢复桌面版原来的设置，重新打开后生效", "desktopConnected": desktop.connected() }))
+    }
+
+    /// 开通着的账号的 Claude 密钥（没有就建一把）和当前渠道能用的型号。
+    async fn claude_access(&self) -> ApiResult<(String, Vec<String>)> {
+        let plan = self.claude_plan().await?;
+        if !plan.active {
             return Err(ApiError::code("当前账号还没有开通 Claude 专享档，或者已经到期", "CLAUDE_NOT_ENABLED"));
         }
         let Some(key) = self.claude_token(true).await?.as_ref().and_then(usable_key) else {
             return Err(ApiError::code("没有拿到 Claude 密钥，请到官网「中转 API」页面查看", "KEY_UNAVAILABLE"));
         };
+        Ok((key, plan.models))
+    }
+
+    async fn save_claude_line(&self) -> ApiResult<()> {
+        let (key, _) = self.claude_access().await?;
         let line = self.claude_line();
         line.set_keep(true, Some(&key)).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
         log_claude_line_error("onboarding", line.skip_onboarding());
@@ -834,6 +865,10 @@ impl Account {
 
     fn claude_line(&self) -> ClaudeLine {
         ClaudeLine::new(imgenai_claude_line::default_paths(), &self.data_dir)
+    }
+
+    fn claude_desktop(&self) -> ClaudeDesktop {
+        ClaudeDesktop::new(imgenai_claude_desktop::default_libraries(), &self.data_dir)
     }
 
     /// 打开官网的某个页面（注册、找回密码、财务中心等都在官网完成）。
@@ -1035,6 +1070,25 @@ impl Account {
             .await?;
         Ok(json!({ "bound": res.get("bound").is_some_and(truthy) }))
     }
+}
+
+fn connect_and_open_desktop(desktop: &ClaudeDesktop, key: &str, models: &[String], restart: bool) -> ApiResult<Value> {
+    let failed = |error: anyhow::Error| ApiError::code(format!("{error:#}"), "LAUNCH_FAILED");
+    let Some(app) = imgenai_claude_desktop::find_app().map_err(failed)? else {
+        return Err(ApiError::code("本机还没有安装 Claude 桌面版，请先下载安装", "DESKTOP_NOT_INSTALLED"));
+    };
+    if !desktop.up_to_date(key, models) {
+        if imgenai_claude_desktop::running(&app) {
+            if !restart {
+                return Err(ApiError::code("桌面版正开着，要重启它才能接入", "DESKTOP_RUNNING"));
+            }
+            imgenai_claude_desktop::quit(&app).map_err(failed)?;
+        }
+        desktop.connect(key, models).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
+    }
+    imgenai_claude_desktop::open(&app)
+        .map_err(|error| ApiError::code(format!("线路已经配好，但没能打开桌面版，请手动打开：{error:#}"), "LAUNCH_FAILED"))?;
+    Ok(json!({ "message": "已打开 Claude 桌面版（走 imgenai 线路）", "desktopConnected": true }))
 }
 
 /// 保留线路失败不影响登录、启动这些主要操作，只记日志。

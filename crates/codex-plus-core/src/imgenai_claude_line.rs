@@ -240,7 +240,7 @@ impl ClaudeLine {
     }
 }
 
-fn read_json(path: &Path) -> anyhow::Result<Map<String, Value>> {
+pub(crate) fn read_json(path: &Path) -> anyhow::Result<Map<String, Value>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
@@ -253,7 +253,7 @@ fn read_json(path: &Path) -> anyhow::Result<Map<String, Value>> {
     serde_json::from_str(text).with_context(|| format!("{} 不是有效的 JSON，没有改动", path.display()))
 }
 
-fn write_json(path: &Path, config: &Map<String, Value>) -> anyhow::Result<()> {
+pub(crate) fn write_json(path: &Path, config: &Map<String, Value>) -> anyhow::Result<()> {
     let existed = path.exists();
     crate::settings::atomic_write(path, serde_json::to_string_pretty(config)?.as_bytes())?;
     if !existed {
@@ -288,7 +288,7 @@ fn is_other_line(config: &Map<String, Value>) -> bool {
 }
 
 /// 文件里有密钥：只让当前用户读写（Windows 用户目录本来就只有本人能读）。
-fn private_file(path: &Path) {
+pub(crate) fn private_file(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

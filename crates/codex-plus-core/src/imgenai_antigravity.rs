@@ -203,6 +203,11 @@ pub fn launch_desktop(api_key: &str, data_dir: &Path, isolated: bool, line_saved
     }
 
     let mut command = Command::new(&executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::windows_create_no_window());
+    }
     for (name, value) in launch_env(api_key, line_saved) {
         command.env(name, value);
     }
@@ -229,11 +234,6 @@ pub fn launch_desktop(api_key: &str, data_dir: &Path, isolated: bool, line_saved
     // 自成进程组：macOS 上客户端由开机启动项拉起时，客户端一退出 launchd 会结束同组的进程。
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::windows_create_no_window());
-    }
     let child = command
         .spawn()
         .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("启动 Antigravity 失败：{error}")))?;
@@ -275,6 +275,11 @@ pub fn launch_vscode(api_key: &str, data_dir: &Path, isolated: bool, line_saved:
     }
 
     let mut command = Command::new(&executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::windows_create_no_window());
+    }
     for (name, value) in launch_env(api_key, line_saved) {
         command.env(name, value);
     }
@@ -292,11 +297,6 @@ pub fn launch_vscode(api_key: &str, data_dir: &Path, isolated: bool, line_saved:
     // 自成进程组：macOS 上客户端由开机启动项拉起时，客户端一退出 launchd 会结束同组的进程。
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::windows_create_no_window());
-    }
     let child = command
         .spawn()
         .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("启动 VS Code 失败：{error}")))?;

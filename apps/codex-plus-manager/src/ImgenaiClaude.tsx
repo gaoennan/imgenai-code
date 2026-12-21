@@ -275,8 +275,8 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                           "Active: claude uses imgenai in any terminal, even when this app is closed. Turn off to restore your original settings.",
                         )
                       : L(
-                          "还没写入：点上面的「用 imgenai 打开」，或者点右边的「立即生效」。",
-                          "Not written yet: open Claude Code from here, or click Apply now.",
+                          "还没写入：从这里打开一次 Claude Code 就会自动写入，也可以现在点「立即生效」。",
+                          "Not written yet: it is saved the first time you open Claude Code from here, or click Apply now.",
                         )}
                 </div>
               </div>

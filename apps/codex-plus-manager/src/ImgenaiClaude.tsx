@@ -2,7 +2,7 @@
  * imgenai：侧栏「Claude Code」专属页面。
  *
  * 和 `ImgenaiAntigravity.tsx` 一样走内置拓展 `imgenai-account` 的 Rust 后台，不新增 Tauri 命令。
- * 当前账号的密钥能用 Claude 型号时侧栏才出现这个入口（`available`），没开通的账号看不到。
+ * 网站对当前账号开放了 Claude 专享档（`visible`）时侧栏才出现这个入口；价格、额度、渠道都以网站返回的为准。
  */
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -24,11 +24,27 @@ export const claudeConnectSubtitle = () =>
     "Use Claude Code with your imgenai account, no Anthropic sign-in needed",
   );
 
+type ClaudeChannel = { key: string; label: string; ratio: number };
+
+type ClaudePlan = {
+  canBuy?: boolean;
+  price?: number | null;
+  days?: number | null;
+  capUsd?: number | null;
+  remainingUsd?: number | null;
+  expireAt?: string | null;
+  channel?: string;
+  channels?: ClaudeChannel[] | null;
+};
+
 export type ClaudeStatus = {
   ok?: boolean;
   loggedIn?: boolean;
-  /** 当前账号的密钥能不能用 Claude 型号。 */
+  /** 网站对这个账号开放了 Claude 专享档。 */
+  visible?: boolean;
+  /** 已开通且没到期。 */
   available?: boolean;
+  plan?: ClaudePlan;
   models?: string[];
   keyName?: string;
   keyMasked?: string;
@@ -78,7 +94,7 @@ export function useClaudeSidebarEntry(route: string, accountRevision = 0): Claud
     };
   }, [route, accountRevision]);
 
-  if (!status?.available) return null;
+  if (!status?.visible) return null;
   return {
     active: status.lineActive === true,
     hint: status.lineActive ? L("Claude Code（已走 imgenai 线路）", "Claude Code (using imgenai)") : TITLE,
@@ -87,7 +103,8 @@ export function useClaudeSidebarEntry(route: string, accountRevision = 0): Claud
 
 export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; onOpenAccount: () => void }) {
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<"launch" | "install" | "line" | null>(null);
+  const [busy, setBusy] = useState<"launch" | "install" | "line" | "channel" | null>(null);
+  const [askChannel, setAskChannel] = useState<ClaudeChannel | null>(null);
   const [status, setStatus] = useState<ClaudeStatus | null>(null);
   const [errorText, setErrorText] = useState("");
   const [needNode, setNeedNode] = useState(false);
@@ -135,6 +152,27 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
     }
   };
 
+  const switchChannel = async (target: ClaudeChannel) => {
+    if (busy) return;
+    setBusy("channel");
+    try {
+      const result = await callAccount<ClaudeStatus>("claudeChannel", { channel: target.key });
+      if (result?.ok) {
+        setStatus(result);
+        setAskChannel(null);
+        void notify(TITLE, L(`已切到${target.label}，新请求立即生效`, `Switched to ${target.label}`), "ok");
+      } else {
+        void notify(TITLE, result?.message || L("切换失败", "Failed to switch"), "failed");
+      }
+    } catch (error) {
+      void notify(TITLE, String((error as Error)?.message || error), "failed");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const openPlanPage = () => void callAccount("openSite", { hash: "claude" }).catch(() => {});
+
   const pickFolder = async () => {
     try {
       const picked = await openDialog({ directory: true, multiple: false, title: L("选择项目文件夹", "Choose a project folder") });
@@ -161,6 +199,10 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   const keepLine = status?.keepLine !== false;
   const lineActive = status?.lineActive === true;
   const models = status?.models ?? [];
+  const plan = status?.plan ?? {};
+  const channels = plan.channels ?? [];
+  const expireText = plan.expireAt ? new Date(plan.expireAt).toLocaleDateString("zh-CN") : "";
+  const usd = (value?: number | null) => `$${Number(value ?? 0).toFixed(2)}`;
 
   const badge = !status
     ? null
@@ -179,11 +221,13 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
       : !loggedIn
         ? L("请先登录 imgenai 账号。", "Sign in to imgenai first.")
         : !available
-          ? L("当前账号暂未开通 Claude。", "Claude is not enabled for this account.")
-          : L(
-              `密钥${status.keyName ? `「${status.keyName}」` : ""}（${status.keyMasked}） · ${models.length} 个模型`,
-              `Key ${status.keyName} (${status.keyMasked}) · ${models.length} models`,
-            );
+          ? plan.canBuy
+            ? L(
+                `Claude 专享档 ¥${plan.price} / ${plan.days} 天，每天 $${plan.capUsd} 独立额度，可以和现有档位同时用。`,
+                `Claude plan: ¥${plan.price} / ${plan.days} days, $${plan.capUsd} per day, separate from your other plan.`,
+              )
+            : L("当前账号暂未开通 Claude。", "Claude is not enabled for this account.")
+          : L(`Claude 专享档，有效期至 ${expireText}`, `Claude plan, valid until ${expireText}`);
 
   const icon = (kind: "launch" | "install", Icon: typeof Play) =>
     busy === kind ? <Loader2 className="spin" size={14} /> : <Icon size={14} />;
@@ -208,6 +252,12 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
             {status && !loggedIn ? (
               <button className="imgenai-agy-btn is-primary" onClick={onOpenAccount} type="button">
                 {L("去登录 imgenai 账户", "Sign in to imgenai")}
+              </button>
+            ) : null}
+            {status && loggedIn && plan.canBuy ? (
+              <button className={available ? "imgenai-agy-btn" : "imgenai-agy-btn is-primary"} onClick={openPlanPage} type="button">
+                <span>{available ? L("续费", "Renew") : L("去官网开通", "Subscribe on the website")}</span>
+                <ExternalLink size={13} />
               </button>
             ) : null}
             {available && installed ? (
@@ -260,6 +310,71 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
 
         {available ? (
           <>
+            <div className="imgenai-agy-row">
+              <div className="imgenai-agy-row-main">
+                <div className="imgenai-agy-row-label">{L("今日 Claude 额度", "Claude quota today")}</div>
+                <div className="imgenai-agy-row-detail">
+                  {L("和 GPT、Gemini 分开算，北京时间 0 点恢复", "Separate from GPT and Gemini, resets at 00:00 Beijing time")}
+                </div>
+              </div>
+              <div className="imgenai-claude-quota">
+                {usd(plan.remainingUsd)}
+                <span> / ${plan.capUsd ?? 0}</span>
+              </div>
+            </div>
+
+            {channels.length > 1 ? (
+              <div className="imgenai-agy-row">
+                <div className="imgenai-agy-row-main">
+                  <div className="imgenai-agy-row-label">{L("渠道", "Channel")}</div>
+                  <div className="imgenai-agy-row-detail">
+                    {askChannel
+                      ? L(
+                          `切到${askChannel.label}后，每次请求按 ${askChannel.ratio} 倍扣额度。`,
+                          `${askChannel.label} uses quota at ${askChannel.ratio}×.`,
+                        )
+                      : plan.channel === "pure"
+                        ? L("不附加任何提示词，全部型号可用，额度扣得更快。", "No added prompt, all models, uses quota faster.")
+                        : L(
+                            "额度耐用，适合日常；由第三方平台转接，自带平台的提示词。",
+                            "Quota lasts longer; relayed by a third-party platform with its own prompt.",
+                          )}
+                  </div>
+                </div>
+                {askChannel ? (
+                  <div className="imgenai-agy-actions">
+                    <button className="imgenai-agy-btn is-primary" disabled={busy !== null} onClick={() => void switchChannel(askChannel)} type="button">
+                      {busy === "channel" ? <Loader2 className="spin" size={14} /> : null}
+                      <span>{L("确认切换", "Switch")}</span>
+                    </button>
+                    <button className="imgenai-agy-btn" disabled={busy !== null} onClick={() => setAskChannel(null)} type="button">
+                      {L("取消", "Cancel")}
+                    </button>
+                  </div>
+                ) : (
+                  <div aria-label={L("渠道", "Channel")} className="imgenai-claude-channels" role="group">
+                    {channels.map((item) => (
+                      <button
+                        aria-pressed={item.key === plan.channel}
+                        disabled={busy !== null}
+                        key={item.key}
+                        onClick={() => {
+                          if (item.key === plan.channel) return;
+                          // 扣得更快的渠道先说明再切，切回来不用问。
+                          if (item.ratio > 1) setAskChannel(item);
+                          else void switchChannel(item);
+                        }}
+                        type="button"
+                      >
+                        {item.label}
+                        <span>{item.ratio}×</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : null}
+
             <div className="imgenai-agy-row">
               <div className="imgenai-agy-row-main">
                 <div className="imgenai-agy-row-label">{L("一直使用 imgenai 线路", "Always use the imgenai line")}</div>
@@ -351,7 +466,10 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
             <div>
               <div className="imgenai-agy-row-label">{L("可用模型", "Available models")}</div>
               <div className="imgenai-agy-sub">
-                {L("在 Claude Code 里输入 /model 切换，也可以直接输入下面的型号名，例如 /model claude-fable-5-2", "Switch with /model in Claude Code, or type a model name such as /model claude-fable-5-2")}
+                {L(
+                  `在 Claude Code 里输入 /model 切换，也可以直接输入下面的型号名，例如 /model ${models[0] ?? "claude-opus-5-5"}`,
+                  `Switch with /model in Claude Code, or type a model name such as /model ${models[0] ?? "claude-opus-5-5"}`,
+                )}
               </div>
             </div>
           </div>

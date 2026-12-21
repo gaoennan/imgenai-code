@@ -92,6 +92,7 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "launchClaude" => account.launch_claude(params).await,
         "installClaude" => account.install_claude(),
         "claudeKeepLine" => account.claude_keep_line(params).await,
+        "claudeChannel" => account.claude_channel(params).await,
         "unreadMessages" => account.unread_messages().await,
         "messages" => account.messages().await,
         "readMessage" => account.read_message(params).await,
@@ -441,7 +442,11 @@ impl Account {
     }
 
     async fn list_tokens(&self) -> ApiResult<Vec<Value>> {
-        let data = unwrap(self.api(reqwest::Method::GET, "/api/relay/tokens", None, true).await?);
+        self.tokens_at("/api/relay/tokens").await
+    }
+
+    async fn tokens_at(&self, path: &str) -> ApiResult<Vec<Value>> {
+        let data = unwrap(self.api(reqwest::Method::GET, path, None, true).await?);
         Ok(match data {
             Value::Array(list) => list,
             Value::Object(mut map) => match map.remove("items") {
@@ -721,25 +726,24 @@ impl Account {
         AntigravityLine::new(default_config_path(), &self.data_dir)
     }
 
-    /// 当前账号能不能用 Claude、线路和本机 Claude Code 的情况（只返回打码密钥）。
-    /// 能不能用看密钥的型号列表里有没有 claude-*；没有的账号页面不显示这个入口。
+    /// Claude 专享档的情况、线路和本机 Claude Code 的情况（只返回打码密钥）。
+    /// 网站没对这个账号开放、也没开通过的，`visible` 为 false，页面不显示这个入口。
     async fn claude_status(&self) -> ApiResult<Value> {
         if self.read_sessions().active_entry().is_none() {
             return Ok(json!({ "loggedIn": false }));
         }
-        let token = self.current_token().await?;
+        let plan = self.claude_plan().await?;
+        // 只看不建：密钥等真正写线路时再建。
+        let token = if plan.active { self.claude_token(false).await? } else { None };
         let key = token.as_ref().and_then(usable_key);
-        let models = match key.as_deref() {
-            Some(key) => claude_models(key).await?,
-            None => Vec::new(),
-        };
         let line = self.claude_line();
-        log_claude_line_error("refresh", line.refresh(key.as_deref().filter(|_| !models.is_empty())));
+        log_claude_line_error("refresh", line.refresh(key.as_deref()));
         let cli = crate::imgenai_claude::detect_cli();
-        Ok(json!({
+        let mut status = json!({
             "loggedIn": true,
-            "available": !models.is_empty(),
-            "models": models,
+            "visible": plan.visible,
+            "available": plan.active,
+            "models": plan.models,
             "keyName": token.as_ref().and_then(|token| token.get("name").and_then(text_value)).unwrap_or_default(),
             "keyMasked": key.as_deref().map(mask_key).unwrap_or_default(),
             "baseUrl": imgenai_claude_line::BASE_URL,
@@ -748,7 +752,37 @@ impl Account {
             "settingsPath": line.settings_path().display().to_string(),
             "cliPath": cli.map(|path| path.display().to_string()),
             "installCommand": crate::imgenai_claude::install_command(),
-        }))
+        });
+        status["plan"] = plan.raw;
+        Ok(status)
+    }
+
+    async fn claude_plan(&self) -> ApiResult<ClaudePlan> {
+        Ok(ClaudePlan::from_subscription(&unwrap(
+            self.api(reqwest::Method::GET, "/api/relay/subscription", None, true).await?,
+        )))
+    }
+
+    /// Claude 专用密钥。额度和 GPT 分开算，不能拿 Codex 那把代替；`create` 时没有就在网站上建一把。
+    async fn claude_token(&self, create: bool) -> ApiResult<Option<Value>> {
+        const LIST: &str = "/api/relay/tokens?include_claude=1";
+        let token = pick_claude_token(&self.tokens_at(LIST).await?).cloned();
+        if token.is_some() || !create {
+            return Ok(token);
+        }
+        let body = json!({ "name": KEY_NAME, "group": "claude" });
+        self.api(reqwest::Method::POST, "/api/relay/tokens", Some(body), true).await?;
+        Ok(pick_claude_token(&self.tokens_at(LIST).await?).cloned())
+    }
+
+    /// 切换 Claude 渠道。只改网站上的账号设置，本机密钥和配置都不用动，新请求立即生效。
+    async fn claude_channel(&self, params: &Value) -> ApiResult<Value> {
+        let channel = params.get("channel").and_then(Value::as_str).unwrap_or_default();
+        if !matches!(channel, "stable" | "pure") {
+            return Err(ApiError::code("渠道无效", "INVALID_INPUT"));
+        }
+        self.api(reqwest::Method::POST, "/api/relay/claude-channel", Some(json!({ "channel": channel })), true).await?;
+        self.claude_status().await
     }
 
     /// 写好线路，再在新终端里打开 Claude Code。`cwd` 是用户选的项目目录，为空时在用户目录打开。
@@ -786,28 +820,16 @@ impl Account {
     }
 
     async fn save_claude_line(&self) -> ApiResult<()> {
-        let key = self.current_token().await?.as_ref().and_then(usable_key);
-        let Some(key) = key else {
-            return Err(ApiError::code("没有拿到中转密钥，请先到「imgenai 账户」页面确认密钥", "KEY_UNAVAILABLE"));
-        };
-        if claude_models(&key).await?.is_empty() {
-            return Err(ApiError::code("当前账号暂未开通 Claude", "CLAUDE_NOT_ENABLED"));
+        if !self.claude_plan().await?.active {
+            return Err(ApiError::code("当前账号还没有开通 Claude 专享档，或者已经到期", "CLAUDE_NOT_ENABLED"));
         }
+        let Some(key) = self.claude_token(true).await?.as_ref().and_then(usable_key) else {
+            return Err(ApiError::code("没有拿到 Claude 密钥，请到官网「中转 API」页面查看", "KEY_UNAVAILABLE"));
+        };
         let line = self.claude_line();
         line.set_keep(true, Some(&key)).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
         log_claude_line_error("onboarding", line.skip_onboarding());
         Ok(())
-    }
-
-    /// 当前账号正在用的 Codex / Claude 密钥，和 [`Self::ensure_key`] 选的是同一把，只是没有时不新建。
-    async fn current_token(&self) -> ApiResult<Option<Value>> {
-        let tokens = self.list_tokens().await?;
-        let preferred = self.preferred_key().and_then(|id| {
-            tokens.iter().find(|token| {
-                !is_gemini_token(token) && token_id(token).as_deref() == Some(id.as_str()) && usable_key(token).is_some()
-            })
-        });
-        Ok(preferred.or_else(|| pick_token(&tokens)).cloned())
     }
 
     fn claude_line(&self) -> ClaudeLine {
@@ -1033,24 +1055,42 @@ fn log_error(event: &str, step: &str, result: anyhow::Result<()>) {
     }
 }
 
-/// 这把密钥能用的 Claude 型号。请求没成功时返回错误，不能当成「没开通」，否则断网一次就会把线路撤掉。
-async fn claude_models(key: &str) -> ApiResult<Vec<String>> {
-    let url = format!("{}/v1/models", imgenai_claude_line::BASE_URL);
-    let request = client_for(&url)?.get(&url).header("Accept", "application/json").bearer_auth(key);
-    let (status, _, bytes) = send(request, MAX_JSON_BYTES).await?;
-    let list: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-    let Some(list) = list.get("data").and_then(Value::as_array).filter(|_| status == 200) else {
-        return Err(ApiError { status, ..ApiError::code(format!("读取型号列表失败（HTTP {status}）"), "MODELS_UNAVAILABLE") });
-    };
-    Ok(claude_model_ids(list))
+/// 网站返回的 Claude 专享档情况。
+#[derive(Debug, Default)]
+struct ClaudePlan {
+    visible: bool,
+    active: bool,
+    /// 当前渠道能用的型号。
+    models: Vec<String>,
+    /// 交给页面显示的价格、额度、到期日和渠道，数字都以网站为准。
+    raw: Value,
 }
 
-fn claude_model_ids(list: &[Value]) -> Vec<String> {
-    list.iter()
-        .filter_map(|model| model.get("id")?.as_str())
-        .filter(|id| id.starts_with("claude-"))
-        .map(str::to_string)
-        .collect()
+impl ClaudePlan {
+    fn from_subscription(sub: &Value) -> Self {
+        let flag = |name: &str| sub.get(name).and_then(Value::as_bool) == Some(true);
+        let field = |name: &str| sub.get(name).cloned().unwrap_or_default();
+        let channel = sub.get("claude_channel").and_then(Value::as_str).unwrap_or("stable");
+        let models = sub.get("claude_models").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let in_channel = |model: &&Value| {
+            model.get("channels").and_then(Value::as_array).is_none_or(|list| list.iter().any(|name| name == channel))
+        };
+        Self {
+            visible: flag("claude_visible") || flag("claude_active"),
+            active: flag("claude_active"),
+            models: models.iter().filter(in_channel).filter_map(|model| Some(model.get("id")?.as_str()?.to_string())).collect(),
+            raw: json!({
+                "canBuy": flag("claude_can_buy"),
+                "price": sub.pointer("/claude_plan/price"),
+                "days": sub.pointer("/claude_plan/days"),
+                "capUsd": sub.pointer("/claude_plan/cap_usd"),
+                "remainingUsd": field("claude_daily_remaining_usd"),
+                "expireAt": field("claude_expire_at"),
+                "channel": channel,
+                "channels": field("claude_channels"),
+            }),
+        }
+    }
 }
 
 /// 在系统浏览器里打开：只接受 http(s) 地址。
@@ -1209,6 +1249,17 @@ fn pick_token(list: &[Value]) -> Option<&Value> {
 /// 列表里可用的 Gemini 分组密钥：优先未禁用（status != 2），且拿得到完整内容。
 fn pick_gemini_token(list: &[Value]) -> Option<&Value> {
     let eligible = |token: &&Value| is_gemini_token(token) && usable_key(token).is_some();
+    list.iter()
+        .find(|token| eligible(token) && token.get("status").and_then(Value::as_i64) != Some(2))
+        .or_else(|| list.iter().find(eligible))
+}
+
+/// Claude 专享档的专用密钥：优先未禁用的（status != 2）。
+fn pick_claude_token(list: &[Value]) -> Option<&Value> {
+    let eligible = |token: &&Value| {
+        token.get("group").and_then(Value::as_str).is_some_and(|group| group.trim().eq_ignore_ascii_case("claude"))
+            && usable_key(token).is_some()
+    };
     list.iter()
         .find(|token| eligible(token) && token.get("status").and_then(Value::as_i64) != Some(2))
         .or_else(|| list.iter().find(eligible))
@@ -1394,10 +1445,44 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_models_open_the_claude_page() {
-        let list = [json!({ "id": "gpt-6-luna" }), json!({ "id": "claude-opus-5-5" }), json!({ "object": "model" })];
-        assert_eq!(claude_model_ids(&list), ["claude-opus-5-5"]);
-        assert!(claude_model_ids(&list[..1]).is_empty());
+    fn claude_page_follows_the_plan_on_the_site() {
+        // 没开放也没开通的账号，网站什么 Claude 字段都不返回。
+        let none = ClaudePlan::from_subscription(&json!({ "active": true, "tier": "pro" }));
+        assert!(!none.visible && !none.active && none.models.is_empty());
+        assert!(!ClaudePlan::from_subscription(&Value::Null).visible);
+
+        let mut sub = json!({
+            "claude_visible": true, "claude_can_buy": true, "claude_active": false,
+            "claude_plan": { "price": 128, "days": 30, "cap_usd": 50 },
+            "claude_channel": "stable",
+            "claude_models": [
+                { "id": "claude-opus-5-5", "channels": ["stable", "pure"] },
+                { "id": "claude-fable-5-2", "channels": ["pure"] },
+            ],
+        });
+        let offered = ClaudePlan::from_subscription(&sub);
+        assert!(offered.visible && !offered.active);
+        assert_eq!(offered.raw["price"], 128);
+        assert_eq!(offered.models, ["claude-opus-5-5"]);
+
+        // 切到纯血渠道后多出来的型号要跟着显示；到了不再开放的那天，已开通的人仍然看得到。
+        sub["claude_channel"] = json!("pure");
+        sub["claude_active"] = json!(true);
+        sub["claude_visible"] = json!(false);
+        let pure = ClaudePlan::from_subscription(&sub);
+        assert!(pure.visible && pure.active);
+        assert_eq!(pure.models, ["claude-opus-5-5", "claude-fable-5-2"]);
+    }
+
+    #[test]
+    fn claude_uses_its_own_key_and_never_the_codex_one() {
+        let codex = json!({ "id": 1, "name": KEY_NAME, "group": "", "key": "codexkey", "status": 1 });
+        let disabled = json!({ "id": 2, "name": "a", "group": "claude", "key": "oldkey", "status": 2 });
+        let masked = json!({ "id": 3, "name": "b", "group": "claude", "key": "abc****def", "status": 1 });
+        let good = json!({ "id": 4, "name": "c", "group": "claude", "key": "goodkey", "status": 1 });
+        assert!(pick_claude_token(&[codex.clone(), masked.clone()]).is_none());
+        assert_eq!(pick_claude_token(&[codex.clone(), disabled.clone(), good.clone()]).unwrap()["id"], 4);
+        assert_eq!(pick_claude_token(&[codex, disabled]).unwrap()["id"], 2);
     }
 
     #[test]

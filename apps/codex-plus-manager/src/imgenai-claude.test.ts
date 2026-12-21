@@ -5,19 +5,25 @@ import test from "node:test";
 
 const read = (relative: string) => fs.readFileSync(path.join(import.meta.dirname, relative), "utf8");
 
-test("账号开通了 Claude 时侧栏才出现 Claude Code 入口，并挂载专属页面", () => {
+test("网站对账号开放了 Claude 时侧栏才出现 Claude Code 入口，并挂载专属页面", () => {
   const sidebar = read("AppSidebar.tsx");
   const app = read("App.tsx");
   assert.match(sidebar, /\{claudeEntry \? \(\s*<div className="cx-side-agent" data-agent-row="claudeConnect">/);
   assert.match(app, /claudeEntry=\{claudeEntry\}/);
   assert.match(app, /\{route === "claudeConnect" \? \(\s*<ImgenaiClaudePage/);
-  assert.match(read("ImgenaiClaude.tsx"), /if \(!status\?\.available\) return null;/);
+  assert.match(read("ImgenaiClaude.tsx"), /if \(!status\?\.visible\) return null;/);
 });
 
 test("Claude Code 页面只调用内置账户后台的方法，不接触明文密钥", () => {
   const page = read("ImgenaiClaude.tsx");
-  for (const method of ["claudeStatus", "launchClaude", "installClaude", "claudeKeepLine"]) {
+  for (const method of ["claudeStatus", "launchClaude", "installClaude", "claudeKeepLine", "claudeChannel"]) {
     assert.match(page, new RegExp(`"${method}"`));
   }
   assert.doesNotMatch(page, /ANTHROPIC_AUTH_TOKEN|apiKey/);
+});
+
+test("价格、额度和渠道倍数都用网站返回的值，扣得更快的渠道先确认再切", () => {
+  const page = read("ImgenaiClaude.tsx");
+  assert.doesNotMatch(page, /¥\d|\$\d{2}\b|\d+\s*倍/);
+  assert.match(page, /if \(item\.ratio > 1\) setAskChannel\(item\);\s*else void switchChannel\(item\);/);
 });

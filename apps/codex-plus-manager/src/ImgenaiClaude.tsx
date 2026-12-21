@@ -18,15 +18,18 @@ const L = (zh: string, en: string) => (getLanguage() === "en" ? en : zh);
 const TITLE = "Claude Code";
 const FOLDER_KEY = "imgenai-claude-folder";
 const NODE_URL = "https://nodejs.org/zh-cn/download";
-/** Claude 桌面版官方安装包的国内镜像，地址固定指向最新版；网站 Claude 专区用的是同一家。 */
-const DESKTOP_MIRROR = "https://claudeapp.agentsmirror.com/latest/";
-/** 只列当前系统能装的包。 */
+/** Claude 桌面版官方离线安装包，放在 imgenai 下载站，地址固定指向最新版；自带对话要用的组件，国内不用再连官网下载。 */
+const DESKTOP_INSTALLER = "https://api.imgenai.net/download/imgenai-code/claude/Claude-";
+/** 只列当前系统能装的包。Mac 上浏览器标识看不出芯片，两个都列。 */
 const DESKTOP_PACKAGES = enhancementPlatformFromUserAgent(navigator.userAgent) === "windows"
   ? [
-      { file: "win-x64", zh: "下载 Windows 版", en: "Download for Windows" },
-      { file: "win-arm64", zh: "ARM64 版", en: "ARM64" },
+      { file: "win-x64-offline.msix", zh: "下载 Windows 版", en: "Download for Windows" },
+      { file: "win-arm64-offline.msix", zh: "ARM64 版", en: "ARM64" },
     ]
-  : [{ file: "mac", zh: "下载 Mac 版", en: "Download for Mac" }];
+  : [
+      { file: "mac-arm64-offline.dmg", zh: "下载 Apple 芯片版", en: "Download for Apple silicon" },
+      { file: "mac-intel-offline.dmg", zh: "Intel 版", en: "Intel" },
+    ];
 
 export const claudeConnectSubtitle = () =>
   L(
@@ -225,6 +228,17 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   const keepLine = status?.keepLine !== false;
   const lineActive = status?.lineActive === true;
   const desktopConnected = available && status?.desktopConnected === true;
+  const desktopLinks = DESKTOP_PACKAGES.map((item) => (
+    <button
+      className="imgenai-agy-link"
+      key={item.file}
+      onClick={() => void callAccount("openUrl", { url: DESKTOP_INSTALLER + item.file }).catch(() => {})}
+      type="button"
+    >
+      <span>{L(item.zh, item.en)}</span>
+      <ExternalLink size={13} />
+    </button>
+  ));
   const models = status?.models ?? [];
   const plan = status?.plan ?? {};
   const channels = plan.channels ?? [];
@@ -496,7 +510,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                     "The desktop app is open. It has to restart to connect, and unsent text will be lost.",
                   )
                 : !available
-                  ? L("官方安装包，国内镜像直连下载，下载后双击安装。", "Official installer from a mirror. Double-click it to install.")
+                  ? L("官方离线安装包，国内直连下载，约 2.5 GB，下载后双击安装。", "Official offline installer, about 2.5 GB. Double-click it to install.")
                   : desktopConnected
                     ? L(
                         "直接打开桌面版就走 imgenai，不用登录 Anthropic 账号。",
@@ -509,10 +523,16 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
             </div>
             {available && !askRestart ? (
               <div className="imgenai-agy-row-detail">
-                {L(
-                  "第一次对话时桌面版要下载自己的组件，下不动就开一下代理，下完就不用了。",
-                  "The first chat downloads the app's own components. If that stalls, turn on a proxy once.",
-                )}
+                {desktopConnected
+                  ? L(
+                      "对话时提示组件下载失败，说明装的是普通版，卸载后换成离线安装包：",
+                      "If a chat can't download its components, uninstall the app and use the offline installer:",
+                    )
+                  : L(
+                      "离线安装包约 2.5 GB，自带对话要用的组件。之前装过普通版的，先卸载再装。",
+                      "The offline installer is about 2.5 GB and includes every component. Uninstall the standard version first.",
+                    )}
+                {desktopConnected ? <span style={{ display: "inline-flex", gap: 10, marginLeft: 4 }}>{desktopLinks}</span> : null}
               </div>
             ) : null}
           </div>
@@ -543,17 +563,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                   {L("恢复原设置", "Restore original settings")}
                 </button>
               ) : (
-                DESKTOP_PACKAGES.map((item) => (
-                  <button
-                    className="imgenai-agy-link"
-                    key={item.file}
-                    onClick={() => void callAccount("openUrl", { url: DESKTOP_MIRROR + item.file }).catch(() => {})}
-                    type="button"
-                  >
-                    <span>{L(item.zh, item.en)}</span>
-                    <ExternalLink size={13} />
-                  </button>
-                ))
+                desktopLinks
               )}
               {available ? (
                 <button

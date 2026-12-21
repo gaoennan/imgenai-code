@@ -30,8 +30,10 @@ test("价格、额度和渠道倍数都用网站返回的值，扣得更快的�
 
 test("没开通 Claude 也能看到桌面版下载，按系统给对应的安装包", () => {
   const page = read("ImgenaiClaude.tsx");
-  assert.match(page, /"https:\/\/claudeapp\.agentsmirror\.com\/latest\/"/);
-  for (const file of ["win-x64", "win-arm64", "mac"]) assert.match(page, new RegExp(`file: "${file}"`));
+  assert.match(page, /"https:\/\/api\.imgenai\.net\/download\/imgenai-code\/claude\/Claude-"/);
+  for (const file of ["win-x64-offline.msix", "win-arm64-offline.msix", "mac-arm64-offline.dmg", "mac-intel-offline.dmg"]) {
+    assert.ok(page.includes(`file: "${file}"`), file);
+  }
   assert.match(
     page,
     /\) : null\}\s*<div className="imgenai-agy-row">\s*<div className="imgenai-agy-row-main">\s*<div className="imgenai-agy-title-row">\s*<div className="imgenai-agy-row-label">\{L\("Claude 桌面版"/,

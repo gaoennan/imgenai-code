@@ -29,6 +29,7 @@ imgenai Code is the desktop client for [imgenai](https://imgenai.net), built on 
 | **Old chats keep working** | Chats created with other providers no longer report "provider configuration removed" |
 | **No first-turn stall** | Falls back to HTTP when the upstream rejects WebSocket, instead of waiting a dozen seconds |
 | **WeChat** | Scan a QR code to connect WeChat to Codex on this computer |
+| **Claude Code and Claude desktop** | With a Claude plan on imgenai.net, open "Claude Code" in the sidebar to connect Claude Code or the Claude desktop app in one click, with no Anthropic sign-in. Official offline installers for the desktop app are linked there, and your original settings can be restored at any time (1.4.5 or later) |
 | **Antigravity (Gemini) launcher** | Dedicated "Antigravity" entry under the gateway sidebar section to launch Antigravity Desktop (including isolated window mode) or `agy` CLI in official enterprise gateway mode with your Gemini key |
 
 ## Getting started
@@ -46,4 +47,4 @@ The Windows installer is not code-signed yet. If SmartScreen appears, click "Mor
 
 imgenai Code is a modified version of [Codex++](https://github.com/BigPizzaV3/CodexPlusPlus). The complete source code is published under the [GNU AGPL v3.0](https://github.com/gaoennan/imgenai-code/blob/main/LICENSE); third-party notices are in [THIRD_PARTY_NOTICES.md](https://github.com/gaoennan/imgenai-code/blob/main/THIRD_PARTY_NOTICES.md). Thanks to the Codex++ authors and contributors.
 
-This project is not affiliated with OpenAI and grants no rights to OpenAI, ChatGPT, Codex or other trademarks.
+This project is not affiliated with OpenAI, Anthropic or Google and grants no rights to OpenAI, ChatGPT, Codex, Claude, Gemini or other trademarks.

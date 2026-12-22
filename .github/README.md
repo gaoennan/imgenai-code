@@ -1,10 +1,10 @@
 <!-- 仓库首页。GitHub 优先显示 .github/README.md，根目录的 README.md 保持上游原样，合并上游更新时不冲突。 -->
 <p align="center">
-  <img src="imgenai/hero.svg" alt="imgenai Code：登录账户，Codex 与 Antigravity 一键接入。" width="100%">
+  <img src="imgenai/hero.svg" alt="imgenai Code：登录账户，Codex、Claude 与 Antigravity 一键接入。" width="100%">
 </p>
 
 <p align="center">
-  <strong>Codex 与 Antigravity（Gemini 4）的桌面客户端，macOS 和 Windows 通用。</strong><br>
+  <strong>Codex、Claude 与 Antigravity（Gemini 4）的桌面客户端，macOS 和 Windows 通用。</strong><br>
   不用复制密钥，也不用改配置文件和环境变量。登录后点一下就能用，额度、充值和用量都在客户端里。
 </p>
 
@@ -29,7 +29,7 @@
   <a href="README_EN.md">English</a>
 </p>
 
-imgenai Code 是 [imgenai](https://imgenai.net) 的桌面客户端，在开源项目 [Codex++](https://github.com/BigPizzaV3/CodexPlusPlus) 的基础上修改而来，源码全部公开。登录 imgenai 账户后，客户端自动取得专用密钥，Codex 和 Antigravity 都能一键接入。
+imgenai Code 是 [imgenai](https://imgenai.net) 的桌面客户端，在开源项目 [Codex++](https://github.com/BigPizzaV3/CodexPlusPlus) 的基础上修改而来，源码全部公开。登录 imgenai 账户后，客户端自动取得专用密钥，Codex、Claude Code、Claude 桌面版和 Antigravity 都能一键接入。
 
 ## 三步上手
 
@@ -37,7 +37,7 @@ imgenai Code 是 [imgenai](https://imgenai.net) 的桌面客户端，在开源�
 
 **2. 登录账户**：打开客户端会弹出「上手指引」，一步步带着做，要点的按钮会直接圈出来。用 imgenai.net 的手机号和密码登录，还没有账号的话先到 [官网](https://imgenai.net) 注册。新用户可以在账户页开通免费试用，也可以扫码订阅。
 
-**3. 一键接入**：在上手指引里点「一键接入」，再点「启动 Codex」。要用 Gemini 的话，到侧栏「聚合网关 → Antigravity 接入」选启动方式后点启动，开通条件见下方说明。
+**3. 一键接入**：在上手指引里点「一键接入」，再点「启动 Codex」。要用 Claude 的话，到侧栏「Claude Code」，点「用 imgenai 打开 Claude Code」，或者点「接入并打开」使用桌面版。要用 Gemini 的话，到侧栏「聚合网关 → Antigravity 接入」选启动方式后点启动，开通条件见下方说明。
 
 ## 能做什么
 
@@ -52,6 +52,16 @@ imgenai Code 是 [imgenai](https://imgenai.net) 的桌面客户端，在开源�
 | **兼容新版 Codex** | 适配 Codex 26.1201 及以后的版本，续聊不再报「Codex 界面还没准备好」。以前用其他供应商建的对话照常打开 |
 | **网络更省心** | 本机代理软件没开时，发往 imgenai 的请求自动改走直连；上游不支持 WebSocket 时自动改走 HTTP，首轮不再卡十几秒 |
 | **站内信与公告** | 重要通知在客户端里弹出，可以顺手扫码绑定微信 |
+
+### Claude Code 与 Claude 桌面版
+
+| 功能 | 说明 |
+| --- | --- |
+| **Claude Code** | 没装过的可以在页面里一键安装，需要先装 Node.js。接入后在任何终端输入 `claude` 都走 imgenai，不开客户端也能用，关掉开关就恢复成原来的设置 |
+| **Claude 桌面版** | 点「接入并打开」自动配好线路，不用登录 Anthropic 账号，随时可以恢复原设置 |
+| **离线安装包** | 页面里提供 Claude 桌面版的官方离线安装包，约 2.5 GB，国内直连下载，对话要用的组件都在里面。装过普通版的先卸载再装 |
+| **额度与渠道** | 查看今日剩余的 Claude 额度，切换渠道 |
+| **开通条件** | 需要 1.4.5 及以上版本，并在 imgenai.net 开通 Claude 专享档 |
 
 ### Antigravity（Gemini 4）
 
@@ -93,6 +103,13 @@ imgenai Code 是 [imgenai](https://imgenai.net) 的桌面客户端，在开源�
 </details>
 
 <details>
+  <summary><strong>Claude 桌面版提示组件下载失败？</strong></summary>
+
+说明装的是普通版，它第一次对话时要到官网下载组件。卸载后换成「Claude Code」页里的离线安装包，再点「接入并打开」即可。
+
+</details>
+
+<details>
   <summary><strong>想换回官方 ChatGPT 订阅怎么办？</strong></summary>
 
 在「Codex → 连接与供应商」顶部把「连接方式」切到「直连」，选官方登录后从客户端重启 Codex。之后想再用 imgenai，切回「经网关」即可。
@@ -128,4 +145,4 @@ imgenai Code 是 [imgenai](https://imgenai.net) 的桌面客户端，在开源�
 
 imgenai Code 基于 [Codex++](https://github.com/BigPizzaV3/CodexPlusPlus) 修改，按 [GNU AGPL v3.0](https://github.com/gaoennan/imgenai-code/blob/main/LICENSE) 公开全部源码，第三方组件的许可见 [THIRD_PARTY_NOTICES.md](https://github.com/gaoennan/imgenai-code/blob/main/THIRD_PARTY_NOTICES.md)。和上游的差别集中在 [scripts/imgenai](https://github.com/gaoennan/imgenai-code/tree/main/scripts/imgenai) 与 `assets/extensions/imgenai-account`。感谢 Codex++ 的作者与贡献者。
 
-本项目与 OpenAI、Google 无关，不授予 OpenAI、ChatGPT、Codex、Google、Gemini、Antigravity 等商标的任何权利。
+本项目与 OpenAI、Anthropic、Google 无关，不授予 OpenAI、ChatGPT、Codex、Anthropic、Claude、Google、Gemini、Antigravity 等商标的任何权利。

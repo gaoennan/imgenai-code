@@ -600,14 +600,10 @@ impl Account {
         Ok(json!({ "message": text_of(json.get("message")).unwrap_or_else(|| "已使用重置卡".into()) }))
     }
 
-    /// 同价跨线免费互切（专业档 pro ↔ Gemini 专享档 gemini，30 天冷却期）。
+    /// 同价档位免费互切（30 天冷却期）。能不能切由网站判断。
     async fn switch_plan(&self, params: &Value) -> ApiResult<Value> {
-        let target = match params.get("targetPlan").and_then(Value::as_str) {
-            Some("paid") => "paid",
-            Some("gemini_std") => "gemini_std",
-            Some("pro") => "pro",
-            Some("gemini") => "gemini",
-            _ => return Err(ApiError::code("不支持切换到该档位", "INVALID_INPUT")),
+        let Some(target) = plan_key(params, "targetPlan") else {
+            return Err(ApiError::code("不支持切换到该档位", "INVALID_INPUT"));
         };
         let json = self
             .api(
@@ -623,10 +619,10 @@ impl Account {
         }))
     }
 
-    /// kind = subscription（plan 为 paid / gemini_std / pro / gemini / max / claude）或 pack（加油包，packTarget 为 gpt / gemini）。
+    /// kind = subscription（plan 为网站套餐列表里的代号）或 pack（加油包，packTarget 为 gpt / gemini）。
     /// 金额由网站后端按档位计算，这里不传价格。
     async fn create_order(&self, params: &Value) -> ApiResult<Value> {
-        let body = order_request_body(params);
+        let body = order_request_body(params)?;
         let order = unwrap(self.api(reqwest::Method::POST, "/api/payment/create", Some(body), true).await?);
         let Some(trade_order_id) = text_of(order.get("tradeOrderId")) else {
             return Err(ApiError::code("创建订单失败，请稍后重试", "ORDER_FAILED"));
@@ -1111,7 +1107,7 @@ fn log_error(event: &str, step: &str, result: anyhow::Result<()>) {
     }
 }
 
-/// 网站返回的 Claude 专享档情况。
+/// 网站返回的 Claude 开通情况：单独开通的专享档，或含 Claude 的档位。
 #[derive(Debug, Default)]
 struct ClaudePlan {
     visible: bool,
@@ -1137,6 +1133,10 @@ impl ClaudePlan {
             models: models.iter().filter(in_channel).filter_map(|model| Some(model.get("id")?.as_str()?.to_string())).collect(),
             raw: json!({
                 "canBuy": flag("claude_can_buy"),
+                "bundled": flag("claude_bundled"),
+                "planKey": field("tier"),
+                "planLabel": field("tier_label"),
+                "reservedDays": field("claude_reserved_days"),
                 "price": sub.pointer("/claude_plan/price"),
                 "days": sub.pointer("/claude_plan/days"),
                 "capUsd": sub.pointer("/claude_plan/cap_usd"),
@@ -1446,24 +1446,26 @@ fn normalize_site_messages(data: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn order_request_body(params: &Value) -> Value {
+/// 套餐代号来自网站的套餐列表，这里只检查格式，是否在售由网站判断。
+fn plan_key<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
+    let key = params.get(name)?.as_str()?;
+    let valid = (1..=32).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    valid.then_some(key)
+}
+
+fn order_request_body(params: &Value) -> ApiResult<Value> {
     if params.get("kind").and_then(Value::as_str) == Some("pack") {
         let target = if params.get("packTarget").and_then(Value::as_str) == Some("gemini") {
             "gemini"
         } else {
             "gpt"
         };
-        json!({ "type": "relay_pack", "packTarget": target })
+        Ok(json!({ "type": "relay_pack", "packTarget": target }))
     } else {
-        let plan = match params.get("plan").and_then(Value::as_str) {
-            Some("pro") => "pro",
-            Some("gemini") => "gemini",
-            Some("max") => "max",
-            Some("gemini_std") => "gemini_std",
-            Some("claude") => "claude",
-            _ => "paid",
+        let Some(plan) = plan_key(params, "plan") else {
+            return Err(ApiError::code("请重新选择套餐", "INVALID_INPUT"));
         };
-        json!({ "type": "subscription", "plan": plan })
+        Ok(json!({ "type": "subscription", "plan": plan }))
     }
 }
 
@@ -1645,11 +1647,15 @@ mod tests {
 
     #[test]
     fn order_request_body_supports_every_plan_and_dual_packs() {
-        for plan in ["paid", "gemini_std", "pro", "gemini", "max", "claude"] {
-            assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": plan })), json!({ "type": "subscription", "plan": plan }));
+        let body = |params: Value| order_request_body(&params).ok();
+        for plan in ["paid", "gemini_std", "pro", "gemini", "max", "max_claude", "claude", "next_plan_2"] {
+            assert_eq!(body(json!({ "kind": "subscription", "plan": plan })), Some(json!({ "type": "subscription", "plan": plan })));
         }
-        assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "unknown" })), json!({ "type": "subscription", "plan": "paid" }));
-        assert_eq!(order_request_body(&json!({ "kind": "pack" })), json!({ "type": "relay_pack", "packTarget": "gpt" }));
-        assert_eq!(order_request_body(&json!({ "kind": "pack", "packTarget": "gemini" })), json!({ "type": "relay_pack", "packTarget": "gemini" }));
+        // 没选或格式不对时不下单，不能悄悄换成别的档位。
+        for plan in [json!(null), json!(""), json!("Max"), json!("a/b"), json!("x".repeat(33))] {
+            assert_eq!(body(json!({ "kind": "subscription", "plan": plan })), None);
+        }
+        assert_eq!(body(json!({ "kind": "pack" })), Some(json!({ "type": "relay_pack", "packTarget": "gpt" })));
+        assert_eq!(body(json!({ "kind": "pack", "packTarget": "gemini" })), Some(json!({ "type": "relay_pack", "packTarget": "gemini" })));
     }
 }

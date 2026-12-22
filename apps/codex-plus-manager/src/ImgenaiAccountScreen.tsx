@@ -43,6 +43,7 @@ import {
   defaultSelectedPlan,
   describePlanAction,
   describePlanCardSubtitle,
+  describeSwitchEffect,
   formatCnDate,
   formatCompactUsd,
   formatUsd,
@@ -196,7 +197,7 @@ export function ImgenaiSidebarAccount({
                 {sidebarAccountTitle(snapshot.user)}
               </span>
             </div>
-            <span className={`imgenai-side-account-tier ${!subActive ? "is-off" : showGem ? "is-gem" : showGpt ? "" : "is-claude"}`.trim()}>
+            <span className={`imgenai-side-account-tier ${!subActive ? "is-off" : sub?.claude_bundled ? "is-claude" : showGem ? "is-gem" : showGpt ? "" : "is-claude"}`.trim()}>
               {subActive ? tierLabel : L("未订阅", "Free")}
             </span>
           </div>
@@ -914,7 +915,7 @@ export function ImgenaiAccountScreen({
       if (!sw?.allowed) return;
       const confirmed = await appConfirm(
         L(
-          `到期日不变，当日额度按剩余比例折算，原有加油包自动冻结保留（每 ${sw.cooldown_days || 30} 天限免费切换 1 次）。`,
+          `${describeSwitchEffect(sub, chosen)}（每 ${sw.cooldown_days || 30} 天限免费切换 1 次）。`,
           `Expiry stays unchanged; today's quota is prorated and existing packs are preserved (once every ${sw.cooldown_days || 30} days).`,
         ),
         {
@@ -1526,7 +1527,7 @@ export function ImgenaiAccountScreen({
           <div className="imgenai-acct-title-row">
             <h2 className="imgenai-acct-phone imgenai-acct-tabular">{accountDisplayName(user)}</h2>
             {active || !showClaude ? (
-              <span className={`imgenai-acct-pill ${!active ? "is-muted" : showGem ? "is-gem" : ""}`.trim()}>
+              <span className={`imgenai-acct-pill ${!active ? "is-muted" : sub?.claude_bundled ? "is-claude" : showGem ? "is-gem" : ""}`.trim()}>
                 {active ? (sub?.tier_label || L("已订阅", "Active")) : L("未订阅", "No plan")}
               </span>
             ) : null}
@@ -1535,7 +1536,12 @@ export function ImgenaiAccountScreen({
                 {L(`到期 ${formatCnDate(sub.expire_at)}`, `Expires ${formatCnDate(sub.expire_at)}`)}
               </span>
             ) : null}
-            {showClaude ? (
+            {sub?.claude_bundled && Number(sub.claude_reserved_days) > 0 ? (
+              <span className="imgenai-acct-sub imgenai-acct-tabular">
+                {L(`Claude 专享档剩余 ${sub.claude_reserved_days} 天，到期后接着用`, `Claude plan: ${sub.claude_reserved_days} days saved for later`)}
+              </span>
+            ) : null}
+            {showClaude && !sub?.claude_bundled ? (
               <>
                 <span className="imgenai-acct-pill is-claude">{L("Claude 专享档", "Claude plan")}</span>
                 <span className="imgenai-acct-sub imgenai-acct-tabular">
@@ -2060,7 +2066,7 @@ export function ImgenaiAccountScreen({
                   ? L("Claude Code 已就绪，可直接一键启动，或在接入配置里使用 Claude 桌面版。", "Claude Code ready — launch in one click, or open settings for the desktop app.")
                   : showClaude
                     ? L("Claude 已开通，到接入配置里安装 Claude Code 或接入 Claude 桌面版。", "Claude is active — open settings to install Claude Code or connect the desktop app.")
-                    : L("开通 Claude 专享档后，可免登录 Anthropic 一键启动 Claude Code 与 Claude 桌面版。", "Get the Claude plan to unlock Claude Code and Claude Desktop.")}
+                    : L("开通含 Claude 的套餐后，可免登录 Anthropic 一键启动 Claude Code 与 Claude 桌面版。", "Get the Claude plan to unlock Claude Code and Claude Desktop.")}
               </div>
             </div>
             <div className="imgenai-acct-row-actions">

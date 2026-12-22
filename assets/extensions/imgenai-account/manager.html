@@ -321,14 +321,26 @@
   };
 
   // 档位只用于展示与选择，实际金额由网站后端按档位与剩余天数计算。
-  const PLANS = [
+  let PLANS = [
     { key: "paid", name: "标准档", price: 68, cap: 35, gemCap: 0, desc: "GPT $35/天" },
     { key: "gemini_std", name: "Gemini 标准档", price: 68, cap: 0, gemCap: 30, desc: "独立 Gemini $30/天", gem: true },
     { key: "pro", name: "专业档", price: 128, cap: 80, gemCap: 0, desc: "GPT $80/天" },
     { key: "gemini", name: "Gemini 专享档", price: 128, cap: 0, gemCap: 70, desc: "独立 Gemini $70/天", gem: true },
     { key: "max", name: "旗舰档", price: 228, cap: 100, gemCap: 70, desc: "GPT $100 + Gemini $70/天", gem: true },
+    { key: "max_claude", name: "Claude 旗舰档", price: 228, cap: 100, gemCap: 0, desc: "GPT $100 + Claude $70/天" },
   ];
-  const TIER_PRICE = { trial: 0, paid: 68, gemini_std: 68, pro: 128, gemini: 128, max: 228 };
+  // 网站返回了在售套餐就以网站的为准（能叠加的 Claude 专享档在客户端账户页里买）。
+  const applySitePlans = (sub) => {
+    const list = (Array.isArray(sub?.plans) ? sub.plans : []).filter((item) => item?.key && item.label && Number(item.price) > 0 && !item.stackable);
+    if (!list.length) return;
+    PLANS = list.map((item) => {
+      const pools = [["GPT", item.gpt_usd], ["Gemini", item.gemini_usd], ["Claude", item.claude_usd]].filter(([, usd]) => Number(usd) > 0);
+      const desc = `${pools.map(([name, usd]) => `${name} $${usd}`).join(" + ")}/天`;
+      return { key: item.key, name: item.label, price: Number(item.price), cap: Number(item.gpt_usd) || 0, gemCap: Number(item.gemini_usd) || 0, desc, gem: Number(item.gemini_usd) > 0 };
+    });
+    for (const item of PLANS) TIER_PRICE[item.key] = item.price;
+  };
+  const TIER_PRICE = { trial: 0, paid: 68, gemini_std: 68, pro: 128, gemini: 128, max: 228, max_claude: 228 };
   let state = { sub: null, user: null, accounts: [], plan: "paid", planPicked: false, order: null, poll: null, busy: false };
   const accountLabel = (account) => {
     const phone = maskPhone(account?.phone || "");
@@ -474,6 +486,7 @@
     state.user = result.user;
     state.accounts = result.accounts || [];
     state.sub = result.sub || {};
+    applySitePlans(state.sub);
     if (!state.planPicked) {
       const currentTier = state.sub?.active ? state.sub.tier : null;
       if (currentTier && PLANS.some((item) => item.key === currentTier)) state.plan = currentTier;

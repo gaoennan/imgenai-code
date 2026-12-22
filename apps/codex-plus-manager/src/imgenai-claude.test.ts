@@ -19,7 +19,7 @@ test("账户页的 Claude Code 行不看有没有开通，没开通时 Claude �
   const screen = read("ImgenaiAccountScreen.tsx");
   assert.match(screen, /<\/div>\s*<\/div>\s*<div className="imgenai-acct-row">\s*<div className="imgenai-acct-row-main">\s*<div className="imgenai-acct-row-title">\s*<i[^\n]*claudeCodeRun\.canLaunch/);
   assert.match(screen, /onNavigate\("claudeConnect"\)/);
-  assert.match(read("ImgenaiClaude.tsx"), /requestPlan\("claude"\);\s*onOpenAccount\(\);/);
+  assert.match(read("ImgenaiClaude.tsx"), /requestPlan\(\(plan\.bundled && plan\.planKey\) \|\| "claude"\);\s*onOpenAccount\(\);/);
 });
 
 test("Claude Code 页面只调用内置账户后台的方法，不接触明文密钥", () => {

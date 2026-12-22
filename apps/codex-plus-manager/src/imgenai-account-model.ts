@@ -4,42 +4,69 @@
  * 档位金额与额度仅用于界面展示与交互引导，实际下单与折算均以网站后端返回为准。
  */
 
-export type ImgenaiPlanKey = "paid" | "gemini_std" | "pro" | "gemini" | "max" | "claude";
+/** 套餐代号由网站决定，网站上新套餐时客户端不用更新就能显示和购买。 */
+export type ImgenaiPlanKey = string;
 
 export type ImgenaiPlan = {
   key: ImgenaiPlanKey;
   name: string;
   price: number;
+  /** 每天的 GPT / Gemini / Claude 额度（美元），0 表示不含。 */
   cap: number;
   gemCap: number;
+  claudeCap: number;
   desc: string;
-  gem?: boolean;
-  /** Claude 专享档：和其他档位分开算，只有开通和续费，可以同时有。 */
-  claude?: boolean;
+  gem: boolean;
+  claude: boolean;
+  /** 和其他档位分开算，只有开通和续费，可以同时有（Claude 专享档）。 */
+  stackable: boolean;
 };
 
+/** 网站 `/api/relay/subscription` 返回的在售套餐。 */
+export type ImgenaiServerPlan = {
+  key?: string;
+  label?: string;
+  price?: number;
+  days?: number;
+  gpt_usd?: number;
+  gemini_usd?: number;
+  claude_usd?: number;
+  stackable?: boolean;
+};
+
+function buildPlan(key: string, name: string, price: number, cap: number, gemCap: number, claudeCap: number, stackable = false): ImgenaiPlan {
+  const pools = [cap > 0 && `GPT $${cap}`, gemCap > 0 && `Gemini $${gemCap}`, claudeCap > 0 && `Claude $${claudeCap}`].filter(Boolean);
+  const alone = pools.length === 1 && cap <= 0;
+  const desc = `${alone ? "独立 " : ""}${pools.join(" + ")}/天${stackable ? " · 可叠加" : ""}`;
+  return { key, name, price, cap, gemCap, claudeCap, desc, gem: gemCap > 0, claude: claudeCap > 0, stackable };
+}
+
+/** 还没拿到网站的套餐列表时先用这一份。 */
 export const IMGENAI_PLANS: readonly ImgenaiPlan[] = [
-  { key: "paid", name: "标准档", price: 68, cap: 35, gemCap: 0, desc: "GPT $35/天" },
-  { key: "gemini_std", name: "Gemini 标准档", price: 68, cap: 0, gemCap: 30, desc: "独立 Gemini $30/天", gem: true },
-  { key: "pro", name: "专业档", price: 128, cap: 80, gemCap: 0, desc: "GPT $80/天" },
-  { key: "gemini", name: "Gemini 专享档", price: 128, cap: 0, gemCap: 70, desc: "独立 Gemini $70/天", gem: true },
-  { key: "max", name: "旗舰档", price: 228, cap: 100, gemCap: 70, desc: "GPT $100 + Gemini $70/天", gem: true },
-  { key: "claude", name: "Claude 专享档", price: 128, cap: 70, gemCap: 0, desc: "独立 Claude $70/天 · 可叠加", claude: true },
+  buildPlan("paid", "标准档", 68, 35, 0, 0),
+  buildPlan("gemini_std", "Gemini 标准档", 68, 0, 30, 0),
+  buildPlan("pro", "专业档", 128, 80, 0, 0),
+  buildPlan("gemini", "Gemini 专享档", 128, 0, 70, 0),
+  buildPlan("max", "旗舰档", 228, 100, 70, 0),
+  buildPlan("max_claude", "Claude 旗舰档", 228, 100, 0, 70),
+  buildPlan("claude", "Claude 专享档", 128, 0, 0, 70, true),
 ];
 
-/** 账户页要显示的套餐：Claude 只在网站开放购买时列出，Gemini 与 Claude 的价格、额度以网站返回的为准。 */
+const usdOf = (value: unknown) => Math.max(0, Number(value) || 0);
+
+function serverPlans(sub: ImgenaiSubscription | null | undefined): ImgenaiPlan[] {
+  const list = Array.isArray(sub?.plans) ? sub.plans : [];
+  return list
+    .filter((plan) => /^[a-z0-9_]{1,32}$/.test(plan?.key ?? "") && plan.label && usdOf(plan.price) > 0)
+    .map((plan) =>
+      buildPlan(plan.key!, plan.label!, usdOf(plan.price), usdOf(plan.gpt_usd), usdOf(plan.gemini_usd), usdOf(plan.claude_usd), plan.stackable === true),
+    );
+}
+
+/** 账户页要显示的套餐，以网站返回的为准。能叠加的 Claude 专享档只在网站允许当前账号购买时列出。 */
 export function plansFor(sub: ImgenaiSubscription | null | undefined): ImgenaiPlan[] {
-  const gemFull = Number(sub?.gemini_plan_cap_usd) || 0;
-  const gemStd = Number(sub?.gemini_std_cap_usd) || 0;
-  return IMGENAI_PLANS.filter((plan) => !plan.claude || sub?.claude_can_buy === true).map((plan) => {
-    if (plan.claude) {
-      const cap = Number(sub?.claude_plan?.cap_usd) || plan.cap;
-      return { ...plan, cap, price: Number(sub?.claude_plan?.price) || plan.price, desc: `独立 Claude $${cap}/天 · 可叠加` };
-    }
-    const gemCap = plan.gem ? (plan.key === "gemini_std" ? gemStd : gemFull) || plan.gemCap : 0;
-    if (gemCap === plan.gemCap) return plan;
-    return { ...plan, gemCap, desc: plan.cap > 0 ? `GPT $${plan.cap} + Gemini $${gemCap}/天` : `独立 Gemini $${gemCap}/天` };
-  });
+  const fromSite = serverPlans(sub);
+  return (fromSite.length ? fromSite : IMGENAI_PLANS).filter((plan) => !plan.stackable || sub?.claude_can_buy === true);
 }
 
 let requestedPlan: ImgenaiPlanKey | null = null;
@@ -62,6 +89,7 @@ export const IMGENAI_TIER_PRICE: Record<string, number> = {
   pro: 128,
   gemini: 128,
   max: 228,
+  max_claude: 228,
 };
 
 export const NO_SUBSCRIPTION_CODES = new Set([
@@ -133,12 +161,14 @@ export type ImgenaiSubscription = {
   upgrade_price?: number;
   upgrades?: Record<string, ImgenaiUpgradeOffer>;
   switches?: Record<string, ImgenaiSwitchOffer>;
-  gemini_plan_cap_usd?: number;
-  gemini_std_cap_usd?: number;
+  plans?: ImgenaiServerPlan[];
   claude_can_buy?: boolean;
   claude_active?: boolean;
+  /** Claude 额度来自当前档位（Claude 旗舰档），不是单独开通的专享档。 */
+  claude_bundled?: boolean;
+  /** 单独开通的专享档还剩几天，等当前档位到期后接着用。 */
+  claude_reserved_days?: number;
   claude_expire_at?: string | null;
-  claude_plan?: { price?: number; days?: number; cap_usd?: number; label?: string };
   claude_daily_cap_usd?: number;
   claude_daily_remaining_usd?: number;
   claude_daily_used_usd?: number;
@@ -228,7 +258,7 @@ export function hasGemPool(sub: ImgenaiSubscription | null | undefined): boolean
   return Boolean(sub.gemini_eligible) || gemCap > 0 || gemPackLeft > 0 || gemCards > 0;
 }
 
-/** Claude 是单独的订阅，和 `sub.active`（GPT / Gemini 档位）没有关系。 */
+/** 有没有 Claude 额度：单独开通的专享档，或含 Claude 的档位。前者和 `sub.active`（当前档位）没有关系。 */
 export function hasClaudePool(sub: ImgenaiSubscription | null | undefined): boolean {
   return sub?.claude_active === true;
 }
@@ -240,7 +270,7 @@ export function onlyOtherPools(sub: ImgenaiSubscription | null | undefined): boo
 
 /** 这个套餐是不是正在用的：Claude 看自己的到期日，其余看当前档位。 */
 export function isCurrentPlan(sub: ImgenaiSubscription | null | undefined, key: ImgenaiPlanKey): boolean {
-  return key === "claude" ? hasClaudePool(sub) : Boolean(sub?.active && sub.tier === key);
+  return key === "claude" ? hasClaudePool(sub) && !sub?.claude_bundled : Boolean(sub?.active && sub.tier === key);
 }
 
 export function planUpgradeOf(sub: ImgenaiSubscription | null | undefined, key: ImgenaiPlanKey): ImgenaiUpgradeOffer | null {
@@ -259,9 +289,20 @@ export function planSwitchOf(sub: ImgenaiSubscription | null | undefined, key: I
 export function isPlanDowngrade(sub: ImgenaiSubscription | null | undefined, key: ImgenaiPlanKey): boolean {
   if (!sub?.active || !sub.tier || sub.tier === key) return false;
   if (planUpgradeOf(sub, key) || planSwitchOf(sub, key)) return false;
-  const curPrice = IMGENAI_TIER_PRICE[sub.tier];
-  const targetPrice = IMGENAI_TIER_PRICE[key];
+  const plans = plansFor(sub);
+  if (plans.find((plan) => plan.key === key)?.stackable) return false;
+  const priceOf = (tier: string) => plans.find((plan) => plan.key === tier)?.price ?? IMGENAI_TIER_PRICE[tier];
+  const curPrice = priceOf(sub.tier);
+  const targetPrice = priceOf(key);
   return curPrice != null && targetPrice != null && targetPrice < curPrice;
+}
+
+/** 免费互切后额度怎么变。两档都含 GPT 时（旗舰档与 Claude 旗舰档互切），GPT 那份不受影响。 */
+export function describeSwitchEffect(sub: ImgenaiSubscription | null | undefined, target: ImgenaiPlan): string {
+  const current = [...plansFor(sub), ...IMGENAI_PLANS].find((plan) => plan.key === sub?.tier);
+  return current && current.cap > 0 && target.cap > 0
+    ? "到期日不变，GPT 额度和加油包不变，另一份额度按今日剩余比例折算"
+    : "到期日不变，当日额度按剩余比例折算，原有加油包自动冻结保留";
 }
 
 export function describePlanCardSubtitle(sub: ImgenaiSubscription | null | undefined, plan: ImgenaiPlan): string {
@@ -278,7 +319,7 @@ export function describePlanCardSubtitle(sub: ImgenaiSubscription | null | undef
       : `互切冷却中（约 ${sw.cooldown_days_left || 1} 天后可切）`;
   }
   if (down) return "有效期内不支持降档";
-  if (sameTier && plan.claude) return `已开通，${formatCnDate(sub?.claude_expire_at)} 到期`;
+  if (sameTier && plan.stackable) return `已开通，${formatCnDate(sub?.claude_expire_at)} 到期`;
   if (sameTier) return `当前档位 · ${plan.desc}`;
   return plan.desc;
 }
@@ -295,7 +336,7 @@ export function describePlanAction(sub: ImgenaiSubscription | null | undefined, 
       disabled: !sw.allowed,
       buttonText: sw.allowed ? `免费切换为${chosen.name}` : "互切冷却中",
       note: sw.allowed
-        ? `到期日不变，当日额度按剩余比例折算，原有加油包自动冻结保留（每 ${sw.cooldown_days || 30} 天限 1 次）`
+        ? `${describeSwitchEffect(sub, chosen)}（每 ${sw.cooldown_days || 30} 天限 1 次）`
         : `30 天内已切换过套餐，约 ${sw.cooldown_days_left || 1} 天后可再次免费切换`,
       amount: 0,
       payLabel: `切换为${chosen.name}`,
@@ -350,7 +391,7 @@ export function shouldAutoSyncKey(sub: ImgenaiSubscription | null | undefined, c
 
 export function defaultSelectedPlan(sub: ImgenaiSubscription | null | undefined): ImgenaiPlanKey {
   const tier = sub?.active ? sub.tier : null;
-  const matched = IMGENAI_PLANS.find((plan) => plan.key === tier);
+  const matched = plansFor(sub).find((plan) => plan.key === tier);
   return matched ? matched.key : hasClaudePool(sub) ? "claude" : "paid";
 }
 

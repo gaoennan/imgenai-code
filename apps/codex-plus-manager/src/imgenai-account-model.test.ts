@@ -37,7 +37,7 @@ test("档位目录与最新线上定价及专业档 $80/天保持一致", () => 
   assert.ok(max);
   assert.equal(max.cap, 100);
   assert.equal(max.gemCap, 70);
-  assert.deepEqual(IMGENAI_PLANS.map((plan) => plan.key), ["paid", "gemini_std", "pro", "gemini", "max", "claude"]);
+  assert.deepEqual(IMGENAI_PLANS.map((plan) => plan.key), ["paid", "gemini_std", "pro", "gemini", "max", "max_claude", "claude"]);
   assert.match(IMGENAI_PLANS.find((plan) => plan.key === "gemini_std")!.desc, /\$30/);
 });
 
@@ -114,16 +114,54 @@ test("套餐续费、补差升级、同价互切与禁止降档状态计算准�
   assert.equal(down.disabled, true);
 });
 
-test("套餐额度以网站返回的为准，Claude 只在网站开放购买时列出", () => {
-  assert.equal(plansFor(null).some((plan) => plan.key === "claude"), false);
-  const plans = plansFor({ claude_can_buy: true, claude_plan: { price: 138, cap_usd: 90 }, gemini_plan_cap_usd: 80, gemini_std_cap_usd: 40 });
+const sitePlans = [
+  { key: "paid", label: "标准档", price: 68, days: 30, gpt_usd: 35, gemini_usd: 0, claude_usd: 0 },
+  { key: "gemini", label: "Gemini 专享档", price: 128, days: 30, gpt_usd: 0, gemini_usd: 80, claude_usd: 0 },
+  { key: "max", label: "旗舰档", price: 228, days: 30, gpt_usd: 100, gemini_usd: 80, claude_usd: 0 },
+  { key: "max_claude", label: "Claude 旗舰档", price: 228, days: 30, gpt_usd: 100, gemini_usd: 0, claude_usd: 70 },
+  { key: "claude", label: "Claude 专享档", price: 138, days: 30, gpt_usd: 0, gemini_usd: 0, claude_usd: 90, stackable: true },
+];
+
+test("套餐列表以网站返回的为准，网站上新或下架都不用更新客户端", () => {
+  const plans = plansFor({ claude_can_buy: true, plans: [...sitePlans, { key: "team_x", label: "团队档", price: 398, gpt_usd: 200, gemini_usd: 90, claude_usd: 90 }] });
   const find = (key: string) => plans.find((plan) => plan.key === key)!;
+  assert.deepEqual(plans.map((plan) => plan.key), ["paid", "gemini", "max", "max_claude", "claude", "team_x"]);
   assert.equal(find("claude").price, 138);
-  assert.match(find("claude").desc, /\$90/);
-  assert.equal(find("gemini_std").desc, "独立 Gemini $40/天");
-  assert.equal(find("gemini").gemCap, 80);
+  assert.equal(find("claude").desc, "独立 Claude $90/天 · 可叠加");
+  assert.equal(find("gemini").desc, "独立 Gemini $80/天");
   assert.equal(find("max").desc, "GPT $100 + Gemini $80/天");
+  assert.equal(find("max_claude").desc, "GPT $100 + Claude $70/天");
+  assert.equal(find("team_x").desc, "GPT $200 + Gemini $90 + Claude $90/天");
   assert.equal(find("paid").desc, "GPT $35/天");
+  assert.equal(describePlanAction({ active: true, tier: "team_x", plans: [...sitePlans, { key: "team_x", label: "团队档", price: 398, gpt_usd: 200 }] }, find("max")).kind, "downgrade");
+
+  // 网站没给列表（没登录、旧接口）或内容不对时用自带的一份，Claude 专享档要网站允许才列出。
+  const builtin = ["paid", "gemini_std", "pro", "gemini", "max", "max_claude"];
+  assert.deepEqual(plansFor(null).map((plan) => plan.key), builtin);
+  assert.deepEqual(plansFor({ claude_can_buy: false, plans: [] }).map((plan) => plan.key), builtin);
+  assert.deepEqual(plansFor({ claude_can_buy: true, plans: [{ key: "../x", label: "x", price: 1 }, { key: "ok", price: 1 }] }).map((plan) => plan.key), [...builtin, "claude"]);
+});
+
+test("Claude 旗舰档：和旗舰档免费互切，GPT 不受影响；自带 Claude 时不再单独卖专享档", () => {
+  const plan = (key: string) => plansFor({ claude_can_buy: true, plans: sitePlans }).find((item) => item.key === key)!;
+  const flag: ImgenaiSubscription = {
+    active: true, tier: "max_claude", tier_label: "Claude 旗舰档", daily_cap_usd: 100, plans: sitePlans,
+    claude_active: true, claude_bundled: true, claude_can_buy: false, claude_reserved_days: 12, claude_daily_cap_usd: 70,
+    switches: { max: { allowed: true, cooldown_days: 30 } },
+  };
+  assert.equal(plansFor(flag).some((item) => item.key === "claude"), false);
+  assert.equal(isCurrentPlan(flag, "max_claude"), true);
+  assert.equal(isCurrentPlan(flag, "claude"), false);
+  assert.equal(defaultSelectedPlan(flag), "max_claude");
+  assert.equal(describePlanAction(flag, plan("max_claude")).kind, "renew");
+  assert.equal(describePlanAction(flag, plan("max")).kind, "switch");
+  assert.match(describePlanAction(flag, plan("max")).note, /GPT 额度和加油包不变/);
+  assert.equal(describePlanAction(flag, plan("paid")).kind, "downgrade");
+  assert.equal(hasGptPool(flag), true);
+  assert.equal(onlyOtherPools(flag), false);
+
+  const gem: ImgenaiSubscription = { active: true, tier: "gemini", gemini_eligible: true, plans: sitePlans, upgrades: { max_claude: { price: 60, is_cross_line: true } } };
+  assert.equal(describePlanAction(gem, plan("max_claude")).amount, 60);
 });
 
 test("Claude 专享档和其他档位互不影响：只有开通和续费，不参与补差与降档", () => {

@@ -42,6 +42,12 @@ type ClaudeChannel = { key: string; label: string; ratio: number };
 
 type ClaudePlan = {
   canBuy?: boolean;
+  /** Claude 额度来自当前档位（如 Claude 旗舰档），名称和代号由网站返回。 */
+  bundled?: boolean;
+  planKey?: string | null;
+  planLabel?: string | null;
+  /** 单独开通的专享档还剩几天，等当前档位到期后接着用。 */
+  reservedDays?: number | null;
   price?: number | null;
   days?: number | null;
   capUsd?: number | null;
@@ -96,7 +102,7 @@ function readFolder(): string {
 }
 
 export type ClaudeSidebarRun = {
-  /** 当前账号开通着 Claude 专享档。 */
+  /** 当前账号有 Claude 额度。 */
   available: boolean;
   busy: boolean;
   canLaunch: boolean;
@@ -138,7 +144,7 @@ export function useClaudeSidebarRun(
     : !loggedIn
       ? L("请先登录 imgenai 账号", "Sign in to imgenai first")
       : !available
-        ? L("当前账号未开通 Claude 专享档，点此查看", "Claude plan not active — open details")
+        ? L("当前账号未开通 Claude，点此查看", "Claude plan not active — open details")
         : !status.cliPath
           ? L("未检测到 Claude Code，点此安装或使用桌面版", "Claude Code not found — open setup")
           : L("启动 Claude Code（imgenai 线路）", "Launch Claude Code (imgenai)");
@@ -240,7 +246,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   };
 
   const openPlanPage = () => {
-    requestPlan("claude");
+    requestPlan((plan.bundled && plan.planKey) || "claude");
     onOpenAccount();
   };
 
@@ -285,6 +291,10 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   const plan = status?.plan ?? {};
   const channels = plan.channels ?? [];
   const expireText = plan.expireAt ? new Date(plan.expireAt).toLocaleDateString("zh-CN") : "";
+  const planName = (plan.bundled && plan.planLabel) || L("Claude 专享档", "Claude plan");
+  const reservedText = plan.bundled && Number(plan.reservedDays) > 0
+    ? L(`；Claude 专享档剩余 ${plan.reservedDays} 天，到期后接着用`, `; ${plan.reservedDays} days of the Claude plan saved for later`)
+    : "";
   const usd = (value?: number | null) => `$${Number(value ?? 0).toFixed(2)}`;
 
   const badge = !status
@@ -310,7 +320,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                 `Claude plan: ¥${plan.price} / ${plan.days} days, $${plan.capUsd} per day, separate from your other plan.`,
               )
             : L("当前账号暂未开通 Claude。", "Claude is not enabled for this account.")
-          : L(`Claude 专享档，有效期至 ${expireText}`, `Claude plan, valid until ${expireText}`);
+          : L(`${planName}，有效期至 ${expireText}`, `${planName}, valid until ${expireText}`) + reservedText;
 
   const icon = (kind: "launch" | "install", Icon: typeof Play) =>
     busy === kind ? <Loader2 className="spin" size={14} /> : <Icon size={14} />;
@@ -337,7 +347,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                 {L("去登录 imgenai 账户", "Sign in to imgenai")}
               </button>
             ) : null}
-            {status && loggedIn && plan.canBuy ? (
+            {status && loggedIn && (plan.canBuy || plan.bundled) ? (
               <button className={available ? "imgenai-agy-btn" : "imgenai-agy-btn is-primary"} onClick={openPlanPage} type="button">
                 {available ? L("续费", "Renew") : L("去开通", "Subscribe")}
               </button>

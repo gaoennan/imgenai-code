@@ -38,7 +38,7 @@ bash scripts/imgenai/build-macos.sh
 
 ## 发版
 
-仓库：<https://github.com/gaoennan/imgenai-code>（公开，同时满足 AGPL 公开源码的要求）。上游自带的工作流在这个仓库里都已停用，只用 `.github/workflows/imgenai-release.yml`。
+仓库：<https://github.com/gaoennan/imgenai-code>（公开，同时满足 AGPL 公开源码的要求）。上游自带的工作流在这个仓库里都已停用，只用 `.github/workflows/imgenai-release.yml`（发版）和 `.github/workflows/imgenai-cache.yml`（在 main 上存第三方依赖的编译缓存，发版时只读）。
 
 ```bash
 git tag imgenai-v1.0.1

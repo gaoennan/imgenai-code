@@ -1,0 +1,123 @@
+name: imgenai Code build cache
+
+# 给 imgenai-release.yml 预热第三方依赖的编译缓存。
+# GitHub 的缓存按分支/标签隔离：标签上存的缓存别的标签读不到，只有默认分支（main）上存的大家都能读。
+# 所以发版那边只读不存，由这个工作流在 main 上编一遍并存下来。
+# 触发：依赖变了、每周两次（缓存 7 天没人用会被清掉，Rust 出新版也要重编）、手动。
+# 缓存已经是最新时只恢复一次续期，不编译。
+#
+# 下面各步的源码目录、shared-key、编译命令和环境变量必须和 imgenai-release.yml 一致，否则缓存用不上。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - ".github/workflows/imgenai-cache.yml"
+  schedule:
+    - cron: "17 19 * * 0,3"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "缓存命中也完整编译一遍（用来量发版要多久）"
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: imgenai-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS deps (${{ matrix.target }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-apple-darwin, aarch64-apple-darwin]
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Prepare imgenai Code source
+        run: node scripts/imgenai/prepare-src.mjs "$RUNNER_TEMP/src" --version 0.0.1 --update-repo "$GITHUB_REPOSITORY"
+
+      - uses: Swatinem/rust-cache@v2
+        id: cache
+        with:
+          workspaces: ${{ runner.temp }}/src -> target
+          shared-key: imgenai-macos-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check sherpa-onnx prebuilt cache
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.force_build
+        working-directory: ${{ runner.temp }}/src
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --release --package sherpa-onnx-sys --target ${{ matrix.target }}
+
+      - name: Build frontend
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.force_build
+        working-directory: ${{ runner.temp }}/src/apps/codex-plus-manager
+        run: npm ci && npm run vite:build
+
+      - name: Build ${{ matrix.target }}
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.force_build
+        working-directory: ${{ runner.temp }}/src
+        run: cargo build --release --target ${{ matrix.target }} -p codex-plus-manager
+
+  windows:
+    name: Windows deps
+    runs-on: windows-latest
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare imgenai Code source
+        shell: bash
+        run: node scripts/imgenai/prepare-src.mjs "$RUNNER_TEMP/src" --version 0.0.1 --update-repo "$GITHUB_REPOSITORY"
+
+      - uses: Swatinem/rust-cache@v2
+        id: cache
+        with:
+          workspaces: ${{ runner.temp }}/src -> target
+          shared-key: imgenai-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check sherpa-onnx prebuilt cache
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.force_build
+        working-directory: ${{ runner.temp }}/src
+        shell: bash
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --release --package sherpa-onnx-sys
+
+      - name: Build frontend
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.force_build
+        working-directory: ${{ runner.temp }}/src/apps/codex-plus-manager
+        run: npm ci && npm run vite:build
+
+      - name: Build application
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.force_build
+        working-directory: ${{ runner.temp }}/src
+        run: cargo build --release -p codex-plus-manager

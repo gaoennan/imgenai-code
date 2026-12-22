@@ -7,6 +7,8 @@
 #   收尾    SHA256SUMS.txt、latest.json（客户端自动更新读它）。推标签触发时停在草稿，
 #           确认安装包没问题后在 GitHub 网页上点发布，或手动运行本工作流并勾选 publish。
 #
+# 第三方依赖的编译缓存由 imgenai-cache.yml 在 main 上存，这里只读。改编译命令或 shared-key 时两边一起改。
+#
 # 每个构建都先跑 scripts/imgenai/prepare-src.mjs：在 $RUNNER_TEMP/src 生成改名为 imgenai Code 的副本，
 # 版本号与自动更新源写进副本。源码分支保持上游写法，合并上游更新时不冲突。
 # 上游自带的工作流（release-assets.yml 等）在本仓库里停用，只用这一个。
@@ -101,6 +103,15 @@ jobs:
         with:
           workspaces: ${{ runner.temp }}/src -> target
           shared-key: imgenai-macos-${{ matrix.target }}
+          # 标签上存的缓存别的版本读不到，这里只读 main 上由 imgenai-cache.yml 存好的。
+          save-if: false
+
+      # 恢复出的 sherpa-onnx 预编译目录可能缺静态库，链接时会报找不到；缺了就挪走让构建脚本重新下载。
+      - name: Check sherpa-onnx prebuilt cache
+        working-directory: ${{ runner.temp }}/src
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --release --package sherpa-onnx-sys --target ${{ matrix.target }}
 
       - name: Build frontend
         working-directory: ${{ runner.temp }}/src/apps/codex-plus-manager
@@ -346,6 +357,14 @@ jobs:
         with:
           workspaces: ${{ runner.temp }}/src -> target
           shared-key: imgenai-windows
+          save-if: false
+
+      - name: Check sherpa-onnx prebuilt cache
+        working-directory: ${{ runner.temp }}/src
+        shell: bash
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --release --package sherpa-onnx-sys
 
       - name: Install NSIS
         shell: pwsh

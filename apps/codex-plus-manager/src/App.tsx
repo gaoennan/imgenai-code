@@ -30,10 +30,11 @@ import { isRouteAlias, resolveRouteAlias } from "./route-aliases";
 import { CodexLaunchButton, type CodexLaunchState } from "./CodexLaunchButton";
 import { ImgenaiGuideCard, ImgenaiGuidePanel, readGuideRecord, readNoAutoOpen, writeGuideRecord, type GuideActions } from "./ImgenaiGuide";
 import { ImgenaiAntigravityPage, useAntigravitySidebarRun } from "./ImgenaiAntigravity";
-import { ImgenaiClaudePage, useClaudeSidebarEntry } from "./ImgenaiClaude";
+import { ImgenaiClaudePage, useClaudeSidebarRun } from "./ImgenaiClaude";
 import { ImgenaiCodexPage } from "./ImgenaiCodex";
 import { ImgenaiAccountScreen, imgenaiAccountTitle } from "./ImgenaiAccountScreen";
 import { useImgenaiAccountSummary } from "./ImgenaiAccountStore";
+import { onlyOtherPools } from "./imgenai-account-model";
 import { ImgenaiSiteMessages } from "./ImgenaiSiteMessages";
 import { IMGENAI_ACCOUNT_KEY, type GuideRecord } from "./imgenai-guide-model";
 import { AgentConfigDialog, OpenAgentConfig, type ConfigTarget } from "./AgentConfigEditor";
@@ -4042,9 +4043,9 @@ export function App() {
     ? imgenaiAccountScript.package.config.apiKey
     : "";
   const antigravityRun = useAntigravitySidebarRun(showNotice, route, imgenaiAccount.revision);
-  const claudeEntry = useClaudeSidebarEntry(route, imgenaiAccount.revision);
+  const claudeCodeRun = useClaudeSidebarRun(showNotice, route, imgenaiAccount.revision);
   const onboardingSetup = guideRecord === null ? (
-    <ImgenaiGuideCard cardSlot={setupSlot} env={guideEnv} hidden={guidePanel !== null} onOpen={() => setGuidePanel("guide")} onRecord={recordGuide} />
+    <ImgenaiGuideCard cardSlot={setupSlot} env={guideEnv} hidden={guidePanel !== null || onlyOtherPools(imgenaiAccount.sub)} onOpen={() => setGuidePanel("guide")} onRecord={recordGuide} />
   ) : null;
 
   return (
@@ -4085,7 +4086,7 @@ export function App() {
         codexRun={codexRun}
         claudeRun={claudeRun}
         antigravityRun={antigravityRun}
-        claudeEntry={claudeEntry}
+        claudeCodeRun={claudeCodeRun}
         imgenaiAccount={imgenaiAccount}
         onOpenAccount={() => void navigate("account")}
       />
@@ -4467,6 +4468,7 @@ export function App() {
             <ImgenaiAccountScreen
               antigravityRun={antigravityRun}
               apiKey={imgenaiApiKey}
+              claudeCodeRun={claudeCodeRun}
               codexRun={codexRun}
               onNavigate={(next) => void navigate(next)}
               onNotify={(title, message, status) => void showNotice(title, message, status ?? "ok")}

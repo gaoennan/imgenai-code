@@ -5,13 +5,21 @@ import test from "node:test";
 
 const read = (relative: string) => fs.readFileSync(path.join(import.meta.dirname, relative), "utf8");
 
-test("网站对账号开放了 Claude 时侧栏才出现 Claude Code 入口，并挂载专属页面", () => {
+test("侧栏的 Claude Code 入口和 Antigravity 一样一直显示、带快捷启动键，并挂载专属页面", () => {
   const sidebar = read("AppSidebar.tsx");
   const app = read("App.tsx");
-  assert.match(sidebar, /\{claudeEntry \? \(\s*<div className="cx-side-agent" data-agent-row="claudeConnect">/);
-  assert.match(app, /claudeEntry=\{claudeEntry\}/);
+  // 紧跟在 Antigravity 行后面，两行之间没有任何显示条件。
+  assert.match(sidebar, /data-agent-row="antigravity"[\s\S]*?<\/button>\s*<\/div>\s*<div className="cx-side-agent has-run" data-agent-row="claudeConnect">/);
+  assert.match(sidebar, /if \(claudeCodeRun\?\.canLaunch\) claudeCodeRun\.onStart\(\);\s*else onNavigate\("claudeConnect"\);/);
+  assert.equal(app.match(/claudeCodeRun=\{claudeCodeRun\}/g)?.length, 2);
   assert.match(app, /\{route === "claudeConnect" \? \(\s*<ImgenaiClaudePage/);
-  assert.match(read("ImgenaiClaude.tsx"), /if \(!status\?\.visible\) return null;/);
+});
+
+test("账户页的 Claude Code 行不看有没有开通，没开通时 Claude 页引导到账户页并选中套餐", () => {
+  const screen = read("ImgenaiAccountScreen.tsx");
+  assert.match(screen, /<\/div>\s*<\/div>\s*<div className="imgenai-acct-row">\s*<div className="imgenai-acct-row-main">\s*<div className="imgenai-acct-row-title">\s*<i[^\n]*claudeCodeRun\.canLaunch/);
+  assert.match(screen, /onNavigate\("claudeConnect"\)/);
+  assert.match(read("ImgenaiClaude.tsx"), /requestPlan\("claude"\);\s*onOpenAccount\(\);/);
 });
 
 test("Claude Code 页面只调用内置账户后台的方法，不接触明文密钥", () => {

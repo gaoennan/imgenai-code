@@ -603,6 +603,8 @@ impl Account {
     /// 同价跨线免费互切（专业档 pro ↔ Gemini 专享档 gemini，30 天冷却期）。
     async fn switch_plan(&self, params: &Value) -> ApiResult<Value> {
         let target = match params.get("targetPlan").and_then(Value::as_str) {
+            Some("paid") => "paid",
+            Some("gemini_std") => "gemini_std",
             Some("pro") => "pro",
             Some("gemini") => "gemini",
             _ => return Err(ApiError::code("不支持切换到该档位", "INVALID_INPUT")),
@@ -621,7 +623,7 @@ impl Account {
         }))
     }
 
-    /// kind = subscription（plan 为 paid / pro / gemini / max）或 pack（加油包，packTarget 为 gpt / gemini）。
+    /// kind = subscription（plan 为 paid / gemini_std / pro / gemini / max / claude）或 pack（加油包，packTarget 为 gpt / gemini）。
     /// 金额由网站后端按档位计算，这里不传价格。
     async fn create_order(&self, params: &Value) -> ApiResult<Value> {
         let body = order_request_body(params);
@@ -1457,6 +1459,8 @@ fn order_request_body(params: &Value) -> Value {
             Some("pro") => "pro",
             Some("gemini") => "gemini",
             Some("max") => "max",
+            Some("gemini_std") => "gemini_std",
+            Some("claude") => "claude",
             _ => "paid",
         };
         json!({ "type": "subscription", "plan": plan })
@@ -1640,11 +1644,10 @@ mod tests {
     }
 
     #[test]
-    fn order_request_body_supports_all_four_tiers_and_dual_packs() {
-        assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "paid" })), json!({ "type": "subscription", "plan": "paid" }));
-        assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "pro" })), json!({ "type": "subscription", "plan": "pro" }));
-        assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "gemini" })), json!({ "type": "subscription", "plan": "gemini" }));
-        assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "max" })), json!({ "type": "subscription", "plan": "max" }));
+    fn order_request_body_supports_every_plan_and_dual_packs() {
+        for plan in ["paid", "gemini_std", "pro", "gemini", "max", "claude"] {
+            assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": plan })), json!({ "type": "subscription", "plan": plan }));
+        }
         assert_eq!(order_request_body(&json!({ "kind": "subscription", "plan": "unknown" })), json!({ "type": "subscription", "plan": "paid" }));
         assert_eq!(order_request_body(&json!({ "kind": "pack" })), json!({ "type": "relay_pack", "packTarget": "gpt" }));
         assert_eq!(order_request_body(&json!({ "kind": "pack", "packTarget": "gemini" })), json!({ "type": "relay_pack", "packTarget": "gemini" }));

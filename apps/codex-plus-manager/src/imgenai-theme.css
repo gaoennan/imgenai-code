@@ -6,6 +6,7 @@
  * - 品牌单点强调提炼自官方蓝青丝带 Logo：
  *     - --imgenai-brand：钴蓝（主操作、GPT 额度条、上手指引高亮、未读标识）
  *     - --imgenai-gem：清透青蓝（Gemini 独立额度池、Antigravity 通道）
+ *     - --imgenai-claude：陶土橙（Claude 独立额度池、Claude Code 通道，与官网 Claude 专区同色）
  * - 彻底淘汰散落在各处的电光紫（250 84% 64%）与硬编码粗色条。
  */
 
@@ -19,6 +20,8 @@
   --imgenai-gem: 199 89% 48%;
   --imgenai-gem-end: 199 95% 64%;
   --imgenai-gem-fg: 197 92% 65%;
+  --imgenai-claude: 15 55% 54%;
+  --imgenai-claude-fg: 16 74% 73%;
   --imgenai-guide: var(--imgenai-brand);
   --imgenai-track: 0 0% 100% / 0.09;
 }
@@ -32,6 +35,8 @@
   --imgenai-gem: 200 98% 39%;
   --imgenai-gem-end: 199 89% 48%;
   --imgenai-gem-fg: 201 96% 32%;
+  --imgenai-claude: 16 53% 50%;
+  --imgenai-claude-fg: 16 59% 40%;
   --imgenai-guide: var(--imgenai-brand);
   --imgenai-track: 0 0% 0% / 0.08;
 }

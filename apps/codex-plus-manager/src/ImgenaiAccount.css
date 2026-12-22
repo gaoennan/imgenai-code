@@ -85,6 +85,11 @@
   color: hsl(var(--imgenai-gem-fg));
 }
 
+.imgenai-acct-pill.is-claude {
+  background: hsl(var(--imgenai-claude) / 0.13);
+  color: hsl(var(--imgenai-claude-fg));
+}
+
 .imgenai-acct-pill.is-ok {
   background: hsl(var(--status-success) / 0.13);
   color: hsl(var(--status-success));
@@ -148,7 +153,15 @@
   font-weight: 550;
 }
 
-.imgenai-acct-btn.is-gem:hover:not(:disabled) {
+.imgenai-acct-btn.is-claude {
+  border-color: transparent;
+  background: hsl(var(--imgenai-claude));
+  color: #ffffff;
+  font-weight: 550;
+}
+
+.imgenai-acct-btn.is-gem:hover:not(:disabled),
+.imgenai-acct-btn.is-claude:hover:not(:disabled) {
   filter: brightness(1.06);
 }
 
@@ -359,6 +372,10 @@
   background: linear-gradient(90deg, hsl(var(--imgenai-gem)), hsl(var(--imgenai-gem-end)));
 }
 
+.imgenai-acct-bar.is-claude > i {
+  background: hsl(var(--imgenai-claude));
+}
+
 .imgenai-acct-quota-meta {
   display: flex;
   align-items: center;
@@ -415,6 +432,10 @@
   border-color: hsl(var(--imgenai-gem) / 0.42);
 }
 
+.imgenai-acct-plan.is-claude:hover:not(.is-dim) {
+  border-color: hsl(var(--imgenai-claude) / 0.42);
+}
+
 .imgenai-acct-plan.is-selected {
   padding: 11px 13px;
   border: 2px solid hsl(var(--imgenai-brand));
@@ -424,6 +445,11 @@
 .imgenai-acct-plan.is-gem.is-selected {
   border-color: hsl(var(--imgenai-gem));
   background: hsl(var(--imgenai-gem) / 0.09);
+}
+
+.imgenai-acct-plan.is-claude.is-selected {
+  border-color: hsl(var(--imgenai-claude));
+  background: hsl(var(--imgenai-claude) / 0.08);
 }
 
 .imgenai-acct-plan.is-dim {
@@ -450,6 +476,10 @@
 
 .imgenai-acct-plan.is-gem .imgenai-acct-plan-price {
   color: hsl(var(--imgenai-gem-fg));
+}
+
+.imgenai-acct-plan.is-claude .imgenai-acct-plan-price {
+  color: hsl(var(--imgenai-claude-fg));
 }
 
 .imgenai-acct-plan-unit {
@@ -1023,6 +1053,11 @@
   color: hsl(var(--imgenai-gem-fg));
 }
 
+.imgenai-side-account-tier.is-claude {
+  background: hsl(var(--imgenai-claude) / 0.13);
+  color: hsl(var(--imgenai-claude-fg));
+}
+
 .imgenai-side-account-tier.is-off {
   background: hsl(var(--accent));
   color: hsl(var(--muted-foreground));
@@ -1061,6 +1096,10 @@
   height: 100%;
   border-radius: 999px;
   background: hsl(var(--imgenai-brand));
+}
+
+.imgenai-side-account-track.is-claude > i {
+  background: hsl(var(--imgenai-claude));
 }
 
 .imgenai-side-account-track.is-gem > i {

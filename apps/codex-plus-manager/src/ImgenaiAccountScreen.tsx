@@ -37,6 +37,7 @@ import { publishGatewayPayload, refreshGateway } from "./gateway-store";
 import type { GatewayPayload, GatewayResult } from "./gateway-model";
 import { codexUsesImgenai, IMGENAI_ACCOUNT_KEY, imgenaiCodexBinding, imgenaiEntry } from "./imgenai-guide-model";
 import type { AntigravitySidebarRun } from "./ImgenaiAntigravity";
+import type { ClaudeSidebarRun } from "./ImgenaiClaude";
 import {
   accountDisplayName,
   defaultSelectedPlan,
@@ -45,9 +46,12 @@ import {
   formatCnDate,
   formatCompactUsd,
   formatUsd,
+  hasClaudePool,
   hasGemPool,
   hasGptPool,
-  IMGENAI_PLANS,
+  isCurrentPlan,
+  plansFor,
+  takeRequestedPlan,
   NO_SUBSCRIPTION_CODES,
   planSwitchOf,
   planUpgradeOf,
@@ -144,11 +148,18 @@ export function ImgenaiSidebarAccount({
   onClick: () => void;
 }) {
   const sub = snapshot.sub;
-  const subActive = Boolean(sub?.active);
   const showGpt = hasGptPool(sub);
   const showGem = hasGemPool(sub);
+  const showClaude = hasClaudePool(sub);
+  const subActive = Boolean(sub?.active) || showClaude;
+  const tierLabel = (sub?.active ? sub.tier_label : showClaude ? L("Claude 专享档", "Claude") : "") || L("已订阅", "Active");
   const gptPct = quotaPercent(sub?.daily_remaining_usd, sub?.daily_cap_usd);
   const gemPct = quotaPercent(sub?.gemini_daily_remaining_usd, sub?.gemini_daily_cap_usd);
+  const claudePct = quotaPercent(sub?.claude_daily_remaining_usd, sub?.claude_daily_cap_usd);
+  const poolCount = [showGpt, showGem, showClaude].filter(Boolean).length;
+  // 三个额度同时有时一行放不下总额，只写剩余。
+  const capOf = (cap: unknown) => (poolCount < 3 ? `/${formatCompactUsd(cap)}` : "");
+  const onlyPct = showGpt ? gptPct : showGem ? gemPct : claudePct;
 
   return (
     <button
@@ -157,7 +168,7 @@ export function ImgenaiSidebarAccount({
       data-extension-page={IMGENAI_ACCOUNT_KEY}
       data-nav="account"
       onClick={onClick}
-      title={snapshot.loggedIn ? `${accountDisplayName(snapshot.user)} · ${subActive ? sub?.tier_label || L("已订阅", "Active") : L("未订阅", "No plan")}` : L("登录 imgenai 账号", "Sign in to imgenai")}
+      title={snapshot.loggedIn ? `${accountDisplayName(snapshot.user)} · ${subActive ? tierLabel : L("未订阅", "No plan")}` : L("登录 imgenai 账号", "Sign in to imgenai")}
       type="button"
     >
       {!snapshot.loggedIn ? (
@@ -185,21 +196,23 @@ export function ImgenaiSidebarAccount({
                 {sidebarAccountTitle(snapshot.user)}
               </span>
             </div>
-            <span className={`imgenai-side-account-tier ${!subActive ? "is-off" : showGem ? "is-gem" : ""}`.trim()}>
-              {subActive ? (sub?.tier_label || L("已订阅", "Active")) : L("未订阅", "Free")}
+            <span className={`imgenai-side-account-tier ${!subActive ? "is-off" : showGem ? "is-gem" : showGpt ? "" : "is-claude"}`.trim()}>
+              {subActive ? tierLabel : L("未订阅", "Free")}
             </span>
           </div>
-          {subActive && (showGpt || showGem) ? (
+          {poolCount ? (
             <div className="imgenai-side-account-quota">
               <div className="imgenai-side-account-nums imgenai-acct-tabular">
                 {showGpt ? (
-                  <span>GPT {formatCompactUsd(sub?.daily_remaining_usd)}/{formatCompactUsd(sub?.daily_cap_usd)}</span>
+                  <span>GPT {formatCompactUsd(sub?.daily_remaining_usd)}{capOf(sub?.daily_cap_usd)}</span>
                 ) : null}
                 {showGem ? (
-                  <span>Gem {formatCompactUsd(sub?.gemini_daily_remaining_usd)}/{formatCompactUsd(sub?.gemini_daily_cap_usd)}</span>
-                ) : showGpt ? (
-                  <span>{Math.round(gptPct)}%</span>
+                  <span>Gem {formatCompactUsd(sub?.gemini_daily_remaining_usd)}{capOf(sub?.gemini_daily_cap_usd)}</span>
                 ) : null}
+                {showClaude ? (
+                  <span>Claude {formatCompactUsd(sub?.claude_daily_remaining_usd)}{capOf(sub?.claude_daily_cap_usd)}</span>
+                ) : null}
+                {poolCount === 1 ? <span>{Math.round(onlyPct)}%</span> : null}
               </div>
               <div className="imgenai-side-account-bars" aria-hidden="true">
                 {showGpt ? (
@@ -210,6 +223,11 @@ export function ImgenaiSidebarAccount({
                 {showGem ? (
                   <div className="imgenai-side-account-track is-gem">
                     <i style={{ width: `${gemPct}%` }} />
+                  </div>
+                ) : null}
+                {showClaude ? (
+                  <div className="imgenai-side-account-track is-claude">
+                    <i style={{ width: `${claudePct}%` }} />
                   </div>
                 ) : null}
               </div>
@@ -238,6 +256,7 @@ export function ImgenaiAccountScreen({
   apiKey,
   codexRun,
   antigravityRun,
+  claudeCodeRun,
   onSaveApiKey,
   onNavigate,
   onNotify,
@@ -245,6 +264,7 @@ export function ImgenaiAccountScreen({
   apiKey: string;
   codexRun: CodexAccountRun;
   antigravityRun: AntigravitySidebarRun;
+  claudeCodeRun: ClaudeSidebarRun;
   onSaveApiKey: (key: string) => Promise<boolean>;
   onNavigate: (route: Route) => void;
   onNotify: (title: string, message: string, status?: "ok" | "warning" | "failed") => void;
@@ -260,6 +280,7 @@ export function ImgenaiAccountScreen({
   const [keysExpanded, setKeysExpanded] = useState(false);
 
   const [selectedPlan, setSelectedPlan] = useState<ImgenaiPlanKey>("paid");
+  const plans = plansFor(sub);
   const planPickedRef = useRef(false);
 
   const [phoneInput, setPhoneInput] = useState("");
@@ -395,7 +416,11 @@ export function ImgenaiAccountScreen({
     setUser(nextUser);
     setAccounts(nextAccounts);
     setSub(nextSub);
-    if (!planPickedRef.current) {
+    const wantedPlan = takeRequestedPlan();
+    if (wantedPlan) {
+      planPickedRef.current = true;
+      setSelectedPlan(wantedPlan);
+    } else if (!planPickedRef.current) {
       setSelectedPlan(defaultSelectedPlan(nextSub));
     }
     publishImgenaiAccount({ loggedIn: true, user: nextUser, accounts: nextAccounts, sub: nextSub });
@@ -858,8 +883,8 @@ export function ImgenaiAccountScreen({
       return;
     }
     const chosen = params.kind === "subscription"
-      ? (IMGENAI_PLANS.find((plan) => plan.key === params.plan) ?? IMGENAI_PLANS[0])
-      : IMGENAI_PLANS[0];
+      ? (plans.find((plan) => plan.key === params.plan) ?? plans[0])
+      : plans[0];
     const upgrade = params.kind === "subscription" ? planUpgradeOf(sub, chosen.key) : null;
     const amount = params.kind === "pack"
       ? (sub?.pack_price ?? null)
@@ -881,7 +906,7 @@ export function ImgenaiAccountScreen({
   };
 
   const handlePlanSubmit = async () => {
-    const chosen = IMGENAI_PLANS.find((plan) => plan.key === selectedPlan) ?? IMGENAI_PLANS[0];
+    const chosen = plans.find((plan) => plan.key === selectedPlan) ?? plans[0];
     const action = describePlanAction(sub, chosen);
     if (action.disabled) return;
     if (action.kind === "switch") {
@@ -1045,7 +1070,7 @@ export function ImgenaiAccountScreen({
               <p>
                 {addingAccount
                   ? L("登录后切换到这个账号，原账号仍保存在本机，可随时切回。", "Switches to the new account while keeping existing accounts saved locally.")
-                  : L("登录后自动配置中转密钥，直接启动 Codex 与 Antigravity。", "Automatically configures relay keys for Codex and Antigravity.")}
+                  : L("登录后自动配置中转密钥，直接启动 Codex、Antigravity 与 Claude Code。", "Automatically configures relay keys for Codex, Antigravity and Claude Code.")}
               </p>
             </div>
 
@@ -1460,6 +1485,7 @@ export function ImgenaiAccountScreen({
   const active = Boolean(sub?.active);
   const showGpt = hasGptPool(sub);
   const showGem = hasGemPool(sub);
+  const showClaude = hasClaudePool(sub);
   const gptCap = Number(sub?.daily_cap_usd) || 0;
   const gptRem = Number(sub?.daily_remaining_usd);
   const gptUsed = Number(sub?.daily_used_usd);
@@ -1483,7 +1509,7 @@ export function ImgenaiAccountScreen({
     ? L(`近 7 天已买 ${Number(sub.pack_week_bought) || 0}/${sub.pack_week_limit} 次`, `${Number(sub.pack_week_bought) || 0}/${sub.pack_week_limit} bought in 7d`)
     : "";
 
-  const chosenPlan = IMGENAI_PLANS.find((plan) => plan.key === selectedPlan) ?? IMGENAI_PLANS[0];
+  const chosenPlan = plans.find((plan) => plan.key === selectedPlan) ?? plans[0];
   const planAction = describePlanAction(sub, chosenPlan);
   const currentKeyItem = keys.find((item) => item.current);
   const hasConfiguredKey = Boolean(apiKey.trim());
@@ -1499,17 +1525,27 @@ export function ImgenaiAccountScreen({
         <div className="imgenai-acct-identity">
           <div className="imgenai-acct-title-row">
             <h2 className="imgenai-acct-phone imgenai-acct-tabular">{accountDisplayName(user)}</h2>
-            <span className={`imgenai-acct-pill ${!active ? "is-muted" : showGem ? "is-gem" : ""}`.trim()}>
-              {active ? (sub?.tier_label || L("已订阅", "Active")) : L("未订阅", "No plan")}
-            </span>
+            {active || !showClaude ? (
+              <span className={`imgenai-acct-pill ${!active ? "is-muted" : showGem ? "is-gem" : ""}`.trim()}>
+                {active ? (sub?.tier_label || L("已订阅", "Active")) : L("未订阅", "No plan")}
+              </span>
+            ) : null}
             {active && sub?.expire_at ? (
               <span className="imgenai-acct-sub imgenai-acct-tabular">
                 {L(`到期 ${formatCnDate(sub.expire_at)}`, `Expires ${formatCnDate(sub.expire_at)}`)}
               </span>
             ) : null}
+            {showClaude ? (
+              <>
+                <span className="imgenai-acct-pill is-claude">{L("Claude 专享档", "Claude plan")}</span>
+                <span className="imgenai-acct-sub imgenai-acct-tabular">
+                  {L(`到期 ${formatCnDate(sub?.claude_expire_at ?? "")}`, `Expires ${formatCnDate(sub?.claude_expire_at ?? "")}`)}
+                </span>
+              </>
+            ) : null}
           </div>
           <p className="imgenai-acct-sub">
-            {L("中转密钥与双池额度实时同步至 Codex 与 Antigravity", "Relay keys and quotas sync automatically with Codex and Antigravity")}
+            {L("中转密钥与额度实时同步至 Codex、Antigravity 与 Claude Code", "Relay keys and quotas sync automatically with Codex, Antigravity and Claude Code")}
           </p>
         </div>
 
@@ -1574,8 +1610,8 @@ export function ImgenaiAccountScreen({
         </section>
       ) : null}
 
-      {/* 今日额度（双池） */}
-      {active && (showGpt || showGem) ? (
+      {/* 今日额度（GPT / Gemini / Claude 各算各的） */}
+      {showGpt || showGem || showClaude ? (
         <section className="imgenai-acct-section">
           <div className="imgenai-acct-section-head">
             <span>{L("今日额度", "Today's Quota")}</span>
@@ -1695,6 +1731,25 @@ export function ImgenaiAccountScreen({
                 ) : null}
               </div>
             ) : null}
+
+            {showClaude ? (
+              <div className="imgenai-acct-block">
+                <div className="imgenai-acct-quota-top">
+                  <div className="imgenai-acct-quota-stat">
+                    <span className="imgenai-acct-pill is-claude">Claude</span>
+                    <span className="imgenai-acct-quota-amount imgenai-acct-tabular">{formatUsd(sub?.claude_daily_remaining_usd)}</span>
+                    <span className="imgenai-acct-quota-cap imgenai-acct-tabular">/ {formatUsd(sub?.claude_daily_cap_usd)}</span>
+                  </div>
+                </div>
+                <div className="imgenai-acct-bar is-claude" aria-hidden="true">
+                  <i style={{ width: `${quotaPercent(sub?.claude_daily_remaining_usd, sub?.claude_daily_cap_usd)}%` }} />
+                </div>
+                <div className="imgenai-acct-quota-meta imgenai-acct-tabular">
+                  <span>{L(`今日已用 ${formatUsd(sub?.claude_daily_used_usd)}`, `Used today ${formatUsd(sub?.claude_daily_used_usd)}`)}</span>
+                  <span>{L("独立额度池，不消耗 GPT、Gemini 额度", "Independent Claude pool")}</span>
+                </div>
+              </div>
+            ) : null}
           </div>
         </section>
       ) : null}
@@ -1709,15 +1764,15 @@ export function ImgenaiAccountScreen({
         </div>
         <div className="imgenai-acct-card">
           <div className="imgenai-acct-plans">
-            {IMGENAI_PLANS.map((plan) => {
+            {plans.map((plan) => {
               const selected = selectedPlan === plan.key;
-              const isCurrent = active && sub?.tier === plan.key;
+              const isCurrent = isCurrentPlan(sub, plan.key);
               const actionForPlan = describePlanAction(sub, plan);
               const dimmed = actionForPlan.kind === "downgrade";
               return (
                 <button
                   key={plan.key}
-                  className={`imgenai-acct-plan ${plan.gem ? "is-gem" : ""} ${selected ? "is-selected" : ""} ${dimmed ? "is-dim" : ""}`.trim()}
+                  className={`imgenai-acct-plan ${plan.gem ? "is-gem" : plan.claude ? "is-claude" : ""} ${selected ? "is-selected" : ""} ${dimmed ? "is-dim" : ""}`.trim()}
                   onClick={() => {
                     planPickedRef.current = true;
                     setSelectedPlan(plan.key);
@@ -1960,7 +2015,7 @@ export function ImgenaiAccountScreen({
                   ? L("Antigravity 桌面版已就绪，可直接一键启动，或在接入配置里使用 VS Code / agy 命令行。", "Antigravity Desktop ready — launch in one click, or open settings for VS Code / agy CLI.")
                   : sub?.gemini_eligible
                     ? (antigravityRun.hint || L("Gemini 4 通道已开通，支持桌面版、VS Code 与命令行 agy。", "Gemini 4 ready for Desktop, VS Code, or agy CLI."))
-                    : L("开通 Gemini 专享档或旗舰档后，可免登录 Google 一键启动 Antigravity。", "Upgrade to Gemini or Flagship plan to unlock Antigravity.")}
+                    : L("开通 Gemini 标准档、专享档或旗舰档后，可免登录 Google 一键启动 Antigravity。", "Get a Gemini or Flagship plan to unlock Antigravity.")}
               </div>
             </div>
             <div className="imgenai-acct-row-actions">
@@ -1979,6 +2034,51 @@ export function ImgenaiAccountScreen({
               <button
                 className="imgenai-acct-btn is-sm"
                 onClick={() => onNavigate("antigravity")}
+                type="button"
+              >
+                {L("接入配置", "Settings")}
+                <ChevronRight size={13} />
+              </button>
+            </div>
+          </div>
+
+          <div className="imgenai-acct-row">
+            <div className="imgenai-acct-row-main">
+              <div className="imgenai-acct-row-title">
+                <i className={`imgenai-acct-dot ${claudeCodeRun.canLaunch ? "is-ok" : showClaude ? "is-warn" : ""}`.trim()} aria-hidden="true" />
+                <span>Claude Code（Claude）</span>
+                {claudeCodeRun.canLaunch ? (
+                  <span className="imgenai-acct-pill is-claude">{L("已就绪", "Ready")}</span>
+                ) : showClaude ? (
+                  <span className="imgenai-acct-pill is-claude">{L("已开通", "Active")}</span>
+                ) : (
+                  <span className="imgenai-acct-pill is-muted">{L("未开通", "Inactive")}</span>
+                )}
+              </div>
+              <div className="imgenai-acct-row-desc">
+                {claudeCodeRun.canLaunch
+                  ? L("Claude Code 已就绪，可直接一键启动，或在接入配置里使用 Claude 桌面版。", "Claude Code ready — launch in one click, or open settings for the desktop app.")
+                  : showClaude
+                    ? L("Claude 已开通，到接入配置里安装 Claude Code 或接入 Claude 桌面版。", "Claude is active — open settings to install Claude Code or connect the desktop app.")
+                    : L("开通 Claude 专享档后，可免登录 Anthropic 一键启动 Claude Code 与 Claude 桌面版。", "Get the Claude plan to unlock Claude Code and Claude Desktop.")}
+              </div>
+            </div>
+            <div className="imgenai-acct-row-actions">
+              {claudeCodeRun.canLaunch ? (
+                <button
+                  className="imgenai-acct-btn is-sm is-claude"
+                  disabled={claudeCodeRun.busy}
+                  onClick={() => claudeCodeRun.onStart()}
+                  title={claudeCodeRun.hint}
+                  type="button"
+                >
+                  {claudeCodeRun.busy ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />}
+                  {L("启动 Claude Code", "Launch Claude Code")}
+                </button>
+              ) : null}
+              <button
+                className="imgenai-acct-btn is-sm"
+                onClick={() => onNavigate("claudeConnect")}
                 type="button"
               >
                 {L("接入配置", "Settings")}

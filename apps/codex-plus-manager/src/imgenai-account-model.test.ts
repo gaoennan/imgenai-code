@@ -17,6 +17,11 @@ import {
   quotaPercent,
   shouldAutoSyncKey,
   sidebarAccountTitle,
+  isCurrentPlan,
+  onlyOtherPools,
+  plansFor,
+  requestPlan,
+  takeRequestedPlan,
   type ImgenaiSubscription,
 } from "./imgenai-account-model.ts";
 
@@ -31,7 +36,9 @@ test("档位目录与最新线上定价及专业档 $80/天保持一致", () => 
   assert.match(pro.desc, /\$80/);
   assert.ok(max);
   assert.equal(max.cap, 100);
-  assert.equal(max.gemCap, 50);
+  assert.equal(max.gemCap, 70);
+  assert.deepEqual(IMGENAI_PLANS.map((plan) => plan.key), ["paid", "gemini_std", "pro", "gemini", "max", "claude"]);
+  assert.match(IMGENAI_PLANS.find((plan) => plan.key === "gemini_std")!.desc, /\$30/);
 });
 
 test("手机号脱敏、金额格式化与双池判定边界正确", () => {
@@ -105,6 +112,62 @@ test("套餐续费、补差升级、同价互切与禁止降档状态计算准�
   const down = describePlanAction(proSub, paidPlan);
   assert.equal(down.kind, "downgrade");
   assert.equal(down.disabled, true);
+});
+
+test("套餐额度以网站返回的为准，Claude 只在网站开放购买时列出", () => {
+  assert.equal(plansFor(null).some((plan) => plan.key === "claude"), false);
+  const plans = plansFor({ claude_can_buy: true, claude_plan: { price: 138, cap_usd: 90 }, gemini_plan_cap_usd: 80, gemini_std_cap_usd: 40 });
+  const find = (key: string) => plans.find((plan) => plan.key === key)!;
+  assert.equal(find("claude").price, 138);
+  assert.match(find("claude").desc, /\$90/);
+  assert.equal(find("gemini_std").desc, "独立 Gemini $40/天");
+  assert.equal(find("gemini").gemCap, 80);
+  assert.equal(find("max").desc, "GPT $100 + Gemini $80/天");
+  assert.equal(find("paid").desc, "GPT $35/天");
+});
+
+test("Claude 专享档和其他档位互不影响：只有开通和续费，不参与补差与降档", () => {
+  const claude = IMGENAI_PLANS.find((plan) => plan.key === "claude")!;
+  const max: ImgenaiSubscription = { active: true, tier: "max", claude_can_buy: true, claude_active: false };
+  assert.equal(describePlanAction(max, claude).kind, "subscribe");
+  assert.equal(describePlanAction(max, claude).amount, 128);
+
+  const both: ImgenaiSubscription = { ...max, claude_active: true, claude_expire_at: "2027-01-20T00:00:00.000Z" };
+  assert.equal(describePlanAction(both, claude).kind, "renew");
+  assert.match(describePlanCardSubtitle(both, claude), /^已开通，2027/);
+  assert.equal(isCurrentPlan(both, "max"), true);
+  assert.equal(defaultSelectedPlan(both), "max");
+
+  const only: ImgenaiSubscription = { active: false, claude_active: true };
+  assert.equal(defaultSelectedPlan(only), "claude");
+  assert.equal(isCurrentPlan(only, "paid"), false);
+  assert.equal(onlyOtherPools(only), true);
+  assert.equal(onlyOtherPools({ active: true, tier: "gemini_std", gemini_eligible: true, gemini_daily_cap_usd: 30 }), true);
+  assert.equal(onlyOtherPools({ ...max, daily_cap_usd: 100, claude_active: true }), false);
+  assert.equal(onlyOtherPools(null), false);
+});
+
+test("Gemini 标准档：和标准档同价免费互切，可补差价升档", () => {
+  const plan = (key: string) => IMGENAI_PLANS.find((item) => item.key === key)!;
+  const std: ImgenaiSubscription = {
+    active: true,
+    tier: "gemini_std",
+    gemini_eligible: true,
+    gemini_daily_cap_usd: 30,
+    upgrades: { gemini: { price: 36 }, pro: { price: 36, is_cross_line: true }, max: { price: 96 } },
+    switches: { paid: { allowed: true, cooldown_days: 30 } },
+  };
+  assert.equal(defaultSelectedPlan(std), "gemini_std");
+  assert.equal(describePlanAction(std, plan("gemini_std")).kind, "renew");
+  assert.equal(describePlanAction(std, plan("paid")).kind, "switch");
+  assert.equal(describePlanAction(std, plan("gemini")).amount, 36);
+  assert.equal(hasGptPool(std), false);
+});
+
+test("从 Claude 页点「去开通」只预选一次", () => {
+  requestPlan("claude");
+  assert.equal(takeRequestedPlan(), "claude");
+  assert.equal(takeRequestedPlan(), null);
 });
 
 test("原生账户页替代 iframe 入口，且全站配色令牌收口、清除电光紫硬编码", () => {
@@ -190,4 +253,14 @@ test("用量页服务端今日已用：单池/双池/回退与中英文格式正
   assert.equal(max?.value, "$24.75");
   assert.equal(max?.hint, "GPT $20.50 · Gem $4.25");
   assert.match(max?.title ?? "", /GPT 剩余 \$79\.50\/\$100 · Gem 剩余 \$45\.75\/\$50/);
+
+  const claude: ImgenaiSubscription = { claude_active: true, claude_daily_cap_usd: 70, claude_daily_used_usd: 10, claude_daily_remaining_usd: 60 };
+  assert.deepEqual(formatImgenaiTodaySpend(claude), {
+    value: "$10.00",
+    hint: "Claude 剩余 $60.00 / $70",
+    title: "imgenai 服务端实时统计 · Claude 剩余 $60.00 / $70",
+  });
+  const stacked = formatImgenaiTodaySpend({ ...claude, active: true, tier: "pro", daily_cap_usd: 80, daily_used_usd: 5, daily_remaining_usd: 75, gemini_eligible: false });
+  assert.equal(stacked?.value, "$15.00");
+  assert.equal(stacked?.hint, "GPT $5.00 · Claude $10.00");
 });

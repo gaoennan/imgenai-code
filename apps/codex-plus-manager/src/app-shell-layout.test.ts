@@ -94,10 +94,10 @@ test("主侧栏仅一条，各路由只选中所属入口，引导锚点唯一",
   const home = render("home");
   // Computer Use 的平台可见性和顺序由 settings-scope 覆盖。
   const nav = views(home).filter(({ props }) => props["data-nav"] && props["data-nav"] !== "computerUse");
-  // imgenai：Agent 分组末尾多一行 Antigravity（data-nav="antigravity"）。
-  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "工具与提示词", "会话", "用量", "本地服务", "Antigravity"]);
+  // imgenai：Agent 分组末尾多 Antigravity 与 Claude Code 两行。
+  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "工具与提示词", "会话", "用量", "本地服务", "Antigravity", "Claude Code"]);
   nav.forEach(({ props }) => props.onClick());
-  assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway", "antigravity"]);
+  assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway", "antigravity", "claudeConnect"]);
   assert.deepEqual(routes.localServiceRoutes, ["gateway", "gatewayRouting"]);
   assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse"]);
   assert.equal(routes.navAliasRoute.requestLog, "gatewayUsage");
@@ -127,8 +127,8 @@ test("当前 Agent 再点只折叠，切换后展开，收起列表不可聚焦�
     return lists.filter(({ props }) => !props.inert).flatMap((item) => byClass(item, "cx-side-subitem").map(({ props }) => props["data-agent-page"]));
   };
   const codex = render("relay");
-  // imgenai：Codex、Claude Code、Claude Desktop 之后还有 Antigravity 一行。
-  assert.equal(buttons(codex).length, 4);
+  // imgenai：Codex、Claude Code、Claude Desktop 之后还有 Antigravity 与 imgenai 的 Claude Code 两行。
+  assert.equal(buttons(codex).length, 5);
   assert.equal(buttons(codex)[0]["aria-expanded"], true);
   assert.equal(pages(codex)[0], "relay");
   for (const page of ["userScripts", "enhance", "pluginMarket", "weixin", "multiLaunch"]) assert.ok(pages(codex).includes(page), page);
@@ -160,8 +160,8 @@ test("接入状态点表示接入方式，不随运行进程改变", () => {
   assert.deepEqual(tones(true), []);
   const agent = { agent: "claude", enabled: true };
   api.publishGatewayPayload({ ...gatewayData(), agents: [agent] });
-  // imgenai：接入本地服务后 Antigravity 行也显示状态点，没有 Gemini 密钥时是 off。
-  for (const running of [false, true]) assert.deepEqual(tones(running), ["direct", "ok", "off", "off"]);
+  // imgenai：接入本地服务后 Antigravity 与 Claude Code 行也显示状态点，没开通时是 off。
+  for (const running of [false, true]) assert.deepEqual(tones(running), ["direct", "ok", "off", "off", "off"]);
   api.publishGatewayPayload({ ...gatewayData(), agents: [{ ...agent, enabled: false }] });
   assert.deepEqual(tones(false), []);
 });
@@ -708,8 +708,8 @@ test("侧栏只有桌面 Agent 能启停，Claude 残留本地进程可停止，
     const claudeAttached = evaluate(initial("claudeAttached"), { claudeRunStatus });
     const claudeRun = evaluate(initial("claudeRun"), { claudeAttached, claudeRunStatus, claudeLocalRunBusy: false, claudeLocalRunAction: (action: string) => calls.push(action) });
     const buttons = byClass(render("relay", { claudeRun }), "cx-side-run");
-    // imgenai：Antigravity 行也有启动键，排在最后。
-    assert.equal(buttons.length, 3);
+    // imgenai：Antigravity 与 Claude Code 行也有启动键，排在最后。
+    assert.equal(buttons.length, 4);
     return buttons[1].props;
   };
   const blocked = run({ claudeRunning: true });

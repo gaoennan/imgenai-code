@@ -323,11 +323,12 @@
   // 档位只用于展示与选择，实际金额由网站后端按档位与剩余天数计算。
   const PLANS = [
     { key: "paid", name: "标准档", price: 68, cap: 35, gemCap: 0, desc: "GPT $35/天" },
+    { key: "gemini_std", name: "Gemini 标准档", price: 68, cap: 0, gemCap: 30, desc: "独立 Gemini $30/天", gem: true },
     { key: "pro", name: "专业档", price: 128, cap: 80, gemCap: 0, desc: "GPT $80/天" },
-    { key: "gemini", name: "Gemini 专享档", price: 128, cap: 0, gemCap: 50, desc: "独立 Gemini $50/天", gem: true },
-    { key: "max", name: "旗舰档", price: 228, cap: 100, gemCap: 50, desc: "GPT $100 + Gemini $50/天", gem: true },
+    { key: "gemini", name: "Gemini 专享档", price: 128, cap: 0, gemCap: 70, desc: "独立 Gemini $70/天", gem: true },
+    { key: "max", name: "旗舰档", price: 228, cap: 100, gemCap: 70, desc: "GPT $100 + Gemini $70/天", gem: true },
   ];
-  const TIER_PRICE = { trial: 0, paid: 68, pro: 128, gemini: 128, max: 228 };
+  const TIER_PRICE = { trial: 0, paid: 68, gemini_std: 68, pro: 128, gemini: 128, max: 228 };
   let state = { sub: null, user: null, accounts: [], plan: "paid", planPicked: false, order: null, poll: null, busy: false };
   const accountLabel = (account) => {
     const phone = maskPhone(account?.phone || "");

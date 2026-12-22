@@ -61,7 +61,7 @@ imgenai Code 是 [imgenai](https://imgenai.net) 的桌面客户端，在开源�
 | **Claude 桌面版** | 点「接入并打开」自动配好线路，不用登录 Anthropic 账号，随时可以恢复原设置 |
 | **离线安装包** | 页面里提供 Claude 桌面版的官方离线安装包，约 2.5 GB，国内直连下载，对话要用的组件都在里面。装过普通版的先卸载再装 |
 | **额度与渠道** | 查看今日剩余的 Claude 额度，切换渠道 |
-| **开通条件** | 需要 1.4.5 及以上版本，并在 imgenai.net 开通 Claude 专享档 |
+| **开通条件** | 需要 1.4.5 及以上版本，并开通 Claude 专享档，在客户端的「imgenai 账户」页或 imgenai.net 都可以开通 |
 
 ### Antigravity（Gemini 4）
 

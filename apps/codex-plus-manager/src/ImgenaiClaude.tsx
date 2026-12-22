@@ -2,7 +2,7 @@
  * imgenai：侧栏「Claude Code」专属页面。
  *
  * 和 `ImgenaiAntigravity.tsx` 一样走内置拓展 `imgenai-account` 的 Rust 后台，不新增 Tauri 命令。
- * 网站对当前账号开放了 Claude 专享档（`visible`）时侧栏才出现这个入口；价格、额度、渠道都以网站返回的为准。
+ * 入口和 Codex、Antigravity 一样一直显示，没开通时引导到账户页；价格、额度、渠道都以网站返回的为准。
  */
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -11,6 +11,7 @@ import { Copy, Download, ExternalLink, FolderOpen, Loader2, Play, RefreshCw } fr
 import { getLanguage } from "./i18n";
 import { AGENT_ICONS, type Notify } from "./gateway-ui";
 import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
+import { requestPlan } from "./imgenai-account-model";
 import { IMGENAI_ACCOUNT_KEY } from "./imgenai-guide-model";
 import "./ImgenaiAntigravity.css";
 
@@ -53,8 +54,6 @@ type ClaudePlan = {
 export type ClaudeStatus = {
   ok?: boolean;
   loggedIn?: boolean;
-  /** 网站对这个账号开放了 Claude 专享档。 */
-  visible?: boolean;
   /** 已开通且没到期。 */
   available?: boolean;
   plan?: ClaudePlan;
@@ -96,31 +95,71 @@ function readFolder(): string {
   }
 }
 
-export type ClaudeSidebarEntry = { active: boolean; hint: string };
+export type ClaudeSidebarRun = {
+  /** 当前账号开通着 Claude 专享档。 */
+  available: boolean;
+  busy: boolean;
+  canLaunch: boolean;
+  hint: string;
+  onStart: () => void;
+};
 
-/** 侧栏 Claude Code 行：账号没开通时返回 null，不显示。只在切到这些页面或账号变了时刷新，不轮询。 */
-export function useClaudeSidebarEntry(route: string, accountRevision = 0): ClaudeSidebarEntry | null {
+/** 侧栏和账户页 Claude Code 行的状态与快捷启动。行本身一直显示，只在切到这些页面或账号变了时刷新，不轮询。 */
+export function useClaudeSidebarRun(
+  notify: (title: string, message: string, status?: Parameters<Notify>[2]) => void | Promise<void>,
+  route: string,
+  accountRevision = 0,
+): ClaudeSidebarRun {
   const [status, setStatus] = useState<ClaudeStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      const result = await callAccount<ClaudeStatus>("claudeStatus");
+      // 断网时保留上一次的结果，状态不要一会儿有一会儿没有。
+      if (result?.ok) setStatus(result);
+    } catch {
+      // 同上，保留上一次的结果。
+    }
+  }, []);
 
   useEffect(() => {
-    if (route !== "home" && route !== "account" && route !== "claudeConnect") return;
-    let stale = false;
-    callAccount<ClaudeStatus>("claudeStatus")
-      .then((result) => {
-        // 断网时保留上一次的结果，入口不要一会儿有一会儿没有。
-        if (!stale && result?.ok) setStatus(result);
-      })
-      .catch(() => {});
-    return () => {
-      stale = true;
-    };
-  }, [route, accountRevision]);
+    if (route === "home" || route === "account" || route === "claudeConnect" || route === "extension") {
+      void refresh();
+    }
+  }, [route, accountRevision, refresh]);
 
-  if (!status?.visible) return null;
-  return {
-    active: status.lineActive === true,
-    hint: status.lineActive ? L("Claude Code（已走 imgenai 线路）", "Claude Code (using imgenai)") : TITLE,
-  };
+  const loggedIn = status?.loggedIn === true;
+  const available = loggedIn && status?.available === true;
+  const canLaunch = available && Boolean(status?.cliPath);
+
+  const hint = !status
+    ? TITLE
+    : !loggedIn
+      ? L("请先登录 imgenai 账号", "Sign in to imgenai first")
+      : !available
+        ? L("当前账号未开通 Claude 专享档，点此查看", "Claude plan not active — open details")
+        : !status.cliPath
+          ? L("未检测到 Claude Code，点此安装或使用桌面版", "Claude Code not found — open setup")
+          : L("启动 Claude Code（imgenai 线路）", "Launch Claude Code (imgenai)");
+
+  const onStart = useCallback(() => {
+    if (busy || !canLaunch) return;
+    setBusy(true);
+    void (async () => {
+      try {
+        const result = await callAccount<ActionResult>("launchClaude", { cwd: readFolder() });
+        void notify(TITLE, result?.message || (result?.ok ? L("已启动", "Launched") : L("启动失败", "Failed to launch")), result?.ok ? "ok" : "failed");
+      } catch (error) {
+        void notify(TITLE, String((error as Error)?.message || error), "failed");
+      } finally {
+        setBusy(false);
+        void refresh();
+      }
+    })();
+  }, [busy, canLaunch, notify, refresh]);
+
+  return { available, busy, canLaunch, hint, onStart };
 }
 
 export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; onOpenAccount: () => void }) {
@@ -200,7 +239,10 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
     }
   };
 
-  const openPlanPage = () => void callAccount("openSite", { hash: "claude" }).catch(() => {});
+  const openPlanPage = () => {
+    requestPlan("claude");
+    onOpenAccount();
+  };
 
   const pickFolder = async () => {
     try {
@@ -297,8 +339,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
             ) : null}
             {status && loggedIn && plan.canBuy ? (
               <button className={available ? "imgenai-agy-btn" : "imgenai-agy-btn is-primary"} onClick={openPlanPage} type="button">
-                <span>{available ? L("续费", "Renew") : L("去官网开通", "Subscribe on the website")}</span>
-                <ExternalLink size={13} />
+                {available ? L("续费", "Renew") : L("去开通", "Subscribe")}
               </button>
             ) : null}
             {available && installed ? (

@@ -619,7 +619,7 @@ impl Account {
         }))
     }
 
-    /// kind = subscription（plan 为网站套餐列表里的代号）或 pack（加油包，packTarget 为 gpt / gemini）。
+    /// kind = subscription（plan 为网站套餐列表里的代号）或 pack（加油包，packTarget 为 gpt / gemini，packKey 为网站加油包列表里的规格代号，不带就是默认规格）。
     /// 金额由网站后端按档位计算，这里不传价格。
     async fn create_order(&self, params: &Value) -> ApiResult<Value> {
         let body = order_request_body(params)?;
@@ -1460,7 +1460,15 @@ fn order_request_body(params: &Value) -> ApiResult<Value> {
         } else {
             "gpt"
         };
-        Ok(json!({ "type": "relay_pack", "packTarget": target }))
+        let mut body = json!({ "type": "relay_pack", "packTarget": target });
+        // 规格代号来自网站的加油包列表；没带就是网站的默认规格，格式不对不下单，不能悄悄换成别的规格。
+        if params.get("packKey").is_some_and(|value| !value.is_null()) {
+            let Some(pack) = plan_key(params, "packKey") else {
+                return Err(ApiError::code("请重新选择加油包", "INVALID_INPUT"));
+            };
+            body["packKey"] = json!(pack);
+        }
+        Ok(body)
     } else {
         let Some(plan) = plan_key(params, "plan") else {
             return Err(ApiError::code("请重新选择套餐", "INVALID_INPUT"));
@@ -1657,5 +1665,15 @@ mod tests {
         }
         assert_eq!(body(json!({ "kind": "pack" })), Some(json!({ "type": "relay_pack", "packTarget": "gpt" })));
         assert_eq!(body(json!({ "kind": "pack", "packTarget": "gemini" })), Some(json!({ "type": "relay_pack", "packTarget": "gemini" })));
+        for target in ["gpt", "gemini"] {
+            assert_eq!(
+                body(json!({ "kind": "pack", "packTarget": target, "packKey": "plus" })),
+                Some(json!({ "type": "relay_pack", "packTarget": target, "packKey": "plus" }))
+            );
+        }
+        assert_eq!(body(json!({ "kind": "pack", "packKey": null })), Some(json!({ "type": "relay_pack", "packTarget": "gpt" })));
+        for pack in [json!(""), json!("Plus"), json!("a/b"), json!(130)] {
+            assert_eq!(body(json!({ "kind": "pack", "packKey": pack })), None);
+        }
     }
 }

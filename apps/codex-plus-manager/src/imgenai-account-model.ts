@@ -69,6 +69,28 @@ export function plansFor(sub: ImgenaiSubscription | null | undefined): ImgenaiPl
   return (fromSite.length ? fromSite : IMGENAI_PLANS).filter((plan) => !plan.stackable || sub?.claude_can_buy === true);
 }
 
+/** 网站返回的在售加油包规格。 */
+export type ImgenaiServerPack = { key?: string; usd?: number; price?: number };
+
+export type ImgenaiPack = {
+  /** 规格代号，由网站决定。空串表示网站没给规格列表，下单时不带规格。 */
+  key: string;
+  usd: number;
+  price: number;
+  /** 每元得到的额度比第一种多。 */
+  better: boolean;
+};
+
+/** 能买的加油包规格，以网站返回的为准；网站没给列表时用原来的单一规格。 */
+export function packsFor(sub: ImgenaiSubscription | null | undefined): ImgenaiPack[] {
+  const valid = (Array.isArray(sub?.packs) ? sub.packs : [])
+    .filter((pack) => /^[a-z0-9_]{1,32}$/.test(pack?.key ?? "") && usdOf(pack.usd) > 0 && usdOf(pack.price) > 0)
+    .map((pack) => ({ key: pack.key!, usd: usdOf(pack.usd), price: usdOf(pack.price) }));
+  const single = { key: "", usd: usdOf(sub?.pack_usd), price: usdOf(sub?.pack_price) };
+  const list = valid.length ? valid : single.usd > 0 && single.price > 0 ? [single] : [];
+  return list.map((pack) => ({ ...pack, better: pack.usd / pack.price > list[0].usd / list[0].price }));
+}
+
 let requestedPlan: ImgenaiPlanKey | null = null;
 
 /** 从别的页面点「去开通」时先记下想买的套餐，账户页打开后选中它。 */
@@ -153,6 +175,7 @@ export type ImgenaiSubscription = {
   pack_eligible?: boolean;
   pack_price?: number;
   pack_usd?: number;
+  packs?: ImgenaiServerPack[];
   pack_week_limit?: number;
   pack_week_bought?: number;
   pack_next_available_at?: string;

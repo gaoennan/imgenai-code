@@ -51,6 +51,7 @@ import {
   hasGemPool,
   hasGptPool,
   isCurrentPlan,
+  packsFor,
   plansFor,
   takeRequestedPlan,
   NO_SUBSCRIPTION_CODES,
@@ -282,6 +283,7 @@ export function ImgenaiAccountScreen({
 
   const [selectedPlan, setSelectedPlan] = useState<ImgenaiPlanKey>("paid");
   const plans = plansFor(sub);
+  const packs = packsFor(sub);
   const planPickedRef = useRef(false);
 
   const [phoneInput, setPhoneInput] = useState("");
@@ -310,6 +312,7 @@ export function ImgenaiAccountScreen({
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [paymentModal, setPaymentModal] = useState<PaymentModalState | null>(null);
+  const [packPicker, setPackPicker] = useState<{ target: "gpt" | "gemini"; key: string } | null>(null);
 
   const latestApiKeyRef = useRef(apiKey);
   latestApiKeyRef.current = apiKey;
@@ -498,19 +501,21 @@ export function ImgenaiAccountScreen({
 
   // Esc 关闭原生弹窗。
   useEffect(() => {
-    if (!paymentModal && !switcherOpen) return;
+    if (!paymentModal && !packPicker && !switcherOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (paymentModal) {
         setPaymentModal(null);
         void refreshAccount({ quietError: true });
+      } else if (packPicker) {
+        setPackPicker(null);
       } else if (switcherOpen) {
         setSwitcherOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paymentModal, switcherOpen, refreshAccount]);
+  }, [paymentModal, packPicker, switcherOpen, refreshAccount]);
 
   const afterAccountChange = useCallback(async (toastMessage?: string) => {
     planPickedRef.current = false;
@@ -873,7 +878,7 @@ export function ImgenaiAccountScreen({
     await refreshAccount();
   };
 
-  const startPayment = async (params: { kind: "subscription"; plan: ImgenaiPlanKey } | { kind: "pack"; packTarget: "gpt" | "gemini" }) => {
+  const startPayment = async (params: { kind: "subscription"; plan: ImgenaiPlanKey } | { kind: "pack"; packTarget: "gpt" | "gemini"; packKey?: string }) => {
     const actionKey = params.kind === "pack" ? `pack-${params.packTarget}` : "buy-plan";
     setBusyAction(actionKey);
     const result = await callImgenaiAccount<CreateOrderResult>("createOrder", params);
@@ -887,13 +892,16 @@ export function ImgenaiAccountScreen({
       ? (plans.find((plan) => plan.key === params.plan) ?? plans[0])
       : plans[0];
     const upgrade = params.kind === "subscription" ? planUpgradeOf(sub, chosen.key) : null;
+    const pack = params.kind === "pack" ? (packs.find((item) => item.key === (params.packKey ?? "")) ?? packs[0]) : undefined;
+    const packUsd = pack ? `$${pack.usd} ` : "";
     const amount = params.kind === "pack"
-      ? (sub?.pack_price ?? null)
+      ? (pack?.price ?? null)
       : upgrade ? upgrade.price : chosen.price;
     const title = params.kind === "pack"
-      ? (params.packTarget === "gemini" ? L("购买 Gemini 加油包", "Gemini Boost Pack") : L("购买 GPT 加油包", "GPT Boost Pack"))
+      ? (params.packTarget === "gemini" ? L(`购买 ${packUsd}Gemini 加油包`, `${packUsd}Gemini Boost Pack`) : L(`购买 ${packUsd}GPT 加油包`, `${packUsd}GPT Boost Pack`))
       : describePlanAction(sub, chosen).payLabel;
 
+    setPackPicker(null);
     setPaymentModal({
       tradeOrderId: String(result.tradeOrderId ?? ""),
       paymentUrl: String(result.paymentUrl ?? ""),
@@ -904,6 +912,15 @@ export function ImgenaiAccountScreen({
       statusText: L("请使用微信扫码，支付完成后会自动刷新到账。", "Scan with WeChat to pay — status refreshes automatically."),
       timedOut: false,
     });
+  };
+
+  const buyPack = (target: "gpt" | "gemini", key: string) =>
+    startPayment({ kind: "pack", packTarget: target, ...(key ? { packKey: key } : {}) });
+
+  /** 只有一种规格时直接下单，有多种时先让用户选。 */
+  const openPackPicker = (target: "gpt" | "gemini") => {
+    if (packs.length > 1) setPackPicker({ target, key: packs[0].key });
+    else void buyPack(target, packs[0]?.key ?? "");
   };
 
   const handlePlanSubmit = async () => {
@@ -1504,8 +1521,8 @@ export function ImgenaiAccountScreen({
   const canPack = Boolean(sub?.can_buy_pack);
   const hasGptPackBtn = active && sub?.gpt_included !== false && gptCap > 0 && (canPack || Boolean(sub?.pack_eligible));
   const hasGemPackBtn = active && Boolean(sub?.gemini_eligible) && (canPack || Boolean(sub?.pack_eligible));
-  const packPriceText = sub?.pack_price != null ? `¥${sub.pack_price}` : "";
-  const packUsdText = sub?.pack_usd != null ? formatUsd(sub.pack_usd) : "";
+  const packPriceText = packs.map((pack) => L(`¥${pack.price} 得 $${pack.usd}`, `¥${pack.price} / $${pack.usd}`)).join(L("，", ", "));
+  const pickedPack = packPicker ? (packs.find((pack) => pack.key === packPicker.key) ?? packs[0]) : undefined;
   const packWeeklyText = sub?.pack_week_limit && sub.pack_week_limit < 100
     ? L(`近 7 天已买 ${Number(sub.pack_week_bought) || 0}/${sub.pack_week_limit} 次`, `${Number(sub.pack_week_bought) || 0}/${sub.pack_week_limit} bought in 7d`)
     : "";
@@ -1639,7 +1656,7 @@ export function ImgenaiAccountScreen({
                       <button
                         className="imgenai-acct-btn is-sm"
                         disabled={!canPack || busyAction !== null}
-                        onClick={() => void startPayment({ kind: "pack", packTarget: "gpt" })}
+                        onClick={() => openPackPicker("gpt")}
                         title={!canPack && sub?.pack_next_available_at ? L(`下次可买：${formatCnDate(sub.pack_next_available_at)}`, `Next available: ${formatCnDate(sub.pack_next_available_at)}`) : undefined}
                         type="button"
                       >
@@ -1668,7 +1685,7 @@ export function ImgenaiAccountScreen({
                   <span>
                     {gptPack > 0
                       ? L(`GPT 加油包余 ${formatUsd(gptPack)}${sub?.pack_frozen ? "（已冻结，切回或续费 GPT 档后恢复）" : "（0 点不清零）"}`, `Boost pack ${formatUsd(gptPack)}${sub?.pack_frozen ? " (frozen)" : ""}`)
-                      : (packPriceText && hasGptPackBtn ? L(`加油包 ${packPriceText} 得 ${packUsdText}${packWeeklyText ? ` · ${packWeeklyText}` : ""}`, `Pack ${packPriceText} / ${packUsdText}`) : L("当日额度用完后自动消耗加油包", "Boost pack activates after daily quota"))}
+                      : (packPriceText && hasGptPackBtn ? L(`加油包 ${packPriceText}${packWeeklyText ? ` · ${packWeeklyText}` : ""}`, `Pack ${packPriceText}`) : L("当日额度用完后自动消耗加油包", "Boost pack activates after daily quota"))}
                   </span>
                 </div>
                 {gptCards > 0 && (sub?.reset_card_used_today || sub?.reset_card_next_expire_at) ? (
@@ -1696,7 +1713,7 @@ export function ImgenaiAccountScreen({
                       <button
                         className="imgenai-acct-btn is-sm"
                         disabled={!canPack || busyAction !== null}
-                        onClick={() => void startPayment({ kind: "pack", packTarget: "gemini" })}
+                        onClick={() => openPackPicker("gemini")}
                         title={!canPack && sub?.pack_next_available_at ? L(`下次可买：${formatCnDate(sub.pack_next_available_at)}`, `Next available: ${formatCnDate(sub.pack_next_available_at)}`) : undefined}
                         type="button"
                       >
@@ -2159,6 +2176,64 @@ export function ImgenaiAccountScreen({
       ) : null}
 
       {/* 原生微信扫码支付 Modal */}
+      {packPicker && pickedPack ? createPortal(
+        <div
+          className="imgenai-acct-backdrop"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setPackPicker(null);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label={packPicker.target === "gemini" ? L("购买 Gemini 加油包", "Gemini Boost Pack") : L("购买 GPT 加油包", "GPT Boost Pack")}
+        >
+          <div className="imgenai-acct-modal">
+            <div className="imgenai-acct-modal-head">
+              <h3>{packPicker.target === "gemini" ? L("购买 Gemini 加油包", "Gemini Boost Pack") : L("购买 GPT 加油包", "GPT Boost Pack")}</h3>
+              <button aria-label={L("关闭", "Close")} className="imgenai-acct-modal-close" onClick={() => setPackPicker(null)} type="button">
+                <X size={15} />
+              </button>
+            </div>
+            <div className="imgenai-acct-modal-body">
+              <div className="imgenai-acct-packs">
+                {packs.map((pack) => (
+                  <button
+                    key={pack.key}
+                    aria-pressed={pack.key === pickedPack.key}
+                    className={`imgenai-acct-plan ${packPicker.target === "gemini" ? "is-gem" : ""} ${pack.key === pickedPack.key ? "is-selected" : ""}`.trim()}
+                    onClick={() => setPackPicker({ target: packPicker.target, key: pack.key })}
+                    type="button"
+                  >
+                    <div className="imgenai-acct-plan-top">
+                      <span className="imgenai-acct-pack-usd imgenai-acct-tabular">${pack.usd}</span>
+                      {pack.better ? <span className="imgenai-acct-plan-tag">{L("更划算", "Better value")}</span> : null}
+                    </div>
+                    <span className="imgenai-acct-plan-price imgenai-acct-tabular">¥{pack.price}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="imgenai-acct-row-desc">
+                {L("当日额度用完后自动使用，0 点不清零，用完为止。", "Used automatically after the daily quota runs out. Never resets at midnight.")}
+              </div>
+            </div>
+            <div className="imgenai-acct-modal-foot">
+              <button className="imgenai-acct-btn" onClick={() => setPackPicker(null)} type="button">
+                {L("取消", "Cancel")}
+              </button>
+              <button
+                className="imgenai-acct-btn is-brand imgenai-acct-tabular"
+                disabled={!canPack || busyAction !== null}
+                onClick={() => void buyPack(packPicker.target, pickedPack.key)}
+                type="button"
+              >
+                {busyAction === `pack-${packPicker.target}` ? <Loader2 size={13} className="animate-spin" /> : null}
+                {L(`微信支付 ¥${pickedPack.price}`, `Pay ¥${pickedPack.price}`)}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      ) : null}
+
       {paymentModal ? createPortal(
         <div
           className="imgenai-acct-backdrop"

@@ -19,6 +19,7 @@ import {
   sidebarAccountTitle,
   isCurrentPlan,
   onlyOtherPools,
+  packsFor,
   plansFor,
   requestPlan,
   takeRequestedPlan,
@@ -140,6 +141,19 @@ test("套餐列表以网站返回的为准，网站上新或下架都不用更�
   assert.deepEqual(plansFor(null).map((plan) => plan.key), builtin);
   assert.deepEqual(plansFor({ claude_can_buy: false, plans: [] }).map((plan) => plan.key), builtin);
   assert.deepEqual(plansFor({ claude_can_buy: true, plans: [{ key: "../x", label: "x", price: 1 }, { key: "ok", price: 1 }] }).map((plan) => plan.key), [...builtin, "claude"]);
+});
+
+test("加油包规格从网站读取，网站没给列表时用原来的单一规格", () => {
+  const site = { pack_price: 9.9, pack_usd: 60, packs: [{ key: "std", usd: 60, price: 9.9 }, { key: "plus", usd: 130, price: 19.9 }] };
+  assert.deepEqual(packsFor(site), [
+    { key: "std", usd: 60, price: 9.9, better: false },
+    { key: "plus", usd: 130, price: 19.9, better: true },
+  ]);
+  const single = [{ key: "", usd: 60, price: 9.9, better: false }];
+  assert.deepEqual(packsFor({ pack_price: 9.9, pack_usd: 60 }), single);
+  // 内容不对的规格不显示，不能让用户点到下不了单的。
+  assert.deepEqual(packsFor({ pack_price: 9.9, pack_usd: 60, packs: [{ key: "../x", usd: 1, price: 1 }, { key: "free", usd: 10, price: 0 }, { key: "x" }] }), single);
+  assert.deepEqual(packsFor(null), []);
 });
 
 test("Claude 旗舰档：和旗舰档免费互切，GPT 不受影响；自带 Claude 时不再单独卖专享档", () => {

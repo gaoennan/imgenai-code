@@ -1180,9 +1180,22 @@ fn open_external(url: &str) -> ApiResult<()> {
     result.map_err(|error| ApiError::new(format!("无法打开浏览器：{error:#}")))
 }
 
+/// 已经是 `data:image/…;base64,…` 的图片。只认常见位图格式，内容必须是能解开的 base64。
+fn inline_image(url: &str) -> Option<&str> {
+    let (kind, data) = url.strip_prefix("data:image/")?.split_once(";base64,")?;
+    let valid = ["png", "jpeg", "gif", "webp"].contains(&kind)
+        && data.len() / 4 * 3 <= MAX_IMAGE_BYTES
+        && base64::engine::general_purpose::STANDARD.decode(data).is_ok_and(|bytes| !bytes.is_empty());
+    valid.then_some(url)
+}
+
 /// 支付二维码转成 data URL（管理器面板的 CSP 不放行外部图片）。支付平台的二维码地址会先 302 到
-/// 真正的图片，跟最多 3 次跳转。拿不到时返回空串，页面改为显示「在浏览器中打开」。
+/// 真正的图片，跟最多 3 次跳转。网站直接返回内嵌图片（微信、支付宝官方支付）时原样使用。
+/// 拿不到时返回空串，页面改为显示「在浏览器中打开」。
 async fn image_data_url(url: &str) -> String {
+    if let Some(inline) = inline_image(url) {
+        return inline.to_string();
+    }
     let mut current = url.to_string();
     for _ in 0..=MAX_IMAGE_REDIRECTS {
         if !is_http_url(&current) {
@@ -1651,6 +1664,24 @@ mod tests {
             "isRead": true,
             "createdAt": "2026-12-04T10:00:00Z",
         }));
+    }
+
+    #[tokio::test]
+    async fn payment_qr_accepts_inline_images_from_the_site() {
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(image_data_url(png).await, png);
+        // 不是图片、格式不对或没有内容的都当成没有二维码，页面改为显示「在浏览器打开」。
+        for bad in [
+            "",
+            "data:image/png;base64,",
+            "data:image/png;base64,***",
+            "data:image/svg+xml;base64,iVBORw0KGgo=",
+            "data:text/html;base64,iVBORw0KGgo=",
+            "data:image/png,iVBORw0KGgo=",
+            "file:///etc/hosts",
+        ] {
+            assert_eq!(image_data_url(bad).await, "", "{bad}");
+        }
     }
 
     #[test]

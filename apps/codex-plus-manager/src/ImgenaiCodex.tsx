@@ -22,7 +22,7 @@ import {
   type GatewayPoolEntry,
   type GatewayResult,
 } from "./gateway-model";
-import { codexUsesImgenai, imgenaiCodexBinding, imgenaiEntry } from "./imgenai-guide-model";
+import { codexUsesImgenai, imgenaiCnEntry, imgenaiCodexBinding, imgenaiEntry } from "./imgenai-guide-model";
 import { callImgenaiAccount, type ImgenaiAccountSnapshot } from "./ImgenaiAccountStore";
 import type { CodexAccountRun } from "./ImgenaiAccountScreen";
 import type { Notify } from "./gateway-ui";
@@ -82,12 +82,20 @@ export function ImgenaiCodexPage({
 
   const entry = imgenaiEntry(gatewayPayload);
   const models = chatModelsOf(entry);
+  const cnEntry = imgenaiCnEntry(gatewayPayload);
+  /** 默认模型可选的：GPT 在前，充过值的账号后面跟着国产模型。 */
+  const modelOptions = [
+    ...models.map((model) => ({ value: `${entry?.id}/${model}`, label: model })),
+    ...chatModelsOf(cnEntry).map((model) => ({ value: `${cnEntry?.id}/${model}`, label: L(`国产 · ${model}`, `CN · ${model}`) })),
+  ];
   const loggedIn = account.loggedIn;
-  const hasKey = Boolean(apiKey.trim()) || Boolean(entry);
+  const hasKey = Boolean(apiKey.trim()) || Boolean(entry) || Boolean(cnEntry);
   const connected = codexUsesImgenai(gatewayPayload);
   const codexAgent = gatewayPayload?.agents.find((item) => item.agent === "codex") ?? null;
   const currentModelFull = codexAgent?.defaultModel?.trim() || "";
-  const currentModelShort = connected ? stripProviderPrefix(currentModelFull, entry?.id) : "";
+  const currentModelOption = !connected ? undefined
+    : modelOptions.find((option) => option.value === currentModelFull)
+      ?? modelOptions.find((option) => stripProviderPrefix(option.value, undefined) === stripProviderPrefix(currentModelFull, entry?.id));
 
   const codexFound = overview?.codex_app?.status === "found";
   const codexPath = overview?.codex_app?.path || "";
@@ -123,8 +131,12 @@ export function ImgenaiCodexPage({
     if (busy) return;
     setBusy(true);
     try {
-      const current = !imgenaiEntry(gatewayPayload) ? await loadLatestPayload() : gatewayPayload;
-      const targetEntry = imgenaiEntry(current);
+      const entryOf = (payload: GatewayPayload | null) => {
+        const cn = imgenaiCnEntry(payload);
+        return cn && (targetModel ? targetModel.startsWith(`${cn.id}/`) : !imgenaiEntry(payload)) ? cn : imgenaiEntry(payload);
+      };
+      const current = !entryOf(gatewayPayload) ? await loadLatestPayload() : gatewayPayload;
+      const targetEntry = entryOf(current);
       if (!current || !targetEntry) {
         void notify(L("还不能接入 Codex", "Can't connect Codex yet"), L("没找到 imgenai 供应商，请先在「imgenai 账户」确认 GPT 订阅已开通。", "imgenai provider not found — verify your GPT subscription in imgenai Account."), "warning");
         return;
@@ -136,12 +148,13 @@ export function ImgenaiCodexPage({
         const previous = current.gateway.bindings.codex;
         const draft = draftFromBinding(previous);
         draft.poolExclude = draft.poolExclude.filter((id) => id !== targetEntry.id);
-        const qualified = `${targetEntry.id}/${targetModel}`;
+        const model = stripProviderPrefix(targetModel, targetEntry.id);
+        const qualified = `${targetEntry.id}/${model}`;
         const item = pickerSections(current, "", () => "", draft.poolExclude)
           .flatMap((section) => section.items)
-          .find((candidate) => candidate.providerModel === qualified || candidate.model === targetModel);
+          .find((candidate) => candidate.providerModel === qualified || candidate.model === model);
         if (!item) {
-          void notify(L("切换模型失败", "Failed to switch model"), L(`模型列表里未找到 ${targetModel}`, `${targetModel} not found in model list`), "warning");
+          void notify(L("切换模型失败", "Failed to switch model"), L(`模型列表里未找到 ${model}`, `${model} not found in model list`), "warning");
           return;
         }
         const nextDraft = { ...draft, model: item.providerModel ?? item.model };
@@ -151,7 +164,7 @@ export function ImgenaiCodexPage({
           return;
         }
         bindingToSave = bindingFromDraft(nextDraft, previous, item);
-        chosenLabel = targetModel;
+        chosenLabel = model;
       } else {
         const plan = imgenaiCodexBinding(current);
         if ("error" in plan) {
@@ -182,6 +195,21 @@ export function ImgenaiCodexPage({
       setBusy(false);
     }
   };
+
+  const modelCards = [
+    {
+      id: entry?.id,
+      models,
+      title: L("可用 GPT 模型（点击直接设为默认）", "Available GPT models (click to set default)"),
+      detail: L("全部支持原生 Responses 协议、高缓存命中率与 Fast 加速档位", "Supports native Responses protocol, prompt caching, and Fast mode"),
+    },
+    {
+      id: cnEntry?.id,
+      models: chatModelsOf(cnEntry),
+      title: L("可用国产模型（点击直接设为默认）", "Available Chinese models (click to set default)"),
+      detail: L("按实际用量扣国产模型余额，不占用套餐额度，使用时保持 imgenai Code 打开", "Billed to your separate balance; keep imgenai Code open while using them"),
+    },
+  ];
 
   const maskedKey = apiKey.trim() ? `${apiKey.trim().slice(0, 6)}…${apiKey.trim().slice(-4)}` : "";
 
@@ -287,22 +315,22 @@ export function ImgenaiCodexPage({
                 <div className="imgenai-agy-row-label">{L("默认模型", "Default model")}</div>
                 <div className="imgenai-agy-row-detail">
                   {connected
-                    ? L("新对话默认使用该 GPT 模型，在 Codex 输入框下方也可随时切换其它 imgenai 模型。", "Used for new chats in Codex; you can also switch models inside Codex anytime.")
+                    ? L("新对话默认使用该模型，在 Codex 输入框下方也可随时切换其它 imgenai 模型。", "Used for new chats in Codex; you can also switch models inside Codex anytime.")
                     : L("选择任意模型后会自动将 Codex 接入 imgenai 网关。", "Picking a model automatically connects Codex to imgenai.")}
                 </div>
               </div>
               <AppSelect
                 ariaLabel={L("默认模型", "Default model")}
                 className="imgenai-agy-select imgenai-agy-mono"
-                disabled={busy || models.length === 0}
+                disabled={busy || modelOptions.length === 0}
                 menuWidth={220}
                 onChange={(chosen) => {
                   if (chosen) void applyModelBinding(chosen);
                 }}
-                options={models.map((model) => ({ value: model, label: model }))}
+                options={modelOptions}
                 placeholder={L("请选择默认模型…", "Select a default model…")}
                 size="sm"
-                value={currentModelShort && models.includes(currentModelShort) ? currentModelShort : ""}
+                value={currentModelOption?.value ?? ""}
               />
             </div>
 
@@ -358,25 +386,23 @@ export function ImgenaiCodexPage({
         </div>
       </div>
 
-      {models.length > 0 ? (
-        <div className="imgenai-agy-card">
+      {modelCards.map((card) => card.models.length > 0 ? (
+        <div className="imgenai-agy-card" key={card.title}>
           <div className="imgenai-agy-head" style={{ paddingBottom: 12 }}>
             <div>
-              <div className="imgenai-agy-row-label">{L("可用 GPT 模型（点击直接设为默认）", "Available GPT models (click to set default)")}</div>
-              <div className="imgenai-agy-sub">
-                {L("全部支持原生 Responses 协议、高缓存命中率与 Fast 加速档位", "Supports native Responses protocol, prompt caching, and Fast mode")}
-              </div>
+              <div className="imgenai-agy-row-label">{card.title}</div>
+              <div className="imgenai-agy-sub">{card.detail}</div>
             </div>
           </div>
           <div className="imgenai-agy-models">
-            {models.map((model) => {
-              const selected = connected && currentModelShort === model;
+            {card.models.map((model) => {
+              const value = `${card.id}/${model}`;
               return (
                 <button
-                  className={`imgenai-agy-model-chip is-interactive ${selected ? "is-selected" : ""}`.trim()}
+                  className={`imgenai-agy-model-chip is-interactive ${currentModelOption?.value === value ? "is-selected" : ""}`.trim()}
                   disabled={busy}
                   key={model}
-                  onClick={() => void applyModelBinding(model)}
+                  onClick={() => void applyModelBinding(value)}
                   type="button"
                 >
                   {model}
@@ -385,7 +411,7 @@ export function ImgenaiCodexPage({
             })}
           </div>
         </div>
-      ) : null}
+      ) : null)}
     </div>
   );
 }

@@ -1121,6 +1121,12 @@ impl UserScriptManager {
                     if provider.requires_key && provider.api_key.trim().is_empty() {
                         return None;
                     }
+                    if let Some(key) = &provider.models_config {
+                        let models = parse_model_list(config.get(key).and_then(Value::as_str).unwrap_or_default());
+                        if !models.is_empty() {
+                            provider.models = models;
+                        }
+                    }
                     Some((id.clone(), provider))
                 })
             })
@@ -2250,6 +2256,9 @@ pub struct ExtensionProvider {
     /// 从拓展配置的哪个键取 Key（`{ "config": "apiKey" }`）。
     pub api_key_config: Option<String>,
     pub models: Vec<String>,
+    /// `modelsFrom: { "config": "键" }`：模型列表以这个配置项为准（逗号或换行分隔），为空时才用 `models`。
+    /// 写进供应商池后跟着它增减，见 `gateway::extension_pool`。
+    pub models_config: Option<String>,
     /// `discoverModels: true`：定期从上游 `/models` 拉模型列表，与 `models` 合并。
     pub discover_models: bool,
     /// `override: true`：与已有供应商同 id 时顶替它（拓展停用后恢复）；默认以已有的为准。
@@ -2260,6 +2269,9 @@ pub struct ExtensionProvider {
     /// `pool: true`：拿到 Key 后写进用户的供应商池（gateway.json），像手动添加的供应商一样能在池里看到、编辑、选模型；
     /// Key 变了跟着换，Key 清空或拓展停用时移出池子。见 `gateway::extension_pool`。
     pub pool: bool,
+    /// `ownKey: true`：同一地址上另有一把单独计费的 Key。写进供应商池时不因为池里已有同地址的供应商就跳过，
+    /// 只有同一把 Key 已经在池里时才跳过。
+    pub own_key: bool,
     /// `prices`：按模型的价格（每百万 token、美元），写进供应商池时作为这家的模型价格、之后每次同步都以它为准，
     /// 用量页的费用就和服务商实际扣费一致（服务商价格与公开价不同时用）。显式写成 `{}` 时表示改由服务端实时账单展示，
     /// 同步时清掉旧版写入的本地单价。
@@ -2323,6 +2335,20 @@ fn parse_extension_schedules(value: Option<&Value>) -> anyhow::Result<Vec<Extens
         .collect()
 }
 
+/// 配置项里的模型列表：逗号或换行分隔，去重；不像模型名的（空白、控制字符、过长）忽略。
+fn parse_model_list(text: &str) -> Vec<String> {
+    const MAX_MODELS: usize = 100;
+    let mut models: Vec<String> = Vec::new();
+    for model in text.split([',', '\n']).map(str::trim) {
+        let valid = (1..=100).contains(&model.len())
+            && model.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte));
+        if valid && models.len() < MAX_MODELS && !models.iter().any(|known| known.eq_ignore_ascii_case(model)) {
+            models.push(model.to_string());
+        }
+    }
+    models
+}
+
 /// 解析 `providers`：`[{ id, name, protocol, baseUrl, apiKey: "字面值" | { config: "键" }, models: [...], discoverModels? }]`。
 fn parse_extension_providers(value: Option<&Value>, schema: &[ExtensionConfigField]) -> anyhow::Result<Vec<ExtensionProvider>> {
     let Some(value) = value else {
@@ -2369,6 +2395,16 @@ fn parse_extension_providers(value: Option<&Value>, schema: &[ExtensionConfigFie
                 .and_then(Value::as_array)
                 .map(|list| list.iter().filter_map(Value::as_str).map(str::trim).filter(|model| !model.is_empty()).map(str::to_string).collect::<Vec<_>>())
                 .unwrap_or_default();
+            let models_config = match item.get("modelsFrom") {
+                None => None,
+                Some(reference) => {
+                    let key = reference.get("config").and_then(Value::as_str).context("providers.modelsFrom 写成 { \"config\": \"配置键\" }")?;
+                    if !schema.iter().any(|field| field.key == key && field.kind == "string") {
+                        anyhow::bail!("providers.{id}.modelsFrom 引用的配置项 {key} 没有声明，或不是 string");
+                    }
+                    Some(key.to_string())
+                }
+            };
             let discover_models = item.get("discoverModels").and_then(Value::as_bool).unwrap_or(false);
             if models.is_empty() && !discover_models {
                 anyhow::bail!("providers.{id}.models 至少要有一个模型（或设 discoverModels: true 从上游拉）");
@@ -2376,6 +2412,7 @@ fn parse_extension_providers(value: Option<&Value>, schema: &[ExtensionConfigFie
             let override_existing = item.get("override").and_then(Value::as_bool).unwrap_or(false);
             let requires_key = item.get("requiresKey").and_then(Value::as_bool).unwrap_or(false);
             let pool = item.get("pool").and_then(Value::as_bool).unwrap_or(false);
+            let own_key = item.get("ownKey").and_then(Value::as_bool).unwrap_or(false);
             let fast = item.get("fast").and_then(Value::as_bool).unwrap_or(false);
             let prices_declared = matches!(item.get("prices"), Some(Value::Object(_)));
             let prices = match item.get("prices") {
@@ -2409,7 +2446,7 @@ fn parse_extension_providers(value: Option<&Value>, schema: &[ExtensionConfigFie
                     .collect::<anyhow::Result<BTreeMap<_, _>>>()?,
                 Some(_) => anyhow::bail!("providers.{id}.prices 要写成 {{ \"模型\": {{ \"input\", \"cachedInput\", \"output\" }} }}"),
             };
-            Ok(ExtensionProvider { name: if text("name").is_empty() { id.clone() } else { text("name") }, id, protocol, base_url, api_key, api_key_config, models, discover_models, override_existing, requires_key, pool, prices, prices_declared, fast })
+            Ok(ExtensionProvider { name: if text("name").is_empty() { id.clone() } else { text("name") }, id, protocol, base_url, api_key, api_key_config, models, models_config, discover_models, override_existing, requires_key, pool, own_key, prices, prices_declared, fast })
         })
         .collect()
 }

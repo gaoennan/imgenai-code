@@ -11,13 +11,16 @@
 //! - Key 清空（退出登录）、拓展停用或删除：从池里移除（连同 Agent 里指向它的模型，同手动删除）。
 //! - 新模型自动补进列表（只加不删）：新版拓展声明的、以及声明了 `discoverModels` 的上游新出的
 //!   （见 [`offer_models`]）。给过的记在供应商上，用户自己删掉的不会再被加回来。
+//! - 声明了 `modelsFrom` 的：模型列表以那个配置项为准，新的补进来，拓展给过、现在不在列表里的移掉
+//!   （用户自己加的不动）。
+//! - 声明了 `ownKey` 的：同一地址上单独计费的另一把 Key，不因为池里已有同地址的供应商就不建。
 //! - 声明了 `fast` 的：池里这家的每个模型（包括之后补进来的）都在 `model_metadata` 里标成支持 Fast，
 //!   Codex 的模型目录带上 Fast 档位，界面才有 Fast 按钮。用户自己给某个模型写过 Fast 声明的不改。
 //!
 //! 池里有了同 id 的成员，路由时拓展自己的那份就不再并入（以池里的为准），不会出现两份。
 
 use crate::gateway::apply::{self, ProviderInput};
-use crate::gateway::model_sync::{append_models, has_model};
+use crate::gateway::model_sync::{append_models, has_model, remove_models};
 use crate::gateway::store::{GatewayProvider, GatewayStore};
 use crate::settings::{RelayProfile, RelayProtocol};
 use crate::user_scripts::{ExtensionProvider, UserScriptManager};
@@ -81,6 +84,9 @@ pub fn sync(store: &GatewayStore, manager: &UserScriptManager) -> anyhow::Result
             if offer_models(store, &id, &provider.models)?.changed {
                 outcome.changed = true;
             }
+            if provider.models_config.is_some() && retire_models(store, &id, &provider.models)? {
+                outcome.changed = true;
+            }
             // 声明了价格的以声明为准：非空时与清单同步；显式声明为空对象 `{}` 时清空旧版写入的本地单价（改由服务端账单展示）。
             let clear_prices = provider.prices_declared
                 && provider.prices.is_empty()
@@ -114,7 +120,7 @@ pub fn sync(store: &GatewayStore, manager: &UserScriptManager) -> anyhow::Result
             }
             continue;
         }
-        if gateway.providers.iter().any(|entry| same_url(&entry.relay.base_url, &provider.base_url)) {
+        if gateway.providers.iter().any(|entry| covers(entry, source, provider)) {
             continue;
         }
         let input = ProviderInput {
@@ -216,6 +222,40 @@ fn offer_into(provider: &mut GatewayProvider, models: &[String]) -> anyhow::Resu
     Ok(Offered { added, changed: true })
 }
 
+/// 模型列表以拓展给的为准的成员：把拓展给过、现在不在 `models` 里的移掉，记录也去掉（以后再上架时能重新补进来）。
+/// 用户自己加的模型不动；移掉后一个都不剩时保持原样。返回是否写过 gateway.json。
+fn retire_models(store: &GatewayStore, id: &str, models: &[String]) -> anyhow::Result<bool> {
+    let pooled = |provider: &&mut GatewayProvider| provider.relay.id == id && provider.source.starts_with(SOURCE_PREFIX);
+    let mut gateway = store.load()?;
+    let Some(provider) = gateway.providers.iter_mut().find(pooled) else {
+        return Ok(false);
+    };
+    if !retire_from(provider, models)? {
+        return Ok(false);
+    }
+    let (_, changed) = store.update(|gateway| match gateway.providers.iter_mut().find(pooled) {
+        Some(provider) => retire_from(provider, models),
+        None => Ok(false),
+    })?;
+    Ok(changed)
+}
+
+fn retire_from(provider: &mut GatewayProvider, models: &[String]) -> anyhow::Result<bool> {
+    let offered = provider
+        .extra
+        .get(OFFERED_FIELD)
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+        .unwrap_or_default();
+    let (kept, retired): (Vec<String>, Vec<String>) = offered.into_iter().partition(|model| has_model(models, model));
+    let current = crate::gateway::route::relay_models(&provider.relay);
+    if retired.is_empty() || current.iter().all(|model| has_model(&retired, model)) {
+        return Ok(false);
+    }
+    remove_models(provider, &retired)?;
+    provider.extra.insert(OFFERED_FIELD.to_string(), serde_json::json!(kept));
+    Ok(true)
+}
+
 /// 拓展声明了 `fast`，记在供应商的 `extra` 里，之后从上游补进来的模型也据此标上 Fast。
 const FAST_FIELD: &str = "extensionFastSupport";
 /// 模型元数据里的 Fast 声明，见 [`crate::model_suffix::apply_model_fast_support`]。
@@ -299,6 +339,17 @@ pub fn discovering_sources(manager: &UserScriptManager) -> Vec<String> {
         .filter(|(_, provider)| provider.pool && provider.discover_models)
         .map(|(extension, provider)| pool_source(&extension, &provider.id))
         .collect()
+}
+
+/// 池里的 `entry` 是否已经相当于要新建的这一家，是的话不重复建。同一个拓展写进来的别家不算
+/// （同一地址上可以有几把分开计费的 Key）；声明了 `ownKey` 的只认同一把 Key。
+fn covers(entry: &GatewayProvider, source: &str, provider: &ExtensionProvider) -> bool {
+    let extension = |source: &str| source.strip_prefix(SOURCE_PREFIX).and_then(|rest| rest.split('/').next()).map(str::to_string);
+    if !same_url(&entry.relay.base_url, &provider.base_url) || extension(&entry.source) == extension(source) {
+        return false;
+    }
+    let key = provider.api_key.trim();
+    !provider.own_key || entry.relay.api_key.trim() == key || entry.relay.api_keys.iter().any(|entry| entry.api_key.trim() == key)
 }
 
 fn same_url(left: &str, right: &str) -> bool {

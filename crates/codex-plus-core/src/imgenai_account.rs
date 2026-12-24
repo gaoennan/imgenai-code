@@ -26,6 +26,8 @@ use crate::imgenai_claude_line::{self, ClaudeLine};
 const DEFAULT_SITE: &str = "https://imgenai.net";
 /// 客户端专用的中转密钥名：登录后找这个名字的密钥，没有就新建一把。
 const KEY_NAME: &str = "桌面客户端";
+/// 国产模型专用密钥的名字，和网站后端的默认名字一致。
+const CN_KEY_NAME: &str = "国产模型";
 const USER_AGENT: &str = "imgenai-desktop";
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
@@ -55,7 +57,7 @@ impl ApiError {
 
 type ApiResult<T> = Result<T, ApiError>;
 
-/// 后台调用入口。`config` 是拓展的生效配置（读 `siteBase` 和正在用的 `apiKey`），`data_dir` 是拓展数据目录。
+/// 后台调用入口。`config` 是拓展的生效配置（读 `siteBase` 和正在用的 `apiKey`、`cnApiKey`），`data_dir` 是拓展数据目录。
 /// 方法名不认识时返回 Err，和其它拓展后台「没有这个方法」的报错一致；其余情况都返回带 ok 的对象。
 pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value) -> anyhow::Result<Value> {
     let account = Account {
@@ -63,6 +65,7 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         data_dir: data_dir.to_path_buf(),
         session_file: data_dir.join("session.json"),
         current_key: config.get("apiKey").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+        current_cn_key: config.get("cnApiKey").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
     };
     let empty = Value::Object(Map::new());
     let params = if params.is_object() { params } else { &empty };
@@ -81,6 +84,7 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "selectKey" => account.select_key(params).await,
         "createKey" => account.create_key(params).await,
         "deleteKey" => account.delete_key(params).await,
+        "ensureCnKey" => account.ensure_cn_key().await,
         "freeTrial" => account.post_message("/api/relay/free-trial", "已开通免费试用").await,
         "useResetCard" => account.use_reset_card(params).await,
         "switchPlan" => account.switch_plan(params).await,
@@ -131,6 +135,8 @@ struct Account {
     session_file: PathBuf,
     /// 拓展配置里正在用的中转密钥，用来在密钥列表里标出「当前使用」的那把。
     current_key: String,
+    /// 拓展配置里正在用的国产模型密钥。
+    current_cn_key: String,
 }
 
 /// 本地保存的登录账号。文件里写成 `{ "active": 账号 id, "accounts": [{ id, token, user, savedAt, keyId? }] }`；
@@ -463,14 +469,14 @@ impl Account {
 
     /// 当前账号要用的密钥：选过的那把还在就用它，否则用「桌面客户端」，没有就新建；
     /// 没订阅时网站会拒绝新建（RELAY_NO_SUBSCRIPTION / RELAY_NOT_ENABLED）。
-    /// 自动跳过 group=gemini 专用密钥，避免把 Gemini 密钥误配给 Codex。
+    /// 自动跳过 Gemini、Claude、国产模型的专用密钥，它们各算各的额度，不能配给 GPT。
     async fn ensure_key(&self) -> ApiResult<Value> {
         let tokens = self.list_tokens().await?;
         if let Some(preferred) = self.preferred_key() {
             if let Some(token) = tokens
                 .iter()
                 .find(|token| {
-                    !is_gemini_token(token)
+                    !is_dedicated_token(token)
                         && token_id(token).as_deref() == Some(preferred.as_str())
                         && usable_key(token).is_some()
                 })
@@ -491,14 +497,14 @@ impl Account {
         }
     }
 
-    /// 当前账号在网站上的 Codex / GPT 密钥（排除 group=gemini 专用密钥），只给打码后的样子；
+    /// 当前账号在网站上的 Codex / GPT 密钥（排除各条线的专用密钥），只给打码后的样子；
     /// `current` 标出拓展配置里正在用的那把。
     async fn keys(&self) -> ApiResult<Value> {
         let tokens = self.list_tokens().await?;
         let preferred = self.preferred_key();
         let keys: Vec<Value> = tokens
             .iter()
-            .filter(|token| !is_gemini_token(token))
+            .filter(|token| !is_dedicated_token(token))
             .filter_map(|token| {
                 let id = token_id(token)?;
                 let key = usable_key(token);
@@ -528,6 +534,9 @@ impl Account {
         };
         if is_gemini_token(token) {
             return Err(ApiError::code("这是 Gemini 专用密钥，请在下方 Antigravity 卡片中使用", "GEMINI_KEY_ONLY"));
+        }
+        if is_dedicated_token(token) {
+            return Err(ApiError::code("这把密钥是 Claude 或国产模型专用的，不能给 GPT 用，请换一把", "DEDICATED_KEY"));
         }
         if usable_key(token).is_none() {
             return Err(ApiError::code("网站没有给出这把密钥的完整内容，客户端用不了，请换一把", "KEY_UNAVAILABLE"));
@@ -578,6 +587,22 @@ impl Account {
         Ok(json!({ "id": id }))
     }
 
+    /// 国产模型的专用密钥，没有就在网站上建一把；页面拿它填拓展配置 `cnApiKey`，供应商池里随之多出「国产模型」。
+    /// 正在用的那把还在就继续用它。没有在期订阅时网站拒绝新建（CN_NEED_SUB）。
+    async fn ensure_cn_key(&self) -> ApiResult<Value> {
+        const LIST: &str = "/api/relay/tokens?include_cn=1";
+        let mut token = pick_cn_token(&self.tokens_at(LIST).await?, &self.current_cn_key).cloned();
+        if token.is_none() {
+            let body = json!({ "name": CN_KEY_NAME, "group": "cn" });
+            self.api(reqwest::Method::POST, "/api/relay/tokens", Some(body), true).await?;
+            token = pick_cn_token(&self.tokens_at(LIST).await?, "").cloned();
+        }
+        match token {
+            Some(token) => Ok(key_result(&token)),
+            None => Err(ApiError::code("没有拿到国产模型密钥，请稍后刷新再试", "KEY_UNAVAILABLE")),
+        }
+    }
+
     async fn post_message(&self, path: &str, fallback: &str) -> ApiResult<Value> {
         let json = self.api(reqwest::Method::POST, path, Some(json!({})), true).await?;
         Ok(json!({ "message": text_of(json.get("message")).unwrap_or_else(|| fallback.into()) }))
@@ -619,8 +644,8 @@ impl Account {
         }))
     }
 
-    /// kind = subscription（plan 为网站套餐列表里的代号）或 pack（加油包，packTarget 为 gpt / gemini，packKey 为网站加油包列表里的规格代号，不带就是默认规格）。
-    /// 金额由网站后端按档位计算，这里不传价格。
+    /// kind = subscription（plan 为网站套餐列表里的代号）、pack（加油包，packTarget 为 gpt / gemini，packKey 为网站加油包列表里的规格代号，不带就是默认规格）
+    /// 或 cn_topup（国产模型余额，amount 为充值金额）。套餐和加油包的金额由网站后端计算；充值金额也由网站核对是不是在售的几档。
     async fn create_order(&self, params: &Value) -> ApiResult<Value> {
         let body = order_request_body(params)?;
         let order = unwrap(self.api(reqwest::Method::POST, "/api/payment/create", Some(body), true).await?);
@@ -1309,10 +1334,31 @@ fn is_gemini_token(token: &Value) -> bool {
     token.get("group").and_then(Value::as_str).is_some_and(|group| group.trim().eq_ignore_ascii_case("gemini"))
 }
 
-/// 列表里的默认 Codex 密钥：名字是「桌面客户端」、非 Gemini 分组，且拿得到完整内容。
+fn has_group(token: &Value, name: &str) -> bool {
+    token.get("group").and_then(Value::as_str).is_some_and(|group| group.trim().eq_ignore_ascii_case(name))
+}
+
+/// Gemini、Claude、国产模型的专用密钥：额度分开算，不能当成 GPT 密钥。
+fn is_dedicated_token(token: &Value) -> bool {
+    ["gemini", "claude", "cn"].iter().any(|group| has_group(token, group))
+}
+
+/// 国产模型的专用密钥：正在用的那把还在就用它，否则按名字找，再不行用任意一把；都优先未停用的（status != 2）。
+fn pick_cn_token<'a>(list: &'a [Value], current: &str) -> Option<&'a Value> {
+    let named = |token: &&Value| token.get("name").and_then(Value::as_str) == Some(CN_KEY_NAME);
+    let using = |token: &&Value| !current.is_empty() && usable_key(token).as_deref() == Some(current);
+    let usable: Vec<&Value> = list.iter().filter(|token| has_group(token, "cn") && usable_key(token).is_some()).collect();
+    let active: Vec<&Value> = usable.iter().copied().filter(|token| token.get("status").and_then(Value::as_i64) != Some(2)).collect();
+    [active, usable].iter().find_map(|tokens| {
+        let pick = |rule: &dyn Fn(&&Value) -> bool| tokens.iter().copied().find(|token| rule(token));
+        pick(&using).or_else(|| pick(&named)).or_else(|| tokens.first().copied())
+    })
+}
+
+/// 列表里的默认 Codex 密钥：名字是「桌面客户端」、不是哪条线的专用密钥，且拿得到完整内容。
 fn pick_token(list: &[Value]) -> Option<&Value> {
     list.iter()
-        .find(|token| !is_gemini_token(token) && token.get("name").and_then(Value::as_str) == Some(KEY_NAME) && usable_key(token).is_some())
+        .find(|token| !is_dedicated_token(token) && token.get("name").and_then(Value::as_str) == Some(KEY_NAME) && usable_key(token).is_some())
 }
 
 /// 列表里可用的 Gemini 分组密钥：优先未禁用（status != 2），且拿得到完整内容。
@@ -1467,6 +1513,14 @@ fn plan_key<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
 }
 
 fn order_request_body(params: &Value) -> ApiResult<Value> {
+    if params.get("kind").and_then(Value::as_str) == Some("cn_topup") {
+        // 金额来自网站给的几档；没选或不合理时不下单，不能悄悄换成别的金额。
+        let amount = params.get("amount").and_then(Value::as_f64).filter(|amount| amount.is_finite() && (1.0..=10_000.0).contains(amount));
+        let Some(amount) = amount else {
+            return Err(ApiError::code("请重新选择充值金额", "INVALID_INPUT"));
+        };
+        return Ok(json!({ "type": "cn_topup", "amount": amount, "payMethod": "wxpay", "channel": "native" }));
+    }
     if params.get("kind").and_then(Value::as_str) == Some("pack") {
         let target = if params.get("packTarget").and_then(Value::as_str) == Some("gemini") {
             "gemini"
@@ -1564,6 +1618,29 @@ mod tests {
         assert!(pick_claude_token(&[codex.clone(), masked.clone()]).is_none());
         assert_eq!(pick_claude_token(&[codex.clone(), disabled.clone(), good.clone()]).unwrap()["id"], 4);
         assert_eq!(pick_claude_token(&[codex, disabled]).unwrap()["id"], 2);
+    }
+
+    #[test]
+    fn cn_key_never_stands_in_for_the_other_lines() {
+        let codex = json!({ "id": 1, "name": KEY_NAME, "group": "", "key": "codexkey123456", "status": 1 });
+        let gemini = json!({ "id": 2, "name": KEY_NAME, "group": "gemini", "key": "geminikey123456", "status": 1 });
+        let claude = json!({ "id": 3, "name": KEY_NAME, "group": "claude", "key": "claudekey123456", "status": 1 });
+        // 名字故意和 GPT 那把一样：只看名字就会挑错。
+        let same_name = json!({ "id": 4, "name": KEY_NAME, "group": "cn", "key": "cnkey-samename", "status": 1 });
+        let named = json!({ "id": 5, "name": CN_KEY_NAME, "group": "cn", "key": "cnkey-named", "status": 1 });
+        let off = json!({ "id": 6, "name": CN_KEY_NAME, "group": "cn", "key": "cnkey-off", "status": 2 });
+        let all = [same_name.clone(), named.clone(), claude.clone(), gemini.clone(), codex.clone()];
+        assert_eq!(pick_token(&all).unwrap()["id"], 1);
+        assert_eq!(pick_gemini_token(&all).unwrap()["id"], 2);
+        assert_eq!(pick_claude_token(&all).unwrap()["id"], 3);
+        assert_eq!(pick_cn_token(&all, "").unwrap()["id"], 5);
+        // 没有自己的密钥时宁可说没有，也不拿别的线的顶上。
+        assert!(pick_token(&[same_name.clone(), named.clone(), claude.clone(), gemini.clone()]).is_none());
+        assert!(pick_cn_token(&[codex, gemini, claude], "").is_none());
+        // 正在用的那把优先；停用了就换没停用的，全停用时（订阅到期）仍给出原来那把，续费后接着用。
+        assert_eq!(pick_cn_token(&[named.clone(), same_name.clone()], "sk-cnkey-samename").unwrap()["id"], 4);
+        assert_eq!(pick_cn_token(&[off.clone(), same_name], "sk-cnkey-off").unwrap()["id"], 4);
+        assert_eq!(pick_cn_token(&[off], "").unwrap()["id"], 6);
     }
 
     #[test]
@@ -1693,6 +1770,13 @@ mod tests {
         // 没选或格式不对时不下单，不能悄悄换成别的档位。
         for plan in [json!(null), json!(""), json!("Max"), json!("a/b"), json!("x".repeat(33))] {
             assert_eq!(body(json!({ "kind": "subscription", "plan": plan })), None);
+        }
+        assert_eq!(
+            body(json!({ "kind": "cn_topup", "amount": 50 })),
+            Some(json!({ "type": "cn_topup", "amount": 50.0, "payMethod": "wxpay", "channel": "native" }))
+        );
+        for amount in [json!(null), json!("50"), json!(0), json!(-10), json!(1_000_000)] {
+            assert_eq!(body(json!({ "kind": "cn_topup", "amount": amount })), None);
         }
         assert_eq!(body(json!({ "kind": "pack" })), Some(json!({ "type": "relay_pack", "packTarget": "gpt" })));
         assert_eq!(body(json!({ "kind": "pack", "packTarget": "gemini" })), Some(json!({ "type": "relay_pack", "packTarget": "gemini" })));

@@ -4361,8 +4361,10 @@ fn add_provider_with(
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     store.update(|gateway| {
         // 登录得到的账号名里带邮箱，短名用来源（如 `login:chatgpt` → `chatgpt`）更干净。
+        // 拓展写进来的用它声明的供应商 id，名字是中文时短名也稳定。
         let slug_base = source
             .strip_prefix("login:")
+            .or_else(|| source.strip_prefix(crate::gateway::extension_pool::SOURCE_PREFIX)?.split_once('/').map(|(_, id)| id))
             .unwrap_or(&relay.name)
             .to_string();
         relay.id = gateway.unique_slug(&slug_base, false);

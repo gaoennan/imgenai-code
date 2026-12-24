@@ -464,6 +464,18 @@ pub(crate) fn append_models(
     Ok(changes.added)
 }
 
+/// 从列表里移掉 `remove` 里的模型，规则同 [`apply_model_changes`]；上游检查的提示不动。
+pub(crate) fn remove_models(
+    provider: &mut crate::gateway::store::GatewayProvider,
+    remove: &[String],
+) -> anyhow::Result<()> {
+    let (upstream_new, upstream_gone) = (provider.upstream_new.clone(), provider.upstream_gone.clone());
+    apply_model_changes(provider, remove, &[])?;
+    provider.upstream_new = upstream_new;
+    provider.upstream_gone = upstream_gone;
+    Ok(())
+}
+
 /// 应用用户在同步预览里勾选的改动（#2785）：只删 `remove` 里的、只加 `add` 里的，
 /// 没勾的上游新增不加、没勾的下架模型留着。规则见 [`apply_model_changes`]。返回实际的改动。
 pub fn apply_upstream_sync(

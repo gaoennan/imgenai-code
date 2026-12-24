@@ -8,6 +8,9 @@ import {
   guideSequence,
   imgenaiCodexBinding,
   neighborStep,
+  imgenaiCnEntry,
+  imgenaiEntry,
+  IMGENAI_CN_POOL_SOURCE,
   IMGENAI_POOL_SOURCE,
   parseGuideRecord,
   recommendedModel,
@@ -229,4 +232,27 @@ test("面板可以前后翻看每一步；配好了才有最后一页「怎么�
   assert.equal(neighborStep(all, "mode", 1), "login");
   assert.equal(neighborStep(all, "install", -1), null);
   assert.equal(neighborStep(guideSequence(false), "launch", 1), null);
+});
+
+test("国产模型和 GPT 分开认：不冒充 GPT 那家，设成默认也算接入，只有它时接入它", () => {
+  const cn = {
+    id: "imgenai-cn", name: "国产模型", baseUrl: "https://api.imgenai.net/v1", protocol: "chatCompletions", official: false,
+    models: ["deepseek-v4-pro", "minimax-m4"], keyCount: 1, source: IMGENAI_CN_POOL_SOURCE,
+  } as GatewayPayload["pool"][number];
+
+  const both = payload();
+  both.pool = [cn, ...both.pool];
+  assert.equal(imgenaiEntry(both)?.id, "imgenai");
+  assert.equal(imgenaiCnEntry(both)?.id, "imgenai-cn");
+  const plan = imgenaiCodexBinding(both);
+  assert.ok("binding" in plan && plan.binding.model === "imgenai/gpt-6.2-sol", "有 GPT 时仍接入 GPT");
+  both.gateway.bindings.codex = { ...blankBinding(), enabled: true, model: "imgenai-cn/deepseek-v4-pro" };
+  both.agents[0].defaultModel = "imgenai-cn/deepseek-v4-pro";
+  assert.equal(codexUsesImgenai(both), true);
+
+  const only = payload();
+  only.pool = [cn];
+  assert.equal(imgenaiEntry(only), undefined, "同一个地址也不能当成 GPT 那家");
+  const cnPlan = imgenaiCodexBinding(only);
+  assert.ok("binding" in cnPlan && cnPlan.model === "deepseek-v4-pro");
 });

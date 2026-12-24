@@ -252,8 +252,10 @@
   color: hsl(var(--imgenai-brand-fg));
 }
 
-.imgenai-agy-select {
-  min-width: 210px;
+/* 下拉框默认占满整行，会把左边的说明挤成一个字宽。 */
+.app-select.imgenai-agy-select {
+  flex: 0 0 240px;
+  width: 240px;
 }
 
 .imgenai-agy-model-chip.is-interactive {

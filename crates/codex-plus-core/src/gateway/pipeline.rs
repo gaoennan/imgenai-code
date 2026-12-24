@@ -1018,6 +1018,8 @@ async fn attempt_pipeline(
         None => response.read_body().await.unwrap_or_default(),
     };
     let class = key_pool::classify_failure(response.status_code, &headers, &body);
+    // imgenai：国产模型余额不够、订阅到期时换成中文说明。
+    let (class, body) = crate::imgenai_cn::explain(&candidate.relay, response.status_code, class, body);
     response.response = None;
     response.stream_prefix.clear();
     response.buffered_body = Some(body);

@@ -15,6 +15,19 @@
       "secret": true,
       "default": ""
     },
+    "cnApiKey": {
+      "type": "string",
+      "title": "国产模型密钥",
+      "description": "充值国产模型余额后自动填写，一般不用手动改",
+      "secret": true,
+      "default": ""
+    },
+    "cnModels": {
+      "type": "string",
+      "title": "国产模型列表",
+      "description": "随账户自动更新，一般不用手动改",
+      "default": ""
+    },
     "siteBase": {
       "type": "string",
       "title": "账户服务地址",
@@ -47,6 +60,28 @@
         "codex-auto-review"
       ],
       "discoverModels": true,
+      "prices": {}
+    },
+    {
+      "id": "imgenai-cn",
+      "name": "国产模型",
+      "protocol": "chat",
+      "baseUrl": "https://api.imgenai.net/v1",
+      "apiKey": { "config": "cnApiKey" },
+      "requiresKey": true,
+      "pool": true,
+      "ownKey": true,
+      "models": [
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+        "glm-5.4",
+        "kimi-k3.1-pro",
+        "qwen4-max",
+        "minimax-m4",
+        "minimax-m3.1-flash",
+        "qwen3.8-flash"
+      ],
+      "modelsFrom": { "config": "cnModels" },
       "prices": {}
     }
   ]

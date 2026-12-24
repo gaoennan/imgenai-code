@@ -3523,6 +3523,14 @@ async fn handle_protocol_proxy_connection_inner(
                 &upstream_body,
             ),
         );
+        // imgenai：国产模型余额不够、订阅到期，让 Codex 直接显示说明，不反复重连、也不带状态码。
+        let streaming = request_json.as_ref().and_then(|request| request.get("stream")).and_then(serde_json::Value::as_bool);
+        if let Some(events) = crate::imgenai_cn::failed_stream(&error).filter(|_| streaming == Some(true)) {
+            write_http_response(stream, "200 OK", "text/event-stream; charset=utf-8", events.as_bytes()).await?;
+            log_helper_response("helper.protocol_proxy_upstream_error", method, path, &status, remote_addr_text);
+            stream.shutdown().await?;
+            return Ok(());
+        }
         // 网关池里有好几家：Agent 看到的错误补上是哪一家、哪个模型、什么状态码（#2741）。
         if matches!(opener, ProxyOpener::Gateway(_)) {
             crate::protocol_proxy::annotate_gateway_upstream_error(

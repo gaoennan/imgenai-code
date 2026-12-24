@@ -34,6 +34,7 @@ import { ImgenaiClaudePage, useClaudeSidebarRun } from "./ImgenaiClaude";
 import { ImgenaiCodexPage } from "./ImgenaiCodex";
 import { ImgenaiAccountScreen, imgenaiAccountTitle } from "./ImgenaiAccountScreen";
 import { useImgenaiAccountSummary } from "./ImgenaiAccountStore";
+import { useImgenaiCnKey } from "./useImgenaiCnKey";
 import { onlyOtherPools } from "./imgenai-account-model";
 import { ImgenaiSiteMessages } from "./ImgenaiSiteMessages";
 import { IMGENAI_ACCOUNT_KEY, type GuideRecord } from "./imgenai-guide-model";
@@ -4042,6 +4043,11 @@ export function App() {
   const imgenaiApiKey = typeof imgenaiAccountScript?.package?.config?.apiKey === "string"
     ? imgenaiAccountScript.package.config.apiKey
     : "";
+  const imgenaiCnKey = useImgenaiCnKey({
+    account: imgenaiAccount,
+    config: imgenaiAccountScript?.package?.config,
+    save: (values) => actions.setExtensionConfig(IMGENAI_ACCOUNT_KEY, values, { merge: true, silent: true, skipReload: true }),
+  });
   const antigravityRun = useAntigravitySidebarRun(showNotice, route, imgenaiAccount.revision);
   const claudeCodeRun = useClaudeSidebarRun(showNotice, route, imgenaiAccount.revision);
   const onboardingSetup = guideRecord === null ? (
@@ -4470,6 +4476,7 @@ export function App() {
               apiKey={imgenaiApiKey}
               claudeCodeRun={claudeCodeRun}
               codexRun={codexRun}
+              onClearCnKey={imgenaiCnKey.clear}
               onNavigate={(next) => void navigate(next)}
               onNotify={(title, message, status) => void showNotice(title, message, status ?? "ok")}
               onSaveApiKey={(nextKey) => actions.setExtensionConfig(IMGENAI_ACCOUNT_KEY, { apiKey: nextKey }, { merge: true, silent: true, skipReload: true })}

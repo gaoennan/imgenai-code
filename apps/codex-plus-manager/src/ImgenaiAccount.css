@@ -90,6 +90,11 @@
   color: hsl(var(--imgenai-claude-fg));
 }
 
+.imgenai-acct-pill.is-cn {
+  background: hsl(var(--imgenai-cn) / 0.13);
+  color: hsl(var(--imgenai-cn-fg));
+}
+
 .imgenai-acct-pill.is-ok {
   background: hsl(var(--status-success) / 0.13);
   color: hsl(var(--status-success));
@@ -181,6 +186,15 @@
 
 .imgenai-acct-btn.is-gem-outline:hover:not(:disabled) {
   background: hsl(var(--imgenai-gem) / 0.09);
+}
+
+.imgenai-acct-btn.is-cn-outline {
+  border-color: hsl(var(--imgenai-cn) / 0.4);
+  color: hsl(var(--imgenai-cn-fg));
+}
+
+.imgenai-acct-btn.is-cn-outline:hover:not(:disabled) {
+  background: hsl(var(--imgenai-cn) / 0.09);
 }
 
 .imgenai-acct-btn.is-neutral {
@@ -347,6 +361,10 @@
   line-height: 1.2;
 }
 
+.imgenai-acct-quota-amount.is-dim {
+  color: hsl(var(--muted-foreground));
+}
+
 .imgenai-acct-quota-cap {
   font-size: 12.5px;
   color: hsl(var(--muted-foreground));
@@ -450,6 +468,11 @@
 .imgenai-acct-plan.is-claude.is-selected {
   border-color: hsl(var(--imgenai-claude));
   background: hsl(var(--imgenai-claude) / 0.08);
+}
+
+.imgenai-acct-plan.is-cn.is-selected {
+  border-color: hsl(var(--imgenai-cn));
+  background: hsl(var(--imgenai-cn) / 0.08);
 }
 
 .imgenai-acct-plan.is-dim {
@@ -903,6 +926,67 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+}
+
+.imgenai-acct-packs.is-three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.imgenai-acct-packs.is-three .imgenai-acct-plan {
+  align-items: center;
+}
+
+.imgenai-acct-modal.is-wide {
+  width: min(520px, 100%);
+}
+
+.imgenai-acct-prices {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.imgenai-acct-prices th {
+  padding: 0 0 8px;
+  font-size: 12px;
+  font-weight: 450;
+  color: hsl(var(--muted-foreground));
+}
+
+.imgenai-acct-prices td {
+  padding: 7px 0;
+}
+
+.imgenai-acct-prices th:not(:first-child),
+.imgenai-acct-prices td:not(:first-child) {
+  width: 21%;
+  text-align: right;
+}
+
+.imgenai-acct-prices th:first-child {
+  text-align: left;
+}
+
+.imgenai-acct-prices tbody {
+  border-top: 1px solid hsl(var(--cx-row-divider, var(--border)));
+}
+
+.imgenai-acct-prices .is-off-peak td {
+  padding-top: 0;
+  color: hsl(var(--muted-foreground));
+}
+
+.imgenai-acct-prices td:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.imgenai-acct-prices-when {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: hsl(var(--muted-foreground));
 }
 
 .imgenai-acct-pack-usd {

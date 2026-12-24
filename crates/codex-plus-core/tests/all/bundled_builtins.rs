@@ -498,6 +498,92 @@ fn imgenai_provider_is_written_into_the_pool_after_login() {
     assert_eq!(store.load().unwrap().providers.len(), 1);
 }
 
+/// 国产模型：同一个地址、另一把密钥。和 GPT 那家各写各的，谁先有密钥都不互相挡住；
+/// 模型列表跟着账户给的走，用户自己加的不动。
+#[test]
+fn cn_provider_lives_beside_imgenai_in_the_pool() {
+    use codex_plus_core::gateway::apply::{self, ProviderInput};
+    use codex_plus_core::gateway::extension_pool::{self, PoolSync};
+    use codex_plus_core::gateway::{model_sync, store::GatewayStore};
+    use codex_plus_core::settings::RelayProtocol;
+
+    let temp = tempfile::tempdir().unwrap();
+    let manager = ready(temp.path());
+    manager.migrate_bundled_builtins(&BackendSettings::default()).unwrap();
+    let store = GatewayStore::at(temp.path().join("gateway.json"));
+    let config = std::cell::RefCell::new(Map::new());
+    let set = |values: &[(&str, &str)]| {
+        for (key, value) in values {
+            config.borrow_mut().insert((*key).into(), json!(value));
+        }
+        manager.update_extension_config(IMGENAI_ACCOUNT_KEY, &config.borrow()).unwrap();
+        extension_pool::sync(&store, &manager).unwrap()
+    };
+    let source = |id: &str| format!("extension-pool:imgenai-account/{id}");
+    let find = |id: &str| store.load().unwrap().providers.into_iter().find(|entry| entry.source == source(id));
+    let models = || codex_plus_core::gateway::route::relay_models(&find("imgenai-cn").unwrap().relay);
+
+    // 只有国产模型的密钥（例如只开了 Gemini 档）：只建这一家，短名稳定，不占 GPT 那家的。
+    set(&[("cnApiKey", "sk-cn")]);
+    let cn = find("imgenai-cn").expect("有密钥就写进池里");
+    assert_eq!((cn.relay.id.as_str(), cn.relay.name.as_str()), ("imgenai-cn", "国产模型"));
+    assert_eq!(cn.relay.protocol, RelayProtocol::ChatCompletions);
+    assert_eq!(cn.relay.api_key, "sk-cn");
+    assert_eq!(models().len(), 8);
+    assert!(find("imgenai").is_none());
+
+    // GPT 密钥后到：照样新建，id 仍是 imgenai，协议和密钥各是各的。
+    assert_eq!(set(&[("apiKey", "sk-gpt")]).created, vec!["imgenai".to_string()]);
+    let gpt = find("imgenai").expect("同地址的国产模型不挡住 GPT");
+    assert_eq!((gpt.relay.id.as_str(), gpt.relay.api_key.as_str()), ("imgenai", "sk-gpt"));
+    assert_eq!(gpt.relay.protocol, RelayProtocol::Responses);
+    assert!(!gpt.relay.model_list.contains("deepseek"));
+    assert_eq!(extension_pool::sync(&store, &manager).unwrap(), PoolSync::default());
+    let runtime = store.load().unwrap().with_extension_providers_from(&manager);
+    assert_eq!(runtime.providers.len(), 2, "路由时不会再并入一份");
+    // 只有 GPT 那家去问服务器有哪些新模型，国产模型不会混进去。
+    assert_eq!(extension_pool::discovering_sources(&manager), vec![source("imgenai")]);
+
+    // 服务器增减模型：新的补上，下架的移掉；用户自己加的留着，删掉的不再加回来。
+    let mut edited: Vec<String> = models().into_iter().filter(|model| model != "qwen4-max").collect();
+    edited.push("my-own".into());
+    model_sync::set_provider_models(&store, "imgenai-cn", &edited, Some("glm-5.4")).unwrap();
+    assert!(set(&[("cnModels", "deepseek-v4-pro,qwen4-max,minimax-m4,deepseek-v5,坏 名字")]).changed);
+    assert_eq!(models(), ["deepseek-v4-pro", "minimax-m4", "my-own", "deepseek-v5"]);
+    assert_eq!(find("imgenai-cn").unwrap().relay.model, "deepseek-v4-pro", "默认模型下架后换成还在的");
+    assert_eq!(extension_pool::sync(&store, &manager).unwrap(), PoolSync::default());
+    // 下架后又上架的能回来。
+    set(&[("cnModels", "deepseek-v4-pro,qwen4-max,minimax-m4,deepseek-v5,glm-5.4")]);
+    assert!(models().contains(&"glm-5.4".to_string()) && !models().contains(&"qwen4-max".to_string()));
+
+    // 换账号只换密钥；清空就移出，GPT 那家不受影响。
+    set(&[("cnApiKey", "sk-cn-2")]);
+    assert_eq!(find("imgenai-cn").unwrap().relay.api_key, "sk-cn-2");
+    set(&[("cnApiKey", "")]);
+    assert!(find("imgenai-cn").is_none());
+    assert_eq!(find("imgenai").unwrap().relay.api_key, "sk-gpt");
+
+    // 用户手动加过同地址的供应商：GPT 照旧不重复建；国产模型只在手动那家用的就是同一把密钥时才不建。
+    set(&[("apiKey", "")]);
+    let manual = |key: &str| ProviderInput {
+        name: "手动 imgenai".into(),
+        base_url: "https://api.imgenai.net/v1/".into(),
+        protocol: RelayProtocol::ChatCompletions,
+        keys: vec![key.into()],
+        model: "gpt-6.1-sol".into(),
+        model_list: "gpt-6.1-sol".into(),
+        ..ProviderInput::default()
+    };
+    let (_, id) = apply::create_provider(&store, &manual("sk-manual"), "custom", None).unwrap();
+    set(&[("apiKey", "sk-gpt"), ("cnApiKey", "sk-cn")]);
+    assert!(find("imgenai").is_none(), "手动加过的照旧不重复建");
+    assert!(find("imgenai-cn").is_some());
+    set(&[("cnApiKey", "")]);
+    apply::update_provider(&store, &id, &manual("sk-cn")).unwrap();
+    set(&[("cnApiKey", "sk-cn")]);
+    assert!(find("imgenai-cn").is_none(), "同一把密钥已经手动加过");
+}
+
 /// 新模型自动补进池里的 imgenai：旧版客户端建的成员升级后补上新版声明的模型，上游新出的也补；
 /// 只加不删、不改默认模型，用户自己删掉的不再加回来；手动加的供应商不动。
 #[test]

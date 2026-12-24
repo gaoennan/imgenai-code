@@ -35,17 +35,23 @@ import { getLanguage } from "./i18n";
 import { useGatewayPayload } from "./hub-shared";
 import { publishGatewayPayload, refreshGateway } from "./gateway-store";
 import type { GatewayPayload, GatewayResult } from "./gateway-model";
-import { codexUsesImgenai, IMGENAI_ACCOUNT_KEY, imgenaiCodexBinding, imgenaiEntry } from "./imgenai-guide-model";
+import { codexUsesImgenai, IMGENAI_ACCOUNT_KEY, imgenaiCnEntry, imgenaiCodexBinding, imgenaiEntry } from "./imgenai-guide-model";
 import type { AntigravitySidebarRun } from "./ImgenaiAntigravity";
 import type { ClaudeSidebarRun } from "./ImgenaiClaude";
 import {
   accountDisplayName,
+  cnModelsFor,
+  cnStateOf,
+  cnTopupAmounts,
   defaultSelectedPlan,
   describePlanAction,
   describePlanCardSubtitle,
   describeSwitchEffect,
+  describeSwitchLimit,
   formatCnDate,
   formatCompactUsd,
+  formatRmb,
+  formatRmbPrice,
   formatUsd,
   hasClaudePool,
   hasGemPool,
@@ -87,7 +93,7 @@ type PaymentModalState = {
   tradeOrderId: string;
   paymentUrl: string;
   qrDataUrl: string;
-  kind: "subscription" | "pack";
+  kind: "subscription" | "pack" | "cn_topup";
   title: string;
   amount: number | null;
   statusText: string;
@@ -260,6 +266,7 @@ export function ImgenaiAccountScreen({
   antigravityRun,
   claudeCodeRun,
   onSaveApiKey,
+  onClearCnKey,
   onNavigate,
   onNotify,
 }: {
@@ -268,6 +275,8 @@ export function ImgenaiAccountScreen({
   antigravityRun: AntigravitySidebarRun;
   claudeCodeRun: ClaudeSidebarRun;
   onSaveApiKey: (key: string) => Promise<boolean>;
+  /** 退出登录时清掉国产模型的密钥；取和换由宿主按账户状态自动做。 */
+  onClearCnKey: () => Promise<void>;
   onNavigate: (route: Route) => void;
   onNotify: (title: string, message: string, status?: "ok" | "warning" | "failed") => void;
 }) {
@@ -313,6 +322,8 @@ export function ImgenaiAccountScreen({
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [paymentModal, setPaymentModal] = useState<PaymentModalState | null>(null);
   const [packPicker, setPackPicker] = useState<{ target: "gpt" | "gemini"; key: string } | null>(null);
+  /** 国产模型的弹窗：选充值金额，或看价格表。 */
+  const [cnDialog, setCnDialog] = useState<{ kind: "topup"; amount: number } | { kind: "prices" } | null>(null);
 
   const latestApiKeyRef = useRef(apiKey);
   latestApiKeyRef.current = apiKey;
@@ -486,7 +497,13 @@ export function ImgenaiAccountScreen({
         if (res.ok && res.status === "paid") {
           window.clearInterval(timer);
           setPaymentModal(null);
-          onNotify(imgenaiAccountTitle(), activeOrderKind === "pack" ? L("加油包已到账", "Boost pack credited") : L("订阅已开通", "Subscription activated"), "ok");
+          onNotify(imgenaiAccountTitle(), activeOrderKind === "pack" ? L("加油包已到账", "Boost pack credited")
+            : activeOrderKind === "cn_topup" ? L("国产模型余额已到账", "Balance credited")
+            : L("订阅已开通", "Subscription activated"), "ok");
+          if (activeOrderKind === "cn_topup") {
+            await refreshAccount();
+            return;
+          }
           planPickedRef.current = false;
           await refreshAccount();
           await syncKey({ quiet: true });
@@ -501,7 +518,7 @@ export function ImgenaiAccountScreen({
 
   // Esc 关闭原生弹窗。
   useEffect(() => {
-    if (!paymentModal && !packPicker && !switcherOpen) return;
+    if (!paymentModal && !packPicker && !cnDialog && !switcherOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (paymentModal) {
@@ -509,13 +526,15 @@ export function ImgenaiAccountScreen({
         void refreshAccount({ quietError: true });
       } else if (packPicker) {
         setPackPicker(null);
+      } else if (cnDialog) {
+        setCnDialog(null);
       } else if (switcherOpen) {
         setSwitcherOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paymentModal, packPicker, switcherOpen, refreshAccount]);
+  }, [paymentModal, packPicker, cnDialog, switcherOpen, refreshAccount]);
 
   const afterAccountChange = useCallback(async (toastMessage?: string) => {
     planPickedRef.current = false;
@@ -832,6 +851,7 @@ export function ImgenaiAccountScreen({
       setUser(null);
       await openLoginView();
       await persistApiKey("");
+      await onClearCnKey();
       onNotify(imgenaiAccountTitle(), L("已退出登录，客户端密钥已清除，imgenai 已移出供应商池", "Signed out and cleared local API key"), "ok");
     } finally {
       setBusyAction(null);
@@ -878,6 +898,19 @@ export function ImgenaiAccountScreen({
     await refreshAccount();
   };
 
+  const showPayment = (order: CreateOrderResult, kind: PaymentModalState["kind"], title: string, amount: number | null) => {
+    setPaymentModal({
+      tradeOrderId: String(order.tradeOrderId ?? ""),
+      paymentUrl: String(order.paymentUrl ?? ""),
+      qrDataUrl: String(order.qrDataUrl ?? ""),
+      kind,
+      title,
+      amount,
+      statusText: L("请使用微信扫码，支付完成后会自动刷新到账。", "Scan with WeChat to pay — status refreshes automatically."),
+      timedOut: false,
+    });
+  };
+
   const startPayment = async (params: { kind: "subscription"; plan: ImgenaiPlanKey } | { kind: "pack"; packTarget: "gpt" | "gemini"; packKey?: string }) => {
     const actionKey = params.kind === "pack" ? `pack-${params.packTarget}` : "buy-plan";
     setBusyAction(actionKey);
@@ -902,16 +935,20 @@ export function ImgenaiAccountScreen({
       : describePlanAction(sub, chosen).payLabel;
 
     setPackPicker(null);
-    setPaymentModal({
-      tradeOrderId: String(result.tradeOrderId ?? ""),
-      paymentUrl: String(result.paymentUrl ?? ""),
-      qrDataUrl: String(result.qrDataUrl ?? ""),
-      kind: params.kind,
-      title,
-      amount,
-      statusText: L("请使用微信扫码，支付完成后会自动刷新到账。", "Scan with WeChat to pay — status refreshes automatically."),
-      timedOut: false,
-    });
+    showPayment(result, params.kind, title, amount);
+  };
+
+  const topupCn = async (amount: number) => {
+    setBusyAction("cn-topup");
+    const result = await callImgenaiAccount<CreateOrderResult>("createOrder", { kind: "cn_topup", amount });
+    setBusyAction(null);
+    if (!result.ok) {
+      onNotify(imgenaiAccountTitle(), result.message || L("创建订单失败", "Failed to create order"), "failed");
+      if (result.code === "SESSION_EXPIRED") await openLoginView({ message: result.message || "", phone: user?.phone || "" });
+      return;
+    }
+    setCnDialog(null);
+    showPayment(result, "cn_topup", L("国产模型充值", "Top up"), amount);
   };
 
   const buyPack = (target: "gpt" | "gemini", key: string) =>
@@ -932,7 +969,7 @@ export function ImgenaiAccountScreen({
       if (!sw?.allowed) return;
       const confirmed = await appConfirm(
         L(
-          `${describeSwitchEffect(sub, chosen)}（每 ${sw.cooldown_days || 30} 天限免费切换 1 次）。`,
+          `${describeSwitchEffect(sub, chosen)}（${describeSwitchLimit(sw)}）。`,
           `Expiry stays unchanged; today's quota is prorated and existing packs are preserved (once every ${sw.cooldown_days || 30} days).`,
         ),
         {
@@ -1020,7 +1057,7 @@ export function ImgenaiAccountScreen({
     setBusyAction("connect-codex");
     try {
       let current = gatewayPayload;
-      if (!imgenaiEntry(current)) {
+      if (!imgenaiEntry(current) && !imgenaiCnEntry(current)) {
         const refreshed = await refreshGateway().catch(() => null);
         if (refreshed && refreshed.gateway && Array.isArray(refreshed.pool)) {
           current = refreshed as GatewayPayload;
@@ -1527,12 +1564,28 @@ export function ImgenaiAccountScreen({
     ? L(`近 7 天已买 ${Number(sub.pack_week_bought) || 0}/${sub.pack_week_limit} 次`, `${Number(sub.pack_week_bought) || 0}/${sub.pack_week_limit} bought in 7d`)
     : "";
 
+  const cnState = cnStateOf(sub);
+  const cnModels = cnModelsFor(sub);
+  const cnAmounts = cnTopupAmounts(sub);
+  const cnBalance = Number(sub?.cn_balance_rmb) || 0;
+  const cnUsed = Number(sub?.cn_used_rmb) || 0;
+  const cnPooled = Boolean(imgenaiCnEntry(gatewayPayload));
+  const cnNote = cnState === "locked"
+    ? L("需要先开通订阅，开通后就能充值使用", "Available once you have a paid plan")
+    : cnState === "frozen" ? L("订阅已到期，余额先冻结，续费后恢复", "Balance is frozen until you renew")
+    : cnState === "unused" ? L("充值后，Codex 的模型列表里会多出国产模型", "Top up to add these models to Codex")
+    : cnBalance <= 0 ? L("余额用完了，充值后接着用", "Balance used up — top up to continue")
+    : cnPooled ? L("已加到 Codex 的模型列表，使用时保持 imgenai Code 打开", "Added to Codex — keep imgenai Code open while using them")
+    : L("正在加到 Codex 的模型列表…", "Adding to Codex…");
+
   const chosenPlan = plans.find((plan) => plan.key === selectedPlan) ?? plans[0];
   const planAction = describePlanAction(sub, chosenPlan);
   const currentKeyItem = keys.find((item) => item.current);
   const hasConfiguredKey = Boolean(apiKey.trim());
   const codexConnected = codexUsesImgenai(gatewayPayload);
   const codexModel = gatewayPayload?.agents.find((item) => item.agent === "codex")?.defaultModel?.trim() || "";
+  /** 没有 GPT 额度、但国产模型能用：也可以接入 Codex。 */
+  const cnOnlyReady = !hasConfiguredKey && !showGpt && cnPooled && cnState === "ready";
   const codexUnattached = codexRun.running && codexRun.unattached;
   const agyReady = antigravityRun.canLaunch;
 
@@ -1777,6 +1830,53 @@ export function ImgenaiAccountScreen({
         </section>
       ) : null}
 
+      {/* 国产模型：按人民币余额计费，和每日额度分开 */}
+      {cnState !== "hidden" ? (
+        <section className="imgenai-acct-section">
+          <div className="imgenai-acct-section-head">
+            <span>{L("国产模型", "Chinese Models")}</span>
+            <span>{L("按实际用量扣余额，不占用套餐额度", "Pay as you go, separate from your plan quota")}</span>
+          </div>
+          <div className="imgenai-acct-card">
+            <div className="imgenai-acct-block">
+              <div className="imgenai-acct-quota-top">
+                <div className="imgenai-acct-quota-stat">
+                  <span className={`imgenai-acct-pill ${cnState === "frozen" ? "is-muted" : "is-cn"}`}>
+                    {cnState === "frozen" ? L("余额已冻结", "Balance frozen") : L("余额", "Balance")}
+                  </span>
+                  <span className={`imgenai-acct-quota-amount imgenai-acct-tabular ${cnState === "frozen" || cnState === "locked" ? "is-dim" : ""}`.trim()}>
+                    {formatRmb(cnBalance)}
+                  </span>
+                </div>
+                <div className="imgenai-acct-row-actions">
+                  {cnModels.length ? (
+                    <button className="imgenai-acct-btn is-sm" onClick={() => setCnDialog({ kind: "prices" })} type="button">
+                      {L("价格表", "Prices")}
+                    </button>
+                  ) : null}
+                  <button
+                    className="imgenai-acct-btn is-sm is-cn-outline"
+                    disabled={cnState === "locked" || cnState === "frozen" || !cnAmounts.length || busyAction !== null}
+                    onClick={() => setCnDialog({ kind: "topup", amount: cnAmounts.includes(50) ? 50 : cnAmounts[0] })}
+                    type="button"
+                  >
+                    {L("充值", "Top up")}
+                  </button>
+                </div>
+              </div>
+              <div className="imgenai-acct-quota-meta imgenai-acct-tabular" style={{ marginTop: 9 }}>
+                <span>
+                  {cnUsed > 0
+                    ? L(`今日已用 ${formatRmb(sub?.cn_today_used_rmb ?? 0)} · 累计 ${formatRmb(cnUsed)}`, `Used today ${formatRmb(sub?.cn_today_used_rmb ?? 0)} · total ${formatRmb(cnUsed)}`)
+                    : cnModels.length ? L(`${cnModels.map((model) => model.name).slice(0, 3).join("、")} 等 ${cnModels.length} 个模型`, `${cnModels.length} models`) : ""}
+                </span>
+                <span>{cnNote}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
       {/* 套餐续费、升级与切换 */}
       <section className="imgenai-acct-section">
         <div className="imgenai-acct-section-head">
@@ -1841,7 +1941,7 @@ export function ImgenaiAccountScreen({
           <div className="imgenai-acct-row">
             <div className="imgenai-acct-row-main">
               <div className="imgenai-acct-row-title">
-                <i className={`imgenai-acct-dot ${codexConnected ? "is-ok" : hasConfiguredKey || showGpt ? "is-warn" : ""}`.trim()} aria-hidden="true" />
+                <i className={`imgenai-acct-dot ${codexConnected ? "is-ok" : hasConfiguredKey || showGpt || cnOnlyReady ? "is-warn" : ""}`.trim()} aria-hidden="true" />
                 <span>Codex（GPT）</span>
                 {codexConnected ? (
                   <span className={`imgenai-acct-pill ${codexRun.running ? "is-ok" : ""}`.trim()}>
@@ -1851,6 +1951,8 @@ export function ImgenaiAccountScreen({
                   <span className="imgenai-acct-pill">{L("已开通 · 待接入", "Ready to connect")}</span>
                 ) : showGpt ? (
                   <span className="imgenai-acct-pill is-muted">{L("待同步密钥", "Key pending")}</span>
+                ) : cnOnlyReady ? (
+                  <span className="imgenai-acct-pill is-cn">{L("国产模型可用", "Chinese models ready")}</span>
                 ) : (
                   <span className="imgenai-acct-pill is-muted">{L("未开通", "Inactive")}</span>
                 )}
@@ -1899,13 +2001,15 @@ export function ImgenaiAccountScreen({
                   </>
                 ) : showGpt ? (
                   L("点击「管理密钥」选择或新建一把密钥后，即可一键接入 Codex。", "Expand Manage Keys to select or create a key for Codex.")
+                ) : cnOnlyReady ? (
+                  L("点右侧一键接入，就能在 Codex 里用国产模型。", "Connect Codex to use the Chinese models.")
                 ) : (
                   L("开通标准档、专业档、旗舰档或领取试用后，可一键接入并启动 Codex。", "Subscribe or claim a free trial to connect and launch Codex.")
                 )}
               </div>
             </div>
             <div className="imgenai-acct-row-actions">
-              {!codexConnected && hasConfiguredKey ? (
+              {!codexConnected && (hasConfiguredKey || cnOnlyReady) ? (
                 <button
                   className="imgenai-acct-btn is-sm is-brand"
                   disabled={busyAction !== null}
@@ -2229,6 +2333,102 @@ export function ImgenaiAccountScreen({
                 {L(`微信支付 ¥${pickedPack.price}`, `Pay ¥${pickedPack.price}`)}
               </button>
             </div>
+          </div>
+        </div>,
+        document.body,
+      ) : null}
+
+      {cnDialog ? createPortal(
+        <div
+          className="imgenai-acct-backdrop"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setCnDialog(null);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label={cnDialog.kind === "topup" ? L("国产模型充值", "Top up") : L("国产模型价格", "Model prices")}
+        >
+          <div className={`imgenai-acct-modal ${cnDialog.kind === "prices" ? "is-wide" : ""}`.trim()}>
+            <div className="imgenai-acct-modal-head">
+              <h3>{cnDialog.kind === "topup" ? L("国产模型充值", "Top up") : L("国产模型价格", "Model prices")}</h3>
+              <button aria-label={L("关闭", "Close")} className="imgenai-acct-modal-close" onClick={() => setCnDialog(null)} type="button">
+                <X size={15} />
+              </button>
+            </div>
+            {cnDialog.kind === "topup" ? (
+              <>
+                <div className="imgenai-acct-modal-body">
+                  <div className="imgenai-acct-packs is-three">
+                    {cnAmounts.map((amount) => (
+                      <button
+                        key={amount}
+                        aria-pressed={amount === cnDialog.amount}
+                        className={`imgenai-acct-plan is-cn ${amount === cnDialog.amount ? "is-selected" : ""}`.trim()}
+                        onClick={() => setCnDialog({ kind: "topup", amount })}
+                        type="button"
+                      >
+                        <span className="imgenai-acct-pack-usd imgenai-acct-tabular">¥{amount}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="imgenai-acct-row-desc">
+                    {L("用多少扣多少，余额不清零。订阅到期后余额先冻结，续费后恢复。", "Pay as you go; the balance never resets. It is frozen when your plan expires and restored on renewal.")}
+                  </div>
+                </div>
+                <div className="imgenai-acct-modal-foot">
+                  <button className="imgenai-acct-btn" onClick={() => setCnDialog(null)} type="button">
+                    {L("取消", "Cancel")}
+                  </button>
+                  <button
+                    className="imgenai-acct-btn is-brand imgenai-acct-tabular"
+                    disabled={busyAction !== null}
+                    onClick={() => void topupCn(cnDialog.amount)}
+                    type="button"
+                  >
+                    {busyAction === "cn-topup" ? <Loader2 size={13} className="animate-spin" /> : null}
+                    {L(`微信支付 ¥${cnDialog.amount}`, `Pay ¥${cnDialog.amount}`)}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="imgenai-acct-modal-body">
+                <table className="imgenai-acct-prices imgenai-acct-tabular">
+                  <thead>
+                    <tr>
+                      <th>{L("模型", "Model")}</th>
+                      <th>{L("输入", "Input")}</th>
+                      <th>{L("输出", "Output")}</th>
+                      <th>{L("缓存命中", "Cached")}</th>
+                    </tr>
+                  </thead>
+                  {cnModels.map((model) => (
+                    <tbody key={model.id}>
+                      <tr>
+                        <td>
+                          {model.name}
+                          {model.offPeak ? <span className="imgenai-acct-prices-when">{L("忙时", "Peak")}</span> : null}
+                        </td>
+                        <td>{formatRmbPrice(model.price.input)}</td>
+                        <td>{formatRmbPrice(model.price.output)}</td>
+                        <td>{formatRmbPrice(model.price.cache)}</td>
+                      </tr>
+                      {model.offPeak ? (
+                        <tr className="is-off-peak">
+                          <td><span className="imgenai-acct-prices-when">{L("闲时", "Off-peak")}</span></td>
+                          <td>{formatRmbPrice(model.offPeak.input)}</td>
+                          <td>{formatRmbPrice(model.offPeak.output)}</td>
+                          <td>{formatRmbPrice(model.offPeak.cache)}</td>
+                        </tr>
+                      ) : null}
+                    </tbody>
+                  ))}
+                </table>
+                <div className="imgenai-acct-row-desc">
+                  <div>{L("以上为每百万 tokens 的价格", "Prices per million tokens")}</div>
+                  {sub?.cn_peak_note && cnModels.some((model) => model.offPeak) ? <div>{sub.cn_peak_note}</div> : null}
+                </div>
+              </div>
+            )}
           </div>
         </div>,
         document.body,

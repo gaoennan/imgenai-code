@@ -1506,7 +1506,12 @@ impl GatewaySettings {
 
     fn merge_extension_providers(mut self, providers: Vec<(String, crate::user_scripts::ExtensionProvider)>) -> Self {
         for (extension, mut provider) in providers {
-            let existing = self.providers.iter().position(|existing| existing.relay.id == provider.id);
+            // 拓展写进池里的那份短名可能因为重名带了后缀，所以也按来源认，免得同一家出现两份。
+            let pooled = crate::gateway::extension_pool::pool_source(&extension, &provider.id);
+            let existing = self
+                .providers
+                .iter()
+                .position(|existing| existing.relay.id == provider.id || existing.source == pooled);
             if existing.is_some() && !provider.override_existing {
                 continue;
             }

@@ -7,6 +7,7 @@
  *     - --imgenai-brand：钴蓝（主操作、GPT 额度条、上手指引高亮、未读标识）
  *     - --imgenai-gem：清透青蓝（Gemini 独立额度池、Antigravity 通道）
  *     - --imgenai-claude：陶土橙（Claude 独立额度池、Claude Code 通道，与官网 Claude 专区同色）
+ *     - --imgenai-cn：竹青（国产模型余额）
  * - 彻底淘汰散落在各处的电光紫（250 84% 64%）与硬编码粗色条。
  */
 
@@ -22,6 +23,8 @@
   --imgenai-gem-fg: 197 92% 65%;
   --imgenai-claude: 15 55% 54%;
   --imgenai-claude-fg: 16 74% 73%;
+  --imgenai-cn: 165 45% 42%;
+  --imgenai-cn-fg: 165 42% 62%;
   --imgenai-guide: var(--imgenai-brand);
   --imgenai-track: 0 0% 100% / 0.09;
 }
@@ -37,6 +40,8 @@
   --imgenai-gem-fg: 201 96% 32%;
   --imgenai-claude: 16 53% 50%;
   --imgenai-claude-fg: 16 59% 40%;
+  --imgenai-cn: 168 50% 36%;
+  --imgenai-cn-fg: 170 58% 27%;
   --imgenai-guide: var(--imgenai-brand);
   --imgenai-track: 0 0% 0% / 0.08;
 }

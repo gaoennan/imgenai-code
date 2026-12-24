@@ -29,6 +29,8 @@ export type AgentFocus = "codex" | "enhance" | "all" | null;
 /** 内置拓展「imgenai 账户」的 key 与它写进供应商池的来源（见 assets/extensions/imgenai-account/codexpp.json）。 */
 export const IMGENAI_ACCOUNT_KEY = "bundled:imgenai-account";
 export const IMGENAI_POOL_SOURCE = "extension-pool:imgenai-account/imgenai";
+/** 同一个拓展写进来的国产模型：地址相同，密钥和余额都是单独的，不能当成 GPT 那家。 */
+export const IMGENAI_CN_POOL_SOURCE = "extension-pool:imgenai-account/imgenai-cn";
 
 export const GUIDE_STORAGE_KEY = "imgenai.guide";
 const GUIDE_VERSION = 1;
@@ -96,9 +98,15 @@ export function imgenaiEntry(payload: GatewayPayload | null): GatewayPoolEntry |
       entry.enabled !== false
       && entry.keyCount > 0
       && (entry.protocol === "responses" || entry.protocol === "chatCompletions")
+      && entry.source !== IMGENAI_CN_POOL_SOURCE
       && isImgenaiUrl(entry.baseUrl)
       && Boolean(recommendedModel(entry))
     );
+}
+
+/** 供应商池里的国产模型；充过值的账号才有。 */
+export function imgenaiCnEntry(payload: GatewayPayload | null): GatewayPoolEntry | undefined {
+  return payload?.pool.find((entry) => entry.source === IMGENAI_CN_POOL_SOURCE);
 }
 
 function chatModel(entry: GatewayPoolEntry, model: string): boolean {
@@ -146,17 +154,18 @@ function routableProviderIds(payload: GatewayPayload, model: string, exclude: st
   return ids;
 }
 
-/** Codex 已接入网关，且默认模型实际发到 imgenai。默认模型发到别家（如用户自己的 Key）不算。 */
+/** Codex 已接入网关，且默认模型实际发到 imgenai（GPT 或国产模型）。默认模型发到别家（如用户自己的 Key）不算。 */
 export function codexUsesImgenai(payload: GatewayPayload | null): boolean {
-  const entry = imgenaiEntry(payload);
-  if (!payload || !entry) return false;
+  const entries = [imgenaiEntry(payload), imgenaiCnEntry(payload)].filter((entry) => entry !== undefined);
+  if (!payload || !entries.length) return false;
   const agent = payload.agents.find((item) => item.agent === "codex") ?? null;
   const binding = payload.gateway.bindings.codex;
   const exclude = binding?.poolExclude ?? [];
   const model = agent?.defaultModel.trim() ?? "";
   if (!agent || !agent.enabled || binding?.enabled === false || agent.drift || !payload.helperRunning || !model) return false;
   if (!modelRoutable(payload, model, exclude)) return false;
-  return routableProviderIds(payload, model, exclude).has(entry.id);
+  const routed = routableProviderIds(payload, model, exclude);
+  return entries.some((entry) => routed.has(entry.id));
 }
 
 export function guideProgress(facts: GuideFacts): GuideProgress {
@@ -189,12 +198,13 @@ export function recommendedModel(entry: GatewayPoolEntry | undefined): string | 
 /**
  * 一键接入要写的 Codex 绑定：和在「Codex 接入」的模型选择器里点 imgenai 下的这个模型完全一样
  * （默认模型写成 `<供应商 id>/<模型>` 并记下来源），并确保 imgenai 没被排除在 Codex 的供应商范围外。
+ * 没有 GPT 那家时（只开了别的档位、充了国产模型余额）接入国产模型。
  * 返回 `{ error }` 时是界面上要提示的原因；`manual` 表示该带用户去选择器里手动选。
  */
 export function imgenaiCodexBinding(payload: GatewayPayload | null):
   | { binding: AgentBinding; model: string }
   | { error: string; manual?: boolean } {
-  const entry = imgenaiEntry(payload);
+  const entry = imgenaiEntry(payload) ?? imgenaiCnEntry(payload);
   const model = recommendedModel(entry);
   if (!payload || !entry || !model) return { error: "没找到 imgenai 的模型，确认账户页里订阅已开通后再试。" };
   const previous = payload.gateway.bindings.codex;

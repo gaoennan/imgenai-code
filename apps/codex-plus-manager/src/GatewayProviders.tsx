@@ -1408,6 +1408,7 @@ type CatalogItem = { key: string; name: string; sub?: string; added?: boolean; i
  * 登录后由 Rust 侧 `gateway::extension_pool` 写进供应商池，来源记为 `extension-pool:<拓展 id>/<供应商 id>`。 */
 const IMGENAI_ACCOUNT_EXTENSION = "bundled:imgenai-account";
 const IMGENAI_POOL_SOURCE = "extension-pool:imgenai-account/imgenai";
+const IMGENAI_CN_POOL_SOURCE = "extension-pool:imgenai-account/imgenai-cn";
 const IMGENAI_BASE_URL = "https://api.imgenai.net/v1";
 
 /** 编辑时给哪些 Agent 用（#3030）：每个已接入 Agent 一个开关，改的是各自的「挑选」排除列表。 */
@@ -1538,7 +1539,7 @@ function ProviderCatalog({
   // 这里点它打开账户页（没登录就登录，登录了看额度、去选模型），不走手填密钥的表单。
   // 用户自己手动加过同一地址的也算已添加（这时拓展不会再重复写一份）。
   const imgenaiAdded = Boolean(payload?.pool.some((entry) => entry.source === IMGENAI_POOL_SOURCE
-    || entry.baseUrl.trim().replace(/\/+$/, "").toLowerCase() === IMGENAI_BASE_URL));
+    || entry.source !== IMGENAI_CN_POOL_SOURCE && entry.baseUrl.trim().replace(/\/+$/, "").toLowerCase() === IMGENAI_BASE_URL));
   const imgenai: CatalogItem[] = hit("imgenai", IMGENAI_BASE_URL) ? [{
     key: "imgenai",
     name: "imgenai",

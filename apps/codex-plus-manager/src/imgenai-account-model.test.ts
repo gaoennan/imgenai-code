@@ -4,11 +4,17 @@ import path from "node:path";
 import test from "node:test";
 import {
   accountDisplayName,
+  cnKeyAction,
+  cnModelsFor,
+  cnStateOf,
+  cnTopupAmounts,
   defaultSelectedPlan,
   describePlanAction,
   describePlanCardSubtitle,
   formatCompactUsd,
   formatImgenaiTodaySpend,
+  formatRmb,
+  formatRmbPrice,
   formatUsd,
   hasGemPool,
   hasGptPool,
@@ -315,4 +321,82 @@ test("用量页服务端今日已用：单池/双池/回退与中英文格式正
   const stacked = formatImgenaiTodaySpend({ ...claude, active: true, tier: "pro", daily_cap_usd: 80, daily_used_usd: 5, daily_remaining_usd: 75, gemini_eligible: false });
   assert.equal(stacked?.value, "$15.00");
   assert.equal(stacked?.hint, "GPT $5.00 · Claude $10.00");
+});
+
+test("免费互切的次数和等待天数按网站给的写：旗舰档每天 1 次，其余 30 天 1 次", () => {
+  const max = IMGENAI_PLANS.find((plan) => plan.key === "max")!;
+  const gemini = IMGENAI_PLANS.find((plan) => plan.key === "gemini")!;
+  const flag = (allowed: boolean): ImgenaiSubscription => ({
+    active: true, tier: "max_claude", switches: { max: { allowed, cooldown_days: 1, cooldown_days_left: allowed ? 0 : 1 } },
+  });
+  assert.equal(describePlanCardSubtitle(flag(true), max), "免费互切（每天限 1 次）");
+  assert.match(describePlanAction(flag(true), max).note, /（每天限 1 次）$/);
+  assert.equal(describePlanCardSubtitle(flag(false), max), "互切冷却中（明天可切）");
+  assert.equal(describePlanAction(flag(false), max).note, "今天已切换过套餐，明天可再次免费切换");
+  assert.equal(describePlanAction(flag(false), max).disabled, true);
+
+  const pro: ImgenaiSubscription = { active: true, tier: "pro", switches: { gemini: { allowed: false, cooldown_days: 30, cooldown_days_left: 12 } } };
+  assert.equal(describePlanCardSubtitle(pro, gemini), "互切冷却中（约 12 天后可切）");
+  assert.equal(describePlanAction(pro, gemini).note, "30 天内已切换过套餐，约 12 天后可再次免费切换");
+});
+
+test("国产模型：没开放时整块不显示，其余按订阅和余额分四种", () => {
+  const paid: ImgenaiSubscription = { active: true, tier: "paid", cn_enabled: true, cn_eligible: true, cn_balance_rmb: 0, cn_used_rmb: 0 };
+  assert.equal(cnStateOf(null), "hidden");
+  assert.equal(cnStateOf({ active: true, tier: "paid" }), "hidden");
+  assert.equal(cnStateOf({ ...paid, cn_enabled: false, cn_balance_rmb: 10 }), "hidden");
+  assert.equal(cnStateOf(paid), "unused");
+  assert.equal(cnStateOf({ ...paid, cn_balance_rmb: 8.5 }), "ready");
+  assert.equal(cnStateOf({ ...paid, cn_used_rmb: 10 }), "ready", "用完了也还在，充值后接着用");
+  assert.equal(cnStateOf({ ...paid, active: false, cn_eligible: false }), "locked");
+  assert.equal(cnStateOf({ ...paid, active: false, cn_eligible: false, cn_balance_rmb: 8.5, cn_frozen: true }), "frozen");
+});
+
+test("国产模型的价格表和充值金额以网站返回的为准，不合规的忽略", () => {
+  const sub: ImgenaiSubscription = {
+    cn_topup_amounts: [50, 10, 10, 0, -5, 200],
+    cn_models: [
+      { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", input_rmb: 9, output_rmb: 27, cache_rmb: 0.9, off_peak: { input_rmb: 4.5, output_rmb: 13.5, cache_rmb: 0.45 } },
+      { id: "minimax-m4", input_rmb: 5, output_rmb: 20, cache_rmb: 0.3, off_peak: null },
+      { id: "坏 名字", input_rmb: 1, output_rmb: 1 },
+      { id: "no-price" },
+    ],
+  };
+  assert.deepEqual(cnTopupAmounts(sub), [10, 50, 200]);
+  assert.deepEqual(cnTopupAmounts({}), []);
+  assert.deepEqual(cnModelsFor(sub), [
+    { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", price: { input: 9, output: 27, cache: 0.9 }, offPeak: { input: 4.5, output: 13.5, cache: 0.45 } },
+    { id: "minimax-m4", name: "minimax-m4", price: { input: 5, output: 20, cache: 0.3 }, offPeak: null },
+  ]);
+  assert.deepEqual(cnModelsFor(null), []);
+  assert.equal(formatRmb(12.5), "¥12.50");
+  assert.equal(formatRmb(-0.02), "¥0.00");
+  assert.equal(formatRmb(undefined), "—");
+  assert.deepEqual([9, 13.5, 0.04].map(formatRmbPrice), ["¥9", "¥13.5", "¥0.04"]);
+});
+
+test("国产模型密钥：充过才取，换账号重新核对，没充过或没开放就清掉，冻结时留着", () => {
+  const ready: ImgenaiSubscription = { active: true, tier: "paid", cn_enabled: true, cn_eligible: true, cn_balance_rmb: 10, cn_used_rmb: 0 };
+  const unused = { ...ready, cn_balance_rmb: 0 };
+  const frozen = { ...ready, active: false, cn_eligible: false, cn_frozen: true };
+  const act = (sub: ImgenaiSubscription | null, key: string, owner: string | null) => cnKeyAction({ sub, account: "7", owner, key });
+  assert.equal(act(ready, "", null), "fetch");
+  assert.equal(act(ready, "sk-cn", "7"), "none");
+  assert.equal(act(ready, "sk-cn", null), "fetch", "刚启动：核对是不是这个账号的");
+  assert.equal(act(ready, "sk-cn", "3"), "fetch", "换了账号");
+  assert.equal(act(unused, "", null), "none", "没充过的不往模型列表里加");
+  assert.equal(act(unused, "sk-cn", "3"), "clear");
+  assert.equal(act({ ...ready, cn_enabled: undefined }, "sk-cn", "7"), "clear");
+  assert.equal(act(frozen, "sk-cn", "7"), "none");
+  assert.equal(act(frozen, "sk-cn", "3"), "fetch");
+  assert.equal(act(frozen, "", null), "none");
+  // 账户信息没读全时不动，免得把好好的密钥清掉。
+  assert.equal(act(null, "sk-cn", "7"), "none");
+  assert.equal(act({}, "sk-cn", "7"), "none");
+});
+
+test("国产模型的密钥同步只动自己的两项配置，退出登录时一起清掉", () => {
+  const hook = read("useImgenaiCnKey.ts");
+  assert.doesNotMatch(hook, /\bapiKey\s*:/);
+  assert.match(read("ImgenaiAccountScreen.tsx"), /await persistApiKey\(""\);\s*await onClearCnKey\(\);/);
 });

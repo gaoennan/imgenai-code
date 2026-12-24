@@ -638,7 +638,9 @@
       if (upgrade) {
         detail.textContent = `补差价 ¥${upgrade.price} 升级${upgrade.is_cross_line ? "（跨线）" : ""}，到期日不变`;
       } else if (sw) {
-        detail.textContent = sw.allowed ? `免费互切（每 ${sw.cooldown_days || 30} 天限 1 次）` : `互切冷却中（约 ${sw.cooldown_days_left || 1} 天后可切）`;
+        detail.textContent = sw.allowed
+          ? `免费互切（${sw.cooldown_days === 1 ? "每天" : `每 ${sw.cooldown_days || 30} 天`}限 1 次）`
+          : `互切冷却中（${sw.cooldown_days === 1 ? "明天可切" : `约 ${sw.cooldown_days_left || 1} 天后可切`}）`;
       } else if (down) {
         detail.textContent = "有效期内不支持降档";
       } else if (sameTier) {
@@ -665,8 +667,10 @@
       buyBtn.disabled = !sw.allowed;
       buyBtn.textContent = sw.allowed ? `免费切换为${chosen.name}` : "互切冷却中";
       $("buy-note").textContent = sw.allowed
-        ? `到期日不变，当日额度按剩余比例折算，原有加油包自动冻结保留（每 ${sw.cooldown_days || 30} 天限 1 次）`
-        : `30 天内已切换过套餐，约 ${sw.cooldown_days_left || 1} 天后可再次免费切换`;
+        ? `到期日不变，当日额度按剩余比例折算，原有加油包自动冻结保留（${sw.cooldown_days === 1 ? "每天" : `每 ${sw.cooldown_days || 30} 天`}限 1 次）`
+        : sw.cooldown_days === 1
+          ? "今天已切换过套餐，明天可再次免费切换"
+          : `${sw.cooldown_days || 30} 天内已切换过套餐，约 ${sw.cooldown_days_left || 1} 天后可再次免费切换`;
     } else if (down) {
       buyBtn.disabled = true;
       buyBtn.textContent = "暂不支持降档";

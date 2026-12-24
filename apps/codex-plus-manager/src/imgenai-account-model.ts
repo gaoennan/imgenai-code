@@ -91,6 +91,73 @@ export function packsFor(sub: ImgenaiSubscription | null | undefined): ImgenaiPa
   return list.map((pack) => ({ ...pack, better: pack.usd / pack.price > list[0].usd / list[0].price }));
 }
 
+export type ImgenaiCnPrice = { input: number; output: number; cache: number };
+
+/** 网站返回的国产模型和价格（元 / 百万 tokens）；`off_peak` 有值时，外层是忙时价，里面是闲时价。 */
+type ImgenaiServerCnPrice = { input_rmb?: number; output_rmb?: number; cache_rmb?: number };
+export type ImgenaiServerCnModel = ImgenaiServerCnPrice & { id?: string; name?: string; off_peak?: ImgenaiServerCnPrice | null };
+
+export type ImgenaiCnModel = { id: string; name: string; price: ImgenaiCnPrice; offPeak: ImgenaiCnPrice | null };
+
+function cnPriceOf(raw: ImgenaiServerCnPrice | null | undefined): ImgenaiCnPrice | null {
+  const price = { input: usdOf(raw?.input_rmb), output: usdOf(raw?.output_rmb), cache: usdOf(raw?.cache_rmb) };
+  return price.input > 0 && price.output > 0 ? price : null;
+}
+
+/** 在售的国产模型，以网站返回的为准。 */
+export function cnModelsFor(sub: ImgenaiSubscription | null | undefined): ImgenaiCnModel[] {
+  return (Array.isArray(sub?.cn_models) ? sub.cn_models : []).flatMap((model) => {
+    const price = cnPriceOf(model);
+    return /^[A-Za-z0-9._:/-]{1,100}$/.test(model?.id ?? "") && price
+      ? [{ id: model.id!, name: model.name?.trim() || model.id!, price, offPeak: cnPriceOf(model.off_peak) }]
+      : [];
+  });
+}
+
+/** 能充的金额（元），以网站返回的为准，从小到大。 */
+export function cnTopupAmounts(sub: ImgenaiSubscription | null | undefined): number[] {
+  const amounts = (Array.isArray(sub?.cn_topup_amounts) ? sub.cn_topup_amounts : []).map(usdOf).filter((amount) => amount >= 1);
+  return [...new Set(amounts)].sort((left, right) => left - right);
+}
+
+/** 充过值或用过。没充过的账号不往 Codex 的模型列表里加国产模型。 */
+function hasCnHistory(sub: ImgenaiSubscription): boolean {
+  return usdOf(sub.cn_balance_rmb) > 0 || usdOf(sub.cn_used_rmb) > 0;
+}
+
+/**
+ * 国产模型这一块该显示成什么样：
+ * hidden 没开放；locked 没有能用的订阅；frozen 订阅到期、余额冻结；unused 能充但还没充过；ready 充过，能用。
+ */
+export type ImgenaiCnState = "hidden" | "locked" | "frozen" | "unused" | "ready";
+
+export function cnStateOf(sub: ImgenaiSubscription | null | undefined): ImgenaiCnState {
+  if (sub?.cn_enabled !== true) return "hidden";
+  if (sub.cn_frozen === true || (!sub.cn_eligible && usdOf(sub.cn_balance_rmb) > 0)) return "frozen";
+  if (!sub.cn_eligible) return "locked";
+  return hasCnHistory(sub) ? "ready" : "unused";
+}
+
+/**
+ * 本机存的国产模型密钥该怎么处理：fetch 去取当前账号的那把，clear 清掉，none 不动。
+ * `owner` 是本次运行里已经核对过、这把密钥所属的账号；换了账号或刚启动时要重新核对。
+ * 订阅到期（冻结）时不清掉：续费后接着用，Codex 里选好的模型也不丢。
+ */
+export function cnKeyAction({ sub, account, owner, key }: {
+  sub: ImgenaiSubscription | null | undefined;
+  account: string;
+  owner: string | null;
+  key: string;
+}): "none" | "fetch" | "clear" {
+  if (!sub || typeof sub.active !== "boolean") return "none";
+  if (sub.cn_enabled !== true || !hasCnHistory(sub)) return key ? "clear" : "none";
+  if (key) return owner === account ? "none" : "fetch";
+  return cnStateOf(sub) === "ready" ? "fetch" : "none";
+}
+
+/** 网站拒绝给国产模型密钥的几种原因：这个账号现在用不了，本机存着的也不是它的。 */
+export const CN_KEY_DENIED_CODES = new Set(["CN_NEED_SUB", "CN_NOT_ENABLED"]);
+
 let requestedPlan: ImgenaiPlanKey | null = null;
 
 /** 从别的页面点「去开通」时先记下想买的套餐，账户页打开后选中它。 */
@@ -195,6 +262,18 @@ export type ImgenaiSubscription = {
   claude_daily_cap_usd?: number;
   claude_daily_remaining_usd?: number;
   claude_daily_used_usd?: number;
+  /** 国产模型：按人民币余额计费，和上面几份每日额度无关。没有这些字段表示没开放。 */
+  cn_enabled?: boolean;
+  /** 有没有能用它的订阅，由网站判断。 */
+  cn_eligible?: boolean;
+  cn_balance_rmb?: number;
+  cn_used_rmb?: number;
+  cn_today_used_rmb?: number;
+  cn_frozen?: boolean;
+  cn_topup_amounts?: number[];
+  /** 忙时是哪些时段。 */
+  cn_peak_note?: string;
+  cn_models?: ImgenaiServerCnModel[];
 };
 
 export type ImgenaiApiKeyItem = {
@@ -244,6 +323,17 @@ export function sidebarAccountTitle(account: { id?: string | number; phone?: str
 export function formatUsd(value: unknown): string {
   const num = Number(value);
   return Number.isFinite(num) ? `$${num.toFixed(2)}` : "—";
+}
+
+/** 人民币余额，两位小数。 */
+export function formatRmb(value: unknown): string {
+  const num = Number(value ?? NaN);
+  return Number.isFinite(num) ? `¥${Math.max(0, num).toFixed(2)}` : "—";
+}
+
+/** 单价：有几位写几位，不补零。 */
+export function formatRmbPrice(value: number): string {
+  return value > 0 ? `¥${Number(value.toFixed(4))}` : "—";
 }
 
 export function formatCompactUsd(value: unknown): string {
@@ -328,6 +418,16 @@ export function describeSwitchEffect(sub: ImgenaiSubscription | null | undefined
     : "到期日不变，当日额度按剩余比例折算，原有加油包自动冻结保留";
 }
 
+/** 多久能免费互切一次。 */
+export function describeSwitchLimit(sw: ImgenaiSwitchOffer): string {
+  const days = sw.cooldown_days || 30;
+  return days === 1 ? "每天限 1 次" : `每 ${days} 天限 1 次`;
+}
+
+function switchWait(sw: ImgenaiSwitchOffer): string {
+  return sw.cooldown_days === 1 ? "明天可切" : `约 ${sw.cooldown_days_left || 1} 天后可切`;
+}
+
 export function describePlanCardSubtitle(sub: ImgenaiSubscription | null | undefined, plan: ImgenaiPlan): string {
   const upgrade = planUpgradeOf(sub, plan.key);
   const sw = planSwitchOf(sub, plan.key);
@@ -338,8 +438,8 @@ export function describePlanCardSubtitle(sub: ImgenaiSubscription | null | undef
   }
   if (sw) {
     return sw.allowed
-      ? `免费互切（每 ${sw.cooldown_days || 30} 天限 1 次）`
-      : `互切冷却中（约 ${sw.cooldown_days_left || 1} 天后可切）`;
+      ? `免费互切（${describeSwitchLimit(sw)}）`
+      : `互切冷却中（${switchWait(sw)}）`;
   }
   if (down) return "有效期内不支持降档";
   if (sameTier && plan.stackable) return `已开通，${formatCnDate(sub?.claude_expire_at)} 到期`;
@@ -359,8 +459,10 @@ export function describePlanAction(sub: ImgenaiSubscription | null | undefined, 
       disabled: !sw.allowed,
       buttonText: sw.allowed ? `免费切换为${chosen.name}` : "互切冷却中",
       note: sw.allowed
-        ? `${describeSwitchEffect(sub, chosen)}（每 ${sw.cooldown_days || 30} 天限 1 次）`
-        : `30 天内已切换过套餐，约 ${sw.cooldown_days_left || 1} 天后可再次免费切换`,
+        ? `${describeSwitchEffect(sub, chosen)}（${describeSwitchLimit(sw)}）`
+        : sw.cooldown_days === 1
+          ? "今天已切换过套餐，明天可再次免费切换"
+          : `${sw.cooldown_days || 30} 天内已切换过套餐，约 ${sw.cooldown_days_left || 1} 天后可再次免费切换`,
       amount: 0,
       payLabel: `切换为${chosen.name}`,
     };

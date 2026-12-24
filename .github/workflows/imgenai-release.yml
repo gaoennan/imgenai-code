@@ -3,6 +3,7 @@
 #   准备    建草稿 Release
 #   macOS   两个架构各编一遍 → 合成通用二进制 → 打 DMG（没配签名时 ad-hoc 签名）→ 公证。
 #           公证等超时就在这次运行上点「Re-run failed jobs」，会接着等同一个提交，不重新打包。
+#           GitHub 的 arm64 Mac 紧张、15 分钟排不到会自动取消：手动运行本工作流，选 macos-15-intel 并勾 mac_only。
 #   Windows 编译 → NSIS 安装包 + zip
 #   收尾    SHA256SUMS.txt、latest.json（客户端自动更新读它）。推标签触发时停在草稿，
 #           确认安装包没问题后在 GitHub 网页上点发布，或手动运行本工作流并勾选 publish。
@@ -28,6 +29,15 @@ on:
         description: "附件齐了以后公开发布（不勾就停在草稿）"
         default: false
         type: boolean
+      mac_only:
+        description: "只出 Mac 包，Windows 包沿用草稿里已有的"
+        default: false
+        type: boolean
+      mac_runner:
+        description: "Mac 用哪类构建机；macos-15 排不到时改 macos-15-intel（两类各排各的，Intel 没有缓存，编得慢些）"
+        default: macos-15
+        type: choice
+        options: [macos-15, macos-15-intel]
 
 permissions:
   contents: write
@@ -76,7 +86,7 @@ jobs:
   macos-build:
     name: macOS build (${{ matrix.target }})
     needs: prepare
-    runs-on: macos-15
+    runs-on: ${{ inputs.mac_runner || 'macos-15' }}
     strategy:
       matrix:
         target: [x86_64-apple-darwin, aarch64-apple-darwin]
@@ -134,7 +144,7 @@ jobs:
   macos-dmg:
     name: macOS DMG (universal)
     needs: [prepare, macos-build]
-    runs-on: macos-15
+    runs-on: ${{ inputs.mac_runner || 'macos-15' }}
     # Apple 新账号头几次公证可能排几个小时；留足时间（GitHub 上限 6 小时）。
     # 提交公证后包和提交号先存成构建产物（macos-dmg-pending）。等超时了在这次运行上点「Re-run failed jobs」，
     # 会接着等同一个提交并装订这个包，不重新打包，也不用从头排队。
@@ -331,6 +341,7 @@ jobs:
   windows:
     name: Windows installer
     needs: prepare
+    if: ${{ !inputs.mac_only }}
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -418,6 +429,8 @@ jobs:
   publish:
     name: Checksums, latest.json and publish
     needs: [prepare, macos-dmg, windows]
+    # 只出 Mac 包时 windows 是跳过的，也要往下走；缺 Windows 包的话下面 latest.json 那一步会报错。
+    if: ${{ !cancelled() && needs.macos-dmg.result == 'success' && (needs.windows.result == 'success' || (inputs.mac_only && needs.windows.result == 'skipped')) }}
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.prepare.outputs.version }}

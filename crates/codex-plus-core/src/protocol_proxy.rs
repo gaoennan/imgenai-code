@@ -136,14 +136,14 @@ pub fn protocol_proxy_port() -> u16 {
         .unwrap_or(DEFAULT_PROTOCOL_PROXY_PORT)
 }
 
-fn env_protocol_proxy_port() -> Option<u16> {
+pub(crate) fn env_protocol_proxy_port() -> Option<u16> {
     std::env::var("CODEX_PLUS_PROTOCOL_PROXY_PORT")
         .ok()
         .and_then(|value| value.trim().parse::<u16>().ok())
         .filter(|port| *port > 0)
 }
 
-fn persisted_protocol_proxy_port_path() -> std::path::PathBuf {
+pub(crate) fn persisted_protocol_proxy_port_path() -> std::path::PathBuf {
     crate::paths::default_app_state_dir().join(PROTOCOL_PROXY_PORT_FILE)
 }
 
@@ -156,7 +156,7 @@ fn read_persisted_protocol_proxy_port(path: &std::path::Path) -> Option<u16> {
         .filter(|port| *port > 0)
 }
 
-fn persist_protocol_proxy_port(path: &std::path::Path, port: u16) -> anyhow::Result<()> {
+pub(crate) fn persist_protocol_proxy_port(path: &std::path::Path, port: u16) -> anyhow::Result<()> {
     // 在覆盖当前值前保存迁移链。只记录本工具实际使用过的端口，不能把任意
     // loopback URL 当成自己的代理，否则会覆盖用户配置的其它本地服务。
     let history_path = path.with_file_name(PROTOCOL_PROXY_PORT_HISTORY_FILE);

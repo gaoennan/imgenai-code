@@ -4381,8 +4381,12 @@ pub fn sync_resident_helper() -> Option<u16> {
             settings.helper_max_request_body_bytes(),
         );
     }
-    match codex_plus_core::resident_helper::ensure_resident_helper(port) {
-        Ok(()) => {
+    // imgenai 分发版：端口绑不上（被 Windows 划走或被别的程序占着）时换一个，已接入的 Agent 跟着改到新端口。
+    let started = codex_plus_core::resident_helper::ensure_resident_helper(port)
+        .map(|()| port)
+        .or_else(|error| codex_plus_core::imgenai_port::start_helper_on_another_port(port, error));
+    match started {
+        Ok(port) => {
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                 "manager.resident_helper.ready",
                 serde_json::json!({ "port": port }),

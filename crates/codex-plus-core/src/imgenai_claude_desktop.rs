@@ -72,23 +72,7 @@ fn package_roots(packages: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 国产模型写进桌面版的样子：带上好读的名称；桌面版自己按 opus、haiku 这样的档次要模型时，落到选中的和小的那个上。
-pub fn named_models(models: &[(String, String)], main: &str, small: &str) -> Vec<Value> {
-    models
-        .iter()
-        .map(|(id, name)| {
-            let mut entry = json!({ "name": id, "labelOverride": name });
-            if id == main {
-                entry["anthropicFamilyTier"] = json!("opus");
-            } else if id == small {
-                entry["anthropicFamilyTier"] = json!("haiku");
-            }
-            entry
-        })
-        .collect()
-}
-
-fn profile(api_key: &str, models: &[Value]) -> Map<String, Value> {
+fn profile(api_key: &str, models: &[String]) -> Map<String, Value> {
     let mut profile = Map::new();
     profile.insert("inferenceProvider".into(), json!("gateway"));
     profile.insert("inferenceCredentialKind".into(), json!("static"));
@@ -117,20 +101,20 @@ impl ClaudeDesktop {
     }
 
     /// 接入：写好配置并设为正在用的。返回内容有没有变（变了的话，开着的桌面版要重启才生效）。
-    pub fn connect(&self, api_key: &str, models: &[Value]) -> anyhow::Result<bool> {
+    pub fn connect(&self, api_key: &str, models: &[String]) -> anyhow::Result<bool> {
         let mut state = self.load_state();
         state.used = true;
         self.write(state, api_key, models)
     }
 
     /// 现在接入的话要不要改文件。
-    pub fn up_to_date(&self, api_key: &str, models: &[Value]) -> bool {
+    pub fn up_to_date(&self, api_key: &str, models: &[String]) -> bool {
         self.connected() && self.load_state().written == fingerprint(&profile(api_key.trim(), models))
     }
 
     /// 刷新账号状态时调用：密钥或可用型号变了就更新；这个账号不能用 Claude 了（`None`）就恢复原来的配置。
     /// 没接入过，或者用户后来在桌面版里自己换成了别的配置时什么也不做。
-    pub fn refresh(&self, line: Option<(&str, &[Value])>) -> anyhow::Result<()> {
+    pub fn refresh(&self, line: Option<(&str, &[String])>) -> anyhow::Result<()> {
         let state = self.load_state();
         if !state.used {
             return Ok(());
@@ -156,7 +140,7 @@ impl ClaudeDesktop {
         self.put_back(self.load_state())
     }
 
-    fn write(&self, mut state: State, api_key: &str, models: &[Value]) -> anyhow::Result<bool> {
+    fn write(&self, mut state: State, api_key: &str, models: &[String]) -> anyhow::Result<bool> {
         let api_key = api_key.trim();
         anyhow::ensure!(!api_key.is_empty(), "缺少可用的中转密钥");
         let profile = profile(api_key, models);
@@ -349,22 +333,8 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
-    fn models(names: &[&str]) -> Vec<Value> {
-        names.iter().map(|name| json!(name)).collect()
-    }
-
-    #[test]
-    fn domestic_models_carry_readable_names_and_fill_the_tier_slots() {
-        let list = [("glm-5.4", "GLM-5.4"), ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash"), ("qwen4-max", "Qwen4 Max")]
-            .map(|(id, name)| (id.to_string(), name.to_string()));
-        assert_eq!(
-            json!(named_models(&list, "glm-5.4", "deepseek-v4.1-flash")),
-            json!([
-                { "name": "glm-5.4", "labelOverride": "GLM-5.4", "anthropicFamilyTier": "opus" },
-                { "name": "deepseek-v4.1-flash", "labelOverride": "DeepSeek V4.1 Flash", "anthropicFamilyTier": "haiku" },
-                { "name": "qwen4-max", "labelOverride": "Qwen4 Max" },
-            ])
-        );
+    fn models(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
     }
 
     #[test]

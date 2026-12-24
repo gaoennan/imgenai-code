@@ -104,6 +104,12 @@ function readFolder(): string {
   }
 }
 
+/** 装好 Claude Code 后通知侧栏，`detail` 是可执行文件路径。 */
+const CLI_FOUND_EVENT = "imgenai-claude-cli-found";
+/** 点了安装后每隔几秒看一次装好没有；终端被关掉的话，过了这个时间按钮重新可点。 */
+const INSTALL_CHECK_MS = 3000;
+const INSTALL_WAIT_MS = 3 * 60 * 1000;
+
 export type ClaudeSidebarRun = {
   /** 当前账号能用 Claude Code：有 Claude 额度，或选了国产模型。 */
   available: boolean;
@@ -137,6 +143,15 @@ export function useClaudeSidebarRun(
       void refresh();
     }
   }, [route, accountRevision, refresh]);
+
+  useEffect(() => {
+    const found = (event: Event) => {
+      const cliPath = (event as CustomEvent<string>).detail;
+      setStatus((current) => (current ? { ...current, cliPath } : current));
+    };
+    window.addEventListener(CLI_FOUND_EVENT, found);
+    return () => window.removeEventListener(CLI_FOUND_EVENT, found);
+  }, []);
 
   const loggedIn = status?.loggedIn === true;
   const available = loggedIn && status?.available === true;
@@ -180,6 +195,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   const [errorText, setErrorText] = useState("");
   const [needNode, setNeedNode] = useState(false);
   const [folder, setFolder] = useState(readFolder);
+  const [installing, setInstalling] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -202,6 +218,31 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
     void load();
   }, [load]);
 
+  // 安装在另一个终端窗口里跑：装好了页面自己更新，不用用户回来点刷新。自己在终端装的，切回窗口时也会认出来。
+  const missingCli = status?.loggedIn === true && !status.cliPath;
+  useEffect(() => {
+    if (!missingCli) return;
+    let stopped = false;
+    const check = async () => {
+      const result = await callAccount<{ cliPath?: string | null }>("claudeCli").catch(() => null);
+      const cliPath = result?.cliPath;
+      if (stopped || !cliPath) return;
+      setInstalling(false);
+      setStatus((current) => (current ? { ...current, cliPath } : current));
+      window.dispatchEvent(new CustomEvent(CLI_FOUND_EVENT, { detail: cliPath }));
+    };
+    const onFocus = () => void check();
+    window.addEventListener("focus", onFocus);
+    const timer = installing ? window.setInterval(() => void check(), INSTALL_CHECK_MS) : undefined;
+    const giveUp = installing ? window.setTimeout(() => setInstalling(false), INSTALL_WAIT_MS) : undefined;
+    return () => {
+      stopped = true;
+      window.removeEventListener("focus", onFocus);
+      window.clearInterval(timer);
+      window.clearTimeout(giveUp);
+    };
+  }, [missingCli, installing]);
+
   const run = async (kind: "launch" | "install" | "line" | "desktop", method: string, params: Record<string, unknown>, done?: string) => {
     if (busy) return;
     setBusy(kind);
@@ -212,6 +253,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
       setAskRestart(result?.code === "DESKTOP_RUNNING");
       if (result?.code === "DESKTOP_RUNNING") return;
       if (result?.ok) {
+        if (kind === "install") setInstalling(true);
         if (typeof result.desktopConnected === "boolean") {
           setStatus((current) => (current ? { ...current, desktopConnected: result.desktopConnected } : current));
         }
@@ -259,8 +301,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
       }
       setStatus(result);
       const name = source === "plan" ? "Claude" : result.cn?.models?.find((item) => item.id === result.cn?.model)?.name ?? L("国产模型", "domestic models");
-      const reopen = result.lineActive || result.desktopConnected;
-      void notify(TITLE, reopen ? L(`已换成 ${name}，重新打开 Claude Code 或桌面版后生效`, `Switched to ${name}. Reopen Claude Code or the desktop app to apply`) : L(`已换成 ${name}`, `Switched to ${name}`), "ok");
+      void notify(TITLE, result.lineActive ? L(`已换成 ${name}，重新打开 Claude Code 后生效`, `Switched to ${name}. Reopen Claude Code to apply`) : L(`已换成 ${name}`, `Switched to ${name}`), "ok");
       return true;
     } catch (error) {
       void notify(TITLE, String((error as Error)?.message || error), "failed");
@@ -300,7 +341,6 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   const installed = Boolean(status?.cliPath);
   const keepLine = status?.keepLine !== false;
   const lineActive = status?.lineActive === true;
-  const desktopConnected = available && status?.desktopConnected === true;
   const desktopLinks = DESKTOP_PACKAGES.map((item) => (
     <button
       className="imgenai-agy-link"
@@ -316,6 +356,8 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   const plan = status?.plan ?? {};
   const usingCn = status?.source === "cn";
   const planActive = loggedIn && status?.planActive === true;
+  // 桌面版只认 Claude 自己的模型：不管上面选了哪一边，都用 Claude 套餐。
+  const desktopConnected = planActive && status?.desktopConnected === true;
   const channels = plan.channels ?? [];
   const expireText = plan.expireAt ? new Date(plan.expireAt).toLocaleDateString("zh-CN") : "";
   const planName = (plan.bundled && plan.planLabel) || L("Claude 专享档", "Claude plan");
@@ -395,12 +437,12 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
             {available && !installed ? (
               <button
                 className="imgenai-agy-btn is-primary"
-                disabled={busy !== null}
+                disabled={busy !== null || installing}
                 onClick={() => void run("install", "installClaude", {})}
                 type="button"
               >
-                {icon("install", Download)}
-                <span>{L("安装 Claude Code", "Install Claude Code")}</span>
+                {installing ? <Loader2 className="spin" size={14} /> : icon("install", Download)}
+                <span>{installing ? L("正在安装…", "Installing…") : L("安装 Claude Code", "Install Claude Code")}</span>
               </button>
             ) : null}
             <button
@@ -613,8 +655,10 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                     "桌面版正开着，要关掉重开才能接入，没发出去的内容会丢。",
                     "The desktop app is open. It has to restart to connect, and unsent text will be lost.",
                   )
-                : !available
-                  ? L("官方离线安装包，国内直连下载，约 2.5 GB，下载后双击安装。", "Official offline installer, about 2.5 GB. Double-click it to install.")
+                : !planActive
+                  ? usingCn
+                    ? L("桌面版只支持 Claude 模型，要用的话先开通 Claude 套餐。", "The desktop app only runs Claude models. It needs a Claude plan.")
+                    : L("官方离线安装包，国内直连下载，约 2.5 GB，下载后双击安装。", "Official offline installer, about 2.5 GB. Double-click it to install.")
                   : desktopConnected
                     ? L(
                         "直接打开桌面版就走 imgenai，不用登录 Anthropic 账号。",
@@ -625,7 +669,12 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                         "Install it first, then click Connect and open. No Anthropic sign-in needed.",
                       )}
             </div>
-            {available && !askRestart ? (
+            {planActive && usingCn && !askRestart ? (
+              <div className="imgenai-agy-row-detail">
+                {L("桌面版只支持 Claude 模型，用的是你的 Claude 套餐额度，不扣国产模型余额。", "The desktop app only runs Claude models and uses your Claude plan, not the domestic balance.")}
+              </div>
+            ) : null}
+            {planActive && !askRestart ? (
               <div className="imgenai-agy-row-detail">
                 {desktopConnected
                   ? L(
@@ -669,7 +718,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
               ) : (
                 desktopLinks
               )}
-              {available ? (
+              {planActive ? (
                 <button
                   className="imgenai-agy-btn"
                   disabled={busy !== null}

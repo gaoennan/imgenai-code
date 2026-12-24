@@ -323,3 +323,13 @@
   opacity: 0.5;
   cursor: default;
 }
+
+.imgenai-claude-channels button[aria-busy="true"] {
+  opacity: 1;
+}
+
+.imgenai-claude-channels button svg {
+  display: inline-block;
+  margin-right: 5px;
+  vertical-align: -2px;
+}

@@ -32,6 +32,8 @@ const KEY_NAME: &str = "桌面客户端";
 const CN_KEY_NAME: &str = "国产模型";
 /// 带上国产模型专用密钥的列表。
 const CN_TOKENS: &str = "/api/relay/tokens?include_cn=1";
+/// 连 Claude 和国产模型的专用密钥一起列出来。
+const ALL_TOKENS: &str = "/api/relay/tokens?include_claude=1&include_cn=1";
 /// 「使用的模型」按页面分开记，这是两个页面的名字。
 const CLAUDE_AGENT: &str = "claude";
 const ANTIGRAVITY_AGENT: &str = "antigravity";
@@ -103,6 +105,7 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "claudeStatus" => account.claude_status().await,
         "launchClaude" => account.launch_claude(params).await,
         "installClaude" => account.install_claude(),
+        "claudeCli" => Ok(json!({ "cliPath": claude_cli_path() })),
         "claudeKeepLine" => account.claude_keep_line(params).await,
         "claudeChannel" => account.claude_channel(params).await,
         "claudeSource" => account.claude_source(params).await,
@@ -681,19 +684,22 @@ impl Account {
 
     /// 查询当前账号的 Gemini 密钥状态与本机 Antigravity 桌面版 / `agy` CLI 安装情况（只返回打码密钥）。
     async fn antigravity_status(&self) -> ApiResult<Value> {
-        let sessions = self.read_sessions();
-        if sessions.active_entry().is_none() {
+        if self.read_sessions().active_entry().is_none() {
             return Ok(json!({ "loggedIn": false }));
         }
-        let tokens = self.list_tokens().await?;
-        let gemini = pick_gemini_token(&tokens);
-        let wallet = CnWallet::from_subscription(&self.subscription().await?);
+        let data = self.line_info().await?;
         let choice = self.sources().get(ANTIGRAVITY_AGENT);
+        let route = self.antigravity_route(choice.line(), &data, &choice, false).await?;
+        log_line_error("refresh", self.antigravity_line().refresh(route.as_ref()));
+        Ok(self.antigravity_page(&data, &choice, route.as_ref()))
+    }
+
+    fn antigravity_page(&self, data: &LineInfo, choice: &Choice, route: Option<&AntigravityRoute>) -> Value {
+        let gemini = pick_gemini_token(&data.tokens);
         let has_gemini = gemini.and_then(usable_key).is_some();
-        let shown = choice.shown(has_gemini, &wallet);
-        let route = self.antigravity_route(choice.line(), &tokens, &wallet, &choice, false).await?;
+        let wallet = &data.wallet;
+        let shown = choice.shown(has_gemini, wallet);
         let line = self.antigravity_line();
-        log_line_error("refresh", line.refresh(route.as_ref()));
         let mut env = crate::imgenai_antigravity::detect_environment();
         let (key_name, key_masked) = match shown {
             Source::Plan => (
@@ -703,10 +709,10 @@ impl Account {
             Source::Cn => {
                 let main = wallet.main_model(choice.model.as_deref());
                 env.models = wallet.ordered(&main).into_iter().map(|(id, _)| id).collect();
-                (CN_KEY_NAME.to_string(), route.as_ref().map(|route| mask_key(&route.api_key)).unwrap_or_default())
+                (CN_KEY_NAME.to_string(), route.map(|route| mask_key(&route.api_key)).unwrap_or_default())
             }
         };
-        Ok(json!({
+        json!({
             "loggedIn": true,
             "available": match shown { Source::Plan => has_gemini, Source::Cn => wallet.ready },
             "source": shown,
@@ -717,33 +723,31 @@ impl Account {
             "keepLine": line.keep(),
             "lineActive": line.active(),
             "env": env,
-        }))
+        })
     }
 
     /// Antigravity 用的线路；现在用不了返回 None。`create`：国产模型还没有密钥时在网站上建一把。
     async fn antigravity_route(
         &self,
         source: Source,
-        tokens: &[Value],
-        wallet: &CnWallet,
+        data: &LineInfo,
         choice: &Choice,
         create: bool,
     ) -> ApiResult<Option<AntigravityRoute>> {
         if source == Source::Plan {
-            return Ok(pick_gemini_token(tokens).and_then(usable_key).map(|key| AntigravityRoute::gemini(&key)));
+            return Ok(pick_gemini_token(&data.tokens).and_then(usable_key).map(|key| AntigravityRoute::gemini(&key)));
         }
-        let main = wallet.main_model(choice.model.as_deref());
-        let key = self.cn_key(wallet, create).await?;
-        Ok(key.map(|api_key| AntigravityRoute { api_key, custom: wallet.ordered(&main) }))
+        let main = data.wallet.main_model(choice.model.as_deref());
+        let key = self.cn_key(data, create).await?;
+        Ok(key.map(|api_key| AntigravityRoute { api_key, custom: data.wallet.ordered(&main) }))
     }
 
     /// 马上要用的 Antigravity 线路：按页面上显示的那一边，拿不到时说清楚原因；同时记下这次用的是哪一边。
     async fn antigravity_access(&self) -> ApiResult<AntigravityRoute> {
-        let tokens = self.list_tokens().await?;
-        let wallet = CnWallet::from_subscription(&self.subscription().await?);
+        let data = self.line_info().await?;
         let mut choice = self.sources().get(ANTIGRAVITY_AGENT);
-        let source = choice.shown(pick_gemini_token(&tokens).and_then(usable_key).is_some(), &wallet);
-        let Some(route) = self.antigravity_route(source, &tokens, &wallet, &choice, true).await? else {
+        let source = choice.shown(pick_gemini_token(&data.tokens).and_then(usable_key).is_some(), &data.wallet);
+        let Some(route) = self.antigravity_route(source, &data, &choice, true).await? else {
             return Err(match source {
                 Source::Plan => ApiError::code("当前账号暂未开通 Gemini 密钥，请联系客服开通", "NO_GEMINI_KEY"),
                 Source::Cn => cn_not_ready(),
@@ -757,10 +761,9 @@ impl Account {
     /// 换「使用的模型」：先拿到新线路再记下选择，已经写进 Antigravity 配置的跟着换。
     async fn antigravity_source(&self, params: &Value) -> ApiResult<Value> {
         let choice = self.wanted_choice(ANTIGRAVITY_AGENT, params)?;
-        let tokens = self.list_tokens().await?;
-        let wallet = CnWallet::from_subscription(&self.subscription().await?);
+        let data = self.line_info().await?;
         let source = choice.line();
-        let Some(route) = self.antigravity_route(source, &tokens, &wallet, &choice, true).await? else {
+        let Some(route) = self.antigravity_route(source, &data, &choice, true).await? else {
             return Err(match source {
                 Source::Plan => ApiError::code("当前账号还没有开通 Gemini", "NO_GEMINI_KEY"),
                 Source::Cn => cn_not_ready(),
@@ -771,7 +774,7 @@ impl Account {
         if line.in_use() {
             line.refresh(Some(&route)).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
         }
-        self.antigravity_status().await
+        Ok(self.antigravity_page(&data, &choice, Some(&route)))
     }
 
     /// 按 Google 官方企业网关模式启动 Antigravity 桌面版、VS Code（Antigravity 插件）或 `agy` CLI，
@@ -829,19 +832,24 @@ impl Account {
         if self.read_sessions().active_entry().is_none() {
             return Ok(json!({ "loggedIn": false }));
         }
-        let sub = self.subscription().await?;
-        let (plan, wallet) = (ClaudePlan::from_subscription(&sub), CnWallet::from_subscription(&sub));
+        let data = self.line_info().await?;
         let choice = self.sources().get(CLAUDE_AGENT);
-        let shown = choice.shown(plan.active, &wallet);
         // 只看不建：密钥等真正写线路时再建。
-        let route = self.claude_route(choice.line(), &plan, &wallet, &choice, false).await?;
+        let route = self.claude_route(choice.line(), &data, &choice, false).await?;
+        log_claude_line_error("refresh", self.claude_line().refresh(route.as_ref()));
+        Ok(self.claude_page(&data, &choice))
+    }
+
+    fn claude_page(&self, data: &LineInfo, choice: &Choice) -> Value {
+        let (plan, wallet) = (&data.plan, &data.wallet);
+        let shown = choice.shown(plan.active, wallet);
         let line = self.claude_line();
-        log_claude_line_error("refresh", line.refresh(route.as_ref().map(|route| &route.line)));
+        // 桌面版只认 Claude 自己的模型，不跟着上面的选择走，一直用 Claude 套餐。
         let desktop = self.claude_desktop();
-        log_claude_line_error("refresh", desktop.refresh(route.as_ref().map(|route| (route.line.api_key.as_str(), route.desktop.as_slice()))));
-        let cli = crate::imgenai_claude::detect_cli();
+        let key = if plan.active { pick_claude_token(&data.tokens).and_then(usable_key) } else { None };
+        log_claude_line_error("refresh", desktop.refresh(key.as_deref().map(|key| (key, plan.models.as_slice()))));
         let models: Vec<String> = match shown {
-            Source::Plan => plan.models,
+            Source::Plan => plan.models.clone(),
             Source::Cn => wallet.ordered(&wallet.main_model(choice.model.as_deref())).into_iter().map(|(id, _)| id).collect(),
         };
         let mut status = json!({
@@ -857,11 +865,17 @@ impl Account {
             "lineActive": line.active(),
             "settingsPath": line.settings_path().display().to_string(),
             "desktopConnected": desktop.connected(),
-            "cliPath": cli.map(|path| path.display().to_string()),
+            "cliPath": claude_cli_path(),
             "installCommand": crate::imgenai_claude::install_command(),
         });
-        status["plan"] = plan.raw;
-        Ok(status)
+        status["plan"] = plan.raw.clone();
+        status
+    }
+
+    /// 套餐、余额和密钥。两个请求一起发：有的客户连网站一趟就要一两秒。
+    async fn line_info(&self) -> ApiResult<LineInfo> {
+        let (sub, tokens) = tokio::try_join!(self.subscription(), self.tokens_at(ALL_TOKENS))?;
+        Ok(LineInfo { plan: ClaudePlan::from_subscription(&sub), wallet: CnWallet::from_subscription(&sub), tokens })
     }
 
     async fn subscription(&self) -> ApiResult<Value> {
@@ -888,68 +902,61 @@ impl Account {
     }
 
     /// 国产模型的密钥；现在用不了返回 None。`create`：没有就在网站上建一把。
-    async fn cn_key(&self, wallet: &CnWallet, create: bool) -> ApiResult<Option<String>> {
-        if !wallet.ready {
+    async fn cn_key(&self, data: &LineInfo, create: bool) -> ApiResult<Option<String>> {
+        if !data.wallet.ready {
             return Ok(None);
         }
-        if create {
-            return Ok(self.ensure_cn_key().await?.get("key").and_then(text_value));
+        let key = pick_cn_token(&data.tokens, &self.current_cn_key).and_then(usable_key);
+        if key.is_some() || !create {
+            return Ok(key);
         }
-        Ok(pick_cn_token(&self.tokens_at(CN_TOKENS).await?, &self.current_cn_key).and_then(usable_key))
+        Ok(self.ensure_cn_key().await?.get("key").and_then(text_value))
     }
 
-    /// Claude Code 和桌面版用的线路；现在用不了返回 None。`create`：没有专用密钥时在网站上建一把。
+    /// Claude Code 用的线路；现在用不了返回 None。`create`：没有专用密钥时在网站上建一把。
     async fn claude_route(
         &self,
         source: Source,
-        plan: &ClaudePlan,
-        wallet: &CnWallet,
+        data: &LineInfo,
         choice: &Choice,
         create: bool,
-    ) -> ApiResult<Option<ClaudeRoute>> {
+    ) -> ApiResult<Option<ClaudeCodeRoute>> {
         if source == Source::Plan {
-            let token = if plan.active { self.claude_token(create).await? } else { None };
-            return Ok(token.as_ref().and_then(usable_key).map(|key| ClaudeRoute {
-                line: ClaudeCodeRoute::claude(&key),
-                desktop: plan.models.iter().map(|model| json!(model)).collect(),
-            }));
+            return Ok(self.claude_key(data, create).await?.map(|key| ClaudeCodeRoute::claude(&key)));
         }
-        let main = wallet.main_model(choice.model.as_deref());
-        let small = wallet.small_model(&main);
-        Ok(self.cn_key(wallet, create).await?.map(|key| ClaudeRoute {
-            line: ClaudeCodeRoute::with_models(&key, &main, &small),
-            desktop: imgenai_claude_desktop::named_models(&wallet.ordered(&main), &main, &small),
-        }))
+        let main = data.wallet.main_model(choice.model.as_deref());
+        let small = data.wallet.small_model(&main);
+        Ok(self.cn_key(data, create).await?.map(|key| ClaudeCodeRoute::with_models(&key, &main, &small)))
     }
 
-    /// 换「使用的模型」：先拿到新线路再记下选择，已经接入的 Claude Code 和桌面版跟着换。
+    /// 换「使用的模型」：先拿到新线路再记下选择，已经接入的 Claude Code 跟着换。
     async fn claude_source(&self, params: &Value) -> ApiResult<Value> {
         let choice = self.wanted_choice(CLAUDE_AGENT, params)?;
-        let sub = self.subscription().await?;
-        let (plan, wallet) = (ClaudePlan::from_subscription(&sub), CnWallet::from_subscription(&sub));
+        let data = self.line_info().await?;
         let source = choice.line();
-        let Some(route) = self.claude_route(source, &plan, &wallet, &choice, true).await? else {
-            return Err(claude_unavailable(source, plan.active));
+        let Some(route) = self.claude_route(source, &data, &choice, true).await? else {
+            return Err(claude_unavailable(source, data.plan.active));
         };
         self.save_choice(CLAUDE_AGENT, &choice)?;
         let line = self.claude_line();
         if line.in_use() {
-            line.refresh(Some(&route.line)).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
+            line.refresh(Some(&route)).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
         }
-        // 桌面版的配置在刷新状态时一起更新。
-        self.claude_status().await
+        Ok(self.claude_page(&data, &choice))
     }
 
-    /// Claude 专用密钥。额度和 GPT 分开算，不能拿 Codex 那把代替；`create` 时没有就在网站上建一把。
-    async fn claude_token(&self, create: bool) -> ApiResult<Option<Value>> {
-        const LIST: &str = "/api/relay/tokens?include_claude=1";
-        let token = pick_claude_token(&self.tokens_at(LIST).await?).cloned();
-        if token.is_some() || !create {
-            return Ok(token);
+    /// Claude 专用密钥，没开通返回 None。额度和 GPT 分开算，不能拿 Codex 那把代替；`create` 时没有就在网站上建一把。
+    async fn claude_key(&self, data: &LineInfo, create: bool) -> ApiResult<Option<String>> {
+        if !data.plan.active {
+            return Ok(None);
+        }
+        let key = pick_claude_token(&data.tokens).and_then(usable_key);
+        if key.is_some() || !create {
+            return Ok(key);
         }
         let body = json!({ "name": KEY_NAME, "group": "claude" });
         self.api(reqwest::Method::POST, "/api/relay/tokens", Some(body), true).await?;
-        Ok(pick_claude_token(&self.tokens_at(LIST).await?).cloned())
+        Ok(pick_claude_token(&self.tokens_at(ALL_TOKENS).await?).and_then(usable_key))
     }
 
     /// 切换 Claude 渠道。只改网站上的账号设置，本机密钥和配置都不用动，新请求立即生效。
@@ -976,7 +983,7 @@ impl Account {
 
     fn install_claude(&self) -> ApiResult<Value> {
         match crate::imgenai_claude::install(&self.data_dir.join("tmp")) {
-            Ok(true) => Ok(json!({ "message": "已在新的终端窗口开始安装，跑完后回来点「重新检测」" })),
+            Ok(true) => Ok(json!({ "message": "已在新的终端窗口开始安装，装好后这里会自动更新" })),
             Ok(false) => Err(ApiError::code("本机还没有 Node.js，请先安装 Node.js 再回来点安装", "NODE_NOT_INSTALLED")),
             Err(error) => Err(ApiError::code(format!("打开终端失败：{error:#}"), "LAUNCH_FAILED")),
         }
@@ -999,10 +1006,13 @@ impl Account {
     /// 给桌面版配好线路再打开。桌面版只在启动时读配置，正开着又要改配置时先让页面问一句（`restart`）。
     async fn open_claude_desktop(&self, params: &Value) -> ApiResult<Value> {
         let restart = params.get("restart").and_then(Value::as_bool) == Some(true);
-        let route = self.claude_access().await?;
+        let data = self.line_info().await?;
+        let Some(key) = self.claude_key(&data, true).await? else {
+            return Err(claude_unavailable(Source::Plan, data.plan.active));
+        };
         let desktop = self.claude_desktop();
         // 查安装位置、等旧进程退出都可能要好几秒。
-        tokio::task::spawn_blocking(move || connect_and_open_desktop(&desktop, &route.line.api_key, &route.desktop, restart))
+        tokio::task::spawn_blocking(move || connect_and_open_desktop(&desktop, &key, &data.plan.models, restart))
             .await
             .map_err(|error| ApiError::code(format!("打开桌面版失败：{error}"), "LAUNCH_FAILED"))?
     }
@@ -1013,24 +1023,18 @@ impl Account {
         Ok(json!({ "message": "已恢复桌面版原来的设置，重新打开后生效", "desktopConnected": desktop.connected() }))
     }
 
-    /// 马上要用的线路：按页面上显示的那一边，拿不到时说清楚原因；同时记下这次用的是哪一边。
-    async fn claude_access(&self) -> ApiResult<ClaudeRoute> {
-        let sub = self.subscription().await?;
-        let (plan, wallet) = (ClaudePlan::from_subscription(&sub), CnWallet::from_subscription(&sub));
+    /// 把 Claude Code 的线路写好：按页面上显示的那一边，拿不到时说清楚原因；同时记下这次用的是哪一边。
+    async fn save_claude_line(&self) -> ApiResult<()> {
+        let data = self.line_info().await?;
         let mut choice = self.sources().get(CLAUDE_AGENT);
-        let source = choice.shown(plan.active, &wallet);
-        let Some(route) = self.claude_route(source, &plan, &wallet, &choice, true).await? else {
-            return Err(claude_unavailable(source, plan.active));
+        let source = choice.shown(data.plan.active, &data.wallet);
+        let Some(route) = self.claude_route(source, &data, &choice, true).await? else {
+            return Err(claude_unavailable(source, data.plan.active));
         };
         choice.source = Some(source);
         self.save_choice(CLAUDE_AGENT, &choice)?;
-        Ok(route)
-    }
-
-    async fn save_claude_line(&self) -> ApiResult<()> {
-        let route = self.claude_access().await?;
         let line = self.claude_line();
-        line.set_keep(true, Some(&route.line)).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
+        line.set_keep(true, Some(&route)).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
         log_claude_line_error("onboarding", line.skip_onboarding());
         Ok(())
     }
@@ -1244,7 +1248,7 @@ impl Account {
     }
 }
 
-fn connect_and_open_desktop(desktop: &ClaudeDesktop, key: &str, models: &[Value], restart: bool) -> ApiResult<Value> {
+fn connect_and_open_desktop(desktop: &ClaudeDesktop, key: &str, models: &[String], restart: bool) -> ApiResult<Value> {
     let failed = |error: anyhow::Error| ApiError::code(format!("{error:#}"), "LAUNCH_FAILED");
     let Some(app) = imgenai_claude_desktop::find_app().map_err(failed)? else {
         return Err(ApiError::code("本机还没有安装 Claude 桌面版，请先下载安装", "DESKTOP_NOT_INSTALLED"));
@@ -1263,10 +1267,15 @@ fn connect_and_open_desktop(desktop: &ClaudeDesktop, key: &str, models: &[Value]
     Ok(json!({ "message": "已打开 Claude 桌面版（走 imgenai 线路）", "desktopConnected": true }))
 }
 
-/// Claude Code 和桌面版要写的内容，两边用同一把密钥。
-struct ClaudeRoute {
-    line: ClaudeCodeRoute,
-    desktop: Vec<Value>,
+/// 一次取齐的账号情况，换模型、刷新页面都从这里拿，不用反复去问网站。
+struct LineInfo {
+    plan: ClaudePlan,
+    wallet: CnWallet,
+    tokens: Vec<Value>,
+}
+
+fn claude_cli_path() -> Option<String> {
+    crate::imgenai_claude::detect_cli().map(|path| path.display().to_string())
 }
 
 fn claude_unavailable(source: Source, plan_active: bool) -> ApiError {

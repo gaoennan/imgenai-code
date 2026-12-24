@@ -45,14 +45,18 @@ export function ImgenaiModelSource({ planName, planReady, planOffer, source, cn,
   onOpenPlan: () => void;
 }) {
   const [ask, setAsk] = useState<ModelSource | null>(null);
+  // 切换要等网站回话：先把点的那边亮起来，没换成再退回去。
+  const [pending, setPending] = useState<ModelSource | null>(null);
   if (cn?.enabled !== true) return null;
 
   const cnName = L("国产模型", "Domestic models");
   const needPlan = cn.frozen || !cn.eligible;
   const pick = (next: ModelSource) => {
     if (next === source) return;
-    if (next === "plan" ? planReady : cn.ready) void onChoose(next);
-    else setAsk(next);
+    if (next === "plan" ? planReady : cn.ready) {
+      setPending(next);
+      void onChoose(next).finally(() => setPending(null));
+    } else setAsk(next);
   };
   const topUp = () => {
     requestCnTopup();
@@ -94,7 +98,8 @@ export function ImgenaiModelSource({ planName, planReady, planOffer, source, cn,
         ) : (
           <div aria-label={L("使用的模型", "Models")} className="imgenai-claude-channels" role="group">
             {(["plan", "cn"] as const).map((key) => (
-              <button aria-pressed={key === source} disabled={busy} key={key} onClick={() => pick(key)} type="button">
+              <button aria-busy={key === pending} aria-pressed={key === (pending ?? source)} disabled={busy} key={key} onClick={() => pick(key)} type="button">
+                {key === pending ? <Loader2 className="spin" size={13} /> : null}
                 {key === "plan" ? planName : cnName}
               </button>
             ))}

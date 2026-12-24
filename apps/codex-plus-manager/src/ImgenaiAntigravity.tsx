@@ -302,11 +302,15 @@ export function ImgenaiAntigravityPage({
           `Installed · Install Antigravity extension${env.vscodeRunning ? " (running)" : ""}`,
         );
 
-  const badge = !loggedIn
-    ? { cls: "", text: L("未登录", "Signed out") }
-    : available
-      ? { cls: "is-ok", text: usingCn ? L("国产模型", "Domestic models") : L("Gemini 已开通", "Gemini enabled") }
-      : { cls: "is-warn", text: L("暂未开通 Gemini", "Gemini not enabled") };
+  // 第一次读到状态之前不知道登没登录，不能先显示「未登录」。
+  const checking = loading && !status;
+  const badge = checking
+    ? null
+    : !loggedIn
+      ? { cls: "", text: L("未登录", "Signed out") }
+      : available
+        ? { cls: "is-ok", text: usingCn ? L("国产模型", "Domestic models") : L("Gemini 已开通", "Gemini enabled") }
+        : { cls: "is-warn", text: L("暂未开通 Gemini", "Gemini not enabled") };
 
   const warnings: string[] = [];
   if (available && env.desktopInstalled && !env.desktopVersionSupported) {
@@ -344,10 +348,10 @@ export function ImgenaiAntigravityPage({
             <div className="imgenai-agy-row-main">
               <div className="imgenai-agy-title-row">
                 <strong>Antigravity</strong>
-                <span className={`imgenai-agy-badge ${badge.cls}`}>{badge.text}</span>
+                {badge ? <span className={`imgenai-agy-badge ${badge.cls}`}>{badge.text}</span> : null}
               </div>
               <div className="imgenai-agy-sub">
-                {loading && !status
+                {checking
                   ? L("正在检查账号与本机 Antigravity 环境…", "Checking account and local Antigravity installation…")
                   : errorText
                     ? errorText
@@ -366,7 +370,7 @@ export function ImgenaiAntigravityPage({
           </div>
 
           <div className="imgenai-agy-actions">
-            {!loggedIn ? (
+            {checking ? null : !loggedIn ? (
               <button className="imgenai-agy-btn is-primary" onClick={onOpenAccount} type="button">
                 {L("去登录 imgenai 账户", "Sign in to imgenai")}
               </button>

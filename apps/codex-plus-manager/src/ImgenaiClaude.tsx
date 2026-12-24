@@ -657,7 +657,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                   )
                 : !planActive
                   ? usingCn
-                    ? L("桌面版只支持 Claude 模型，要用的话先开通 Claude 套餐。", "The desktop app only runs Claude models. It needs a Claude plan.")
+                    ? L("桌面版用的是 Claude 套餐，要用的话先开通。", "The desktop app uses your Claude plan. Enable one first.")
                     : L("官方离线安装包，国内直连下载，约 2.5 GB，下载后双击安装。", "Official offline installer, about 2.5 GB. Double-click it to install.")
                   : desktopConnected
                     ? L(
@@ -671,7 +671,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
             </div>
             {planActive && usingCn && !askRestart ? (
               <div className="imgenai-agy-row-detail">
-                {L("桌面版只支持 Claude 模型，用的是你的 Claude 套餐额度，不扣国产模型余额。", "The desktop app only runs Claude models and uses your Claude plan, not the domestic balance.")}
+                {L("桌面版用的是你的 Claude 套餐额度，不走国产模型，也不扣国产模型余额。", "The desktop app uses your Claude plan, not the domestic balance.")}
               </div>
             ) : null}
             {planActive && !askRestart ? (

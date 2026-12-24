@@ -38,7 +38,7 @@ test("桌面版只认 Claude 模型：看有没有 Claude 套餐，不跟着国�
   const page = read("ImgenaiClaude.tsx");
   assert.match(page, /const desktopConnected = planActive && status\?\.desktopConnected === true;/);
   assert.match(page, /\{planActive \? \(\s*<button[\s\S]{0,200}"openClaudeDesktop"/);
-  assert.match(page, /桌面版只支持 Claude 模型，用的是你的 Claude 套餐额度，不扣国产模型余额/);
+  assert.match(page, /桌面版用的是你的 Claude 套餐额度，不走国产模型，也不扣国产模型余额/);
 });
 
 test("装好 Claude Code 后页面和侧栏自己更新，安装期间不能重复点", () => {

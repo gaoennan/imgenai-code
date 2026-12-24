@@ -15,7 +15,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::imgenai_antigravity::{GATEWAY_MODEL_VARIANTS, GATEWAY_URL, GATEWAY_WIRE_PROTOCOL};
+use crate::imgenai_antigravity::{GATEWAY_MODEL_VARIANTS, GATEWAY_URL, GATEWAY_WIRE_PROTOCOL, Line};
 
 const STATE_FILE: &str = "antigravity-line.json";
 
@@ -69,40 +69,46 @@ impl AntigravityLine {
         self.read_config().is_ok_and(|config| is_ours(config.get("gateway")))
     }
 
+    /// 从客户端启动过、而且开关开着：换了模型要跟着重写。
+    pub fn in_use(&self) -> bool {
+        let state = self.load_state();
+        state.keep && state.used
+    }
+
     /// 从客户端启动 Antigravity 时调用：开关开着就把线路写进配置文件。返回配置文件里是否是 imgenai 线路。
-    pub fn remember(&self, api_key: &str) -> anyhow::Result<bool> {
+    pub fn remember(&self, line: &Line) -> anyhow::Result<bool> {
         let mut state = self.load_state();
         if !state.keep {
             return Ok(false);
         }
         state.used = true;
-        self.write_line(state, api_key)?;
+        self.write_line(state, line)?;
         Ok(true)
     }
 
-    /// 打开 / 关闭开关。打开时立刻写（`api_key` 是当前的 Gemini 密钥），关闭时放回原来的设置。
-    pub fn set_keep(&self, keep: bool, api_key: Option<&str>) -> anyhow::Result<()> {
+    /// 打开 / 关闭开关。打开时立刻写（`line` 是当前线路），关闭时放回原来的设置。
+    pub fn set_keep(&self, keep: bool, line: Option<&Line>) -> anyhow::Result<()> {
         let mut state = self.load_state();
         state.keep = keep;
         if keep {
             state.used = true;
-            return match api_key {
-                Some(key) => self.write_line(state, key),
+            return match line {
+                Some(line) => self.write_line(state, line),
                 None => self.save_state(&state),
             };
         }
         self.put_back(state)
     }
 
-    /// 刷新账号状态时调用：密钥或型号列表变了就更新；这个账号没有 Gemini 密钥了就放回原来的设置，
+    /// 刷新账号状态时调用：密钥或型号列表变了就更新；这个账号用不了了就放回原来的设置，
     /// 让用户能用回自己的 Google 账号。没用客户端启动过或开关关着时什么也不做。
-    pub fn refresh(&self, api_key: Option<&str>) -> anyhow::Result<()> {
+    pub fn refresh(&self, line: Option<&Line>) -> anyhow::Result<()> {
         let state = self.load_state();
         if !state.keep || !state.used {
             return Ok(());
         }
-        match api_key {
-            Some(key) => self.write_line(state, key),
+        match line {
+            Some(line) => self.write_line(state, line),
             None => self.put_back(state),
         }
     }
@@ -113,9 +119,9 @@ impl AntigravityLine {
         self.put_back(state)
     }
 
-    fn write_line(&self, mut state: State, api_key: &str) -> anyhow::Result<()> {
-        let api_key = api_key.trim();
-        anyhow::ensure!(!api_key.is_empty(), "缺少可用的 Gemini 密钥");
+    fn write_line(&self, mut state: State, line: &Line) -> anyhow::Result<()> {
+        let api_key = line.api_key.trim();
+        anyhow::ensure!(!api_key.is_empty(), "缺少可用的中转密钥");
         let mut config = self.read_config()?;
         let current = config.get("gateway");
         let ours = is_ours(current);
@@ -134,7 +140,7 @@ impl AntigravityLine {
             "apiKey": api_key,
             "wireProtocol": GATEWAY_WIRE_PROTOCOL,
         });
-        let wanted_models = json!({ "list": model_list() });
+        let wanted_models = models_setting(line);
         if config.get("gateway") == Some(&wanted_gateway) && config.get("models") == Some(&wanted_models) {
             return Ok(());
         }
@@ -224,6 +230,17 @@ fn is_other_gateway(gateway: Option<&Value>) -> bool {
     !gateway_url(gateway).is_empty() && !is_ours(gateway) && !disabled
 }
 
+/// 写进 `models` 的内容。国产模型第一个是选中的，设成默认（官方文档的 `defaultModelId`）。
+fn models_setting(line: &Line) -> Value {
+    match line.custom.first() {
+        None => json!({ "list": model_list() }),
+        Some((main, _)) => json!({
+            "defaultModelId": main,
+            "list": line.custom.iter().map(|(id, name)| json!({ "modelId": id, "displayName": name })).collect::<Vec<_>>(),
+        }),
+    }
+}
+
 /// 写进 `models.list` 的型号。Antigravity 认识的型号用它自带的名字；还没收录的补一个好读的名字。
 fn model_list() -> Vec<Value> {
     GATEWAY_MODEL_VARIANTS
@@ -287,7 +304,7 @@ mod tests {
         let (_temp, line) = line(Some(&original.to_string()));
         assert!(line.keep() && !line.active(), "没启动过之前不写");
 
-        assert!(line.remember(" sk-one ").unwrap());
+        assert!(line.remember(&Line::gemini(" sk-one ")).unwrap());
         let config = read(&line);
         assert_eq!(config["gateway"]["url"], GATEWAY_URL);
         assert_eq!(config["gateway"]["apiKey"], "sk-one");
@@ -297,27 +314,52 @@ mod tests {
         assert!(line.active());
 
         // 再启动一次、换密钥：原值不能被我们自己写的线路覆盖。
-        line.remember("sk-two").unwrap();
-        line.refresh(Some("sk-three")).unwrap();
+        line.remember(&Line::gemini("sk-two")).unwrap();
+        line.refresh(Some(&Line::gemini("sk-three"))).unwrap();
         assert_eq!(read(&line)["gateway"]["apiKey"], "sk-three");
 
         line.set_keep(false, None).unwrap();
         assert_eq!(read(&line), original, "关掉后和原来一样");
         assert!(!line.keep() && !line.active());
-        assert!(!line.remember("sk-four").unwrap(), "关着时启动不再写");
-        line.refresh(Some("sk-four")).unwrap();
+        assert!(!line.remember(&Line::gemini("sk-four")).unwrap(), "关着时启动不再写");
+        line.refresh(Some(&Line::gemini("sk-four"))).unwrap();
         assert_eq!(read(&line), original);
 
-        line.set_keep(true, Some("sk-five")).unwrap();
+        line.set_keep(true, Some(&Line::gemini("sk-five"))).unwrap();
         assert_eq!(read(&line)["gateway"]["apiKey"], "sk-five");
+    }
+
+    #[test]
+    fn switching_to_domestic_models_and_back_keeps_the_users_own_settings() {
+        let original = json!({ "models": { "defaultModelId": "gemini-3.8-flash" } });
+        let (_temp, line) = line(Some(&original.to_string()));
+        assert!(!line.in_use());
+        line.remember(&Line::gemini("sk-gem")).unwrap();
+        assert!(line.in_use());
+        let cn = Line { api_key: "sk-cn".into(), custom: vec![("glm-5.4".into(), "GLM-5.4".into()), ("qwen4-max".into(), "Qwen4 Max".into())] };
+        line.refresh(Some(&cn)).unwrap();
+        let config = read(&line);
+        assert_eq!(config["gateway"]["apiKey"], "sk-cn");
+        assert_eq!(
+            config["models"],
+            json!({ "defaultModelId": "glm-5.4", "list": [
+                { "modelId": "glm-5.4", "displayName": "GLM-5.4" },
+                { "modelId": "qwen4-max", "displayName": "Qwen4 Max" },
+            ] })
+        );
+        line.refresh(Some(&Line::gemini("sk-gem"))).unwrap();
+        assert!(read(&line)["models"].get("defaultModelId").is_none());
+        line.set_keep(false, None).unwrap();
+        assert_eq!(read(&line), original);
+        assert!(!line.in_use());
     }
 
     #[test]
     fn missing_file_is_created_and_signing_out_then_in_brings_the_line_back() {
         let (_temp, line) = line(None);
-        line.refresh(Some("sk-one")).unwrap();
+        line.refresh(Some(&Line::gemini("sk-one"))).unwrap();
         assert!(!line.config.exists(), "没用客户端启动过的人不写");
-        line.remember("sk-one").unwrap();
+        line.remember(&Line::gemini("sk-one")).unwrap();
         assert!(line.active());
         #[cfg(unix)]
         for path in [&line.config, &line.state] {
@@ -326,7 +368,7 @@ mod tests {
         }
         line.restore().unwrap();
         assert_eq!(read(&line), json!({}));
-        line.refresh(Some("sk-one")).unwrap();
+        line.refresh(Some(&Line::gemini("sk-one"))).unwrap();
         assert!(line.active(), "重新登录后自动恢复");
         line.refresh(None).unwrap();
         assert!(!line.active(), "账号没有 Gemini 密钥了就让用户用回 Google 账号");
@@ -336,17 +378,17 @@ mod tests {
     fn other_gateways_and_broken_files_are_left_alone() {
         let company = r#"{"gateway":{"enabled":true,"url":"https://gateway.example.com","apiKey":"x"}}"#;
         let (_temp, line) = line(Some(company));
-        assert!(line.remember("sk-one").is_err());
+        assert!(line.remember(&Line::gemini("sk-one")).is_err());
         assert_eq!(std::fs::read_to_string(&line.config).unwrap(), company);
 
         let (_temp, line) = self::line(Some("{ not json"));
-        assert!(line.remember("sk-one").is_err());
+        assert!(line.remember(&Line::gemini("sk-one")).is_err());
         assert!(!line.active());
         assert_eq!(std::fs::read_to_string(&line.config).unwrap(), "{ not json");
 
         // 写过之后用户自己换成了别的网关：关开关时不动它。
         let (_temp, line) = self::line(None);
-        line.remember("sk-one").unwrap();
+        line.remember(&Line::gemini("sk-one")).unwrap();
         std::fs::write(&line.config, company).unwrap();
         line.set_keep(false, None).unwrap();
         assert_eq!(std::fs::read_to_string(&line.config).unwrap(), company);

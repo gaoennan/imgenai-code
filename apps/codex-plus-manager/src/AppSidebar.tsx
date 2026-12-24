@@ -555,7 +555,7 @@ export function AppSidebar({
                 <i
                   aria-hidden="true"
                   className="side-dot"
-                  data-tone={antigravityRun?.hasGeminiKey ? "ok" : "off"}
+                  data-tone={antigravityRun?.available ? "ok" : "off"}
                 />
               )}
             </button>

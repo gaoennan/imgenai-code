@@ -171,6 +171,19 @@ export function takeRequestedPlan(): ImgenaiPlanKey | null {
   return key;
 }
 
+let cnTopupRequested = false;
+
+/** 从别的页面点国产模型的「充值」时先记下，账户页打开后直接弹出充值窗口。 */
+export function requestCnTopup(): void {
+  cnTopupRequested = true;
+}
+
+export function takeRequestedCnTopup(): boolean {
+  const requested = cnTopupRequested;
+  cnTopupRequested = false;
+  return requested;
+}
+
 export const IMGENAI_TIER_PRICE: Record<string, number> = {
   trial: 0,
   paid: 68,

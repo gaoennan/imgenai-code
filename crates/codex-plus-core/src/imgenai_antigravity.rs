@@ -61,6 +61,27 @@ pub const GATEWAY_MODEL_VARIANTS: &[&str] = &[
     "gemini-3.1-flash-lite",
 ];
 
+/// 给 Antigravity 用的线路：哪把密钥、哪些型号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub api_key: String,
+    /// 国产模型的型号和名称，第一个是默认；Gemini 线路为空，用内置的那份列表。
+    pub custom: Vec<(String, String)>,
+}
+
+impl Line {
+    pub fn gemini(api_key: &str) -> Self {
+        Self { api_key: api_key.into(), custom: Vec::new() }
+    }
+
+    fn model_ids(&self) -> String {
+        if self.custom.is_empty() {
+            return GATEWAY_MODEL_VARIANTS.join(",");
+        }
+        self.custom.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(",")
+    }
+}
+
 /// 本机 Antigravity 桌面版、`agy` CLI 与 VS Code（Antigravity 插件）的安装与运行探测结果。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -94,19 +115,19 @@ impl LaunchError {
 }
 
 /// 组装传给 Antigravity / `agy` 的 4 个官方网关环境变量。
-pub fn gateway_env(api_key: &str) -> Vec<(&'static str, String)> {
+pub fn gateway_env(line: &Line) -> Vec<(&'static str, String)> {
     vec![
         ("AGY_LLM_GATEWAY_URL", GATEWAY_URL.to_string()),
-        ("AGY_LLM_GATEWAY_API_KEY", api_key.trim().to_string()),
+        ("AGY_LLM_GATEWAY_API_KEY", line.api_key.trim().to_string()),
         ("AGY_LLM_GATEWAY_WIRE_PROTOCOL", GATEWAY_WIRE_PROTOCOL.to_string()),
-        ("AGY_LLM_GATEWAY_MODELS", GATEWAY_MODEL_VARIANTS.join(",")),
+        ("AGY_LLM_GATEWAY_MODELS", line.model_ids()),
     ]
 }
 
 /// 启动时实际传的环境变量。`line_saved`：线路已经写进 Antigravity 的用户配置文件，型号列表以文件为准
 /// （环境变量会盖住文件，而它只能带型号 ID、带不了显示名称）。
-fn launch_env(api_key: &str, line_saved: bool) -> Vec<(&'static str, String)> {
-    let mut env = gateway_env(api_key);
+fn launch_env(line: &Line, line_saved: bool) -> Vec<(&'static str, String)> {
+    let mut env = gateway_env(line);
     if line_saved {
         env.retain(|(name, _)| *name != "AGY_LLM_GATEWAY_MODELS");
     }
@@ -176,10 +197,9 @@ pub fn detect_environment() -> EnvironmentStatus {
 ///   因为 Electron 单实例锁会直接复用旧进程，导致新环境变量无法生效。
 /// - `isolated == true`：使用独立的 `--user-data-dir`（macOS / Linux 同时隔离 `HOME`），
 ///   可与已登录 Google 的主窗口并存，互不干扰。
-pub fn launch_desktop(api_key: &str, data_dir: &Path, isolated: bool, line_saved: bool) -> Result<String, LaunchError> {
-    let api_key = api_key.trim();
-    if api_key.is_empty() {
-        return Err(LaunchError::new("NO_GEMINI_KEY", "缺少可用的 Gemini 密钥"));
+pub fn launch_desktop(line: &Line, data_dir: &Path, isolated: bool, line_saved: bool) -> Result<String, LaunchError> {
+    if line.api_key.trim().is_empty() {
+        return Err(LaunchError::new("NO_KEY", "缺少可用的中转密钥"));
     }
     let Some(executable) = detect_desktop_executable() else {
         return Err(LaunchError::new(
@@ -208,7 +228,7 @@ pub fn launch_desktop(api_key: &str, data_dir: &Path, isolated: bool, line_saved
         use std::os::windows::process::CommandExt;
         command.creation_flags(crate::windows_create_no_window());
     }
-    for (name, value) in launch_env(api_key, line_saved) {
+    for (name, value) in launch_env(line, line_saved) {
         command.env(name, value);
     }
 
@@ -256,10 +276,9 @@ pub fn launch_desktop(api_key: &str, data_dir: &Path, isolated: bool, line_saved
 ///   （Electron 单实例锁会直接复用旧进程，导致新环境变量无法生效）。
 /// - `isolated == true`：使用独立的 `--user-data-dir` 与现有 VS Code 并存，同时保留默认 `~/.vscode/extensions`
 ///   （不改写 `HOME`），让已安装的 Google Antigravity 插件在新窗口里直接可用。
-pub fn launch_vscode(api_key: &str, data_dir: &Path, isolated: bool, line_saved: bool) -> Result<String, LaunchError> {
-    let api_key = api_key.trim();
-    if api_key.is_empty() {
-        return Err(LaunchError::new("NO_GEMINI_KEY", "缺少可用的 Gemini 密钥"));
+pub fn launch_vscode(line: &Line, data_dir: &Path, isolated: bool, line_saved: bool) -> Result<String, LaunchError> {
+    if line.api_key.trim().is_empty() {
+        return Err(LaunchError::new("NO_KEY", "缺少可用的中转密钥"));
     }
     let Some(executable) = detect_vscode_executable() else {
         return Err(LaunchError::new(
@@ -280,7 +299,7 @@ pub fn launch_vscode(api_key: &str, data_dir: &Path, isolated: bool, line_saved:
         use std::os::windows::process::CommandExt;
         command.creation_flags(crate::windows_create_no_window());
     }
-    for (name, value) in launch_env(api_key, line_saved) {
+    for (name, value) in launch_env(line, line_saved) {
         command.env(name, value);
     }
 
@@ -315,10 +334,9 @@ pub fn launch_vscode(api_key: &str, data_dir: &Path, isolated: bool, line_saved:
 }
 
 /// 按官方网关模式在新的终端窗口启动 `agy` CLI。
-pub fn launch_cli(api_key: &str, data_dir: &Path, line_saved: bool) -> Result<String, LaunchError> {
-    let api_key = api_key.trim();
-    if api_key.is_empty() {
-        return Err(LaunchError::new("NO_GEMINI_KEY", "缺少可用的 Gemini 密钥"));
+pub fn launch_cli(line: &Line, data_dir: &Path, line_saved: bool) -> Result<String, LaunchError> {
+    if line.api_key.trim().is_empty() {
+        return Err(LaunchError::new("NO_KEY", "缺少可用的中转密钥"));
     }
     let Some(executable) = detect_cli_executable() else {
         return Err(LaunchError::new(
@@ -335,7 +353,7 @@ pub fn launch_cli(api_key: &str, data_dir: &Path, line_saved: bool) -> Result<St
     {
         set_private_dir_permissions(&tmp_dir);
         let script = tmp_dir.join(format!("launch-agy-{}.command", unique_stamp()));
-        let content = build_macos_cli_script(&script, &executable, api_key, line_saved);
+        let content = build_macos_cli_script(&script, &executable, line, line_saved);
         std::fs::write(&script, content)
             .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("写入启动脚本失败：{error}")))?;
         use std::os::unix::fs::PermissionsExt;
@@ -364,7 +382,7 @@ pub fn launch_cli(api_key: &str, data_dir: &Path, line_saved: bool) -> Result<St
             .map_err(|error| LaunchError::new("LAUNCH_FAILED", format!("写入启动脚本失败：{error}")))?;
         let mut command = Command::new("cmd");
         command.args(["/c", "start", "", "cmd", "/k"]).arg(&script);
-        for (name, value) in launch_env(api_key, line_saved) {
+        for (name, value) in launch_env(line, line_saved) {
             command.env(name, value);
         }
         command
@@ -377,7 +395,7 @@ pub fn launch_cli(api_key: &str, data_dir: &Path, line_saved: bool) -> Result<St
     {
         let mut command = Command::new("x-terminal-emulator");
         command.arg("-e").arg(&executable);
-        for (name, value) in launch_env(api_key, line_saved) {
+        for (name, value) in launch_env(line, line_saved) {
             command.env(name, value);
         }
         command
@@ -388,12 +406,12 @@ pub fn launch_cli(api_key: &str, data_dir: &Path, line_saved: bool) -> Result<St
 }
 
 /// 生成 macOS `.command` 启动脚本：第一行立即删除脚本自身（避免密钥残留磁盘），再导出环境变量并 `exec agy`。
-pub fn build_macos_cli_script(script_path: &Path, executable: &Path, api_key: &str, line_saved: bool) -> String {
+pub fn build_macos_cli_script(script_path: &Path, executable: &Path, line: &Line, line_saved: bool) -> String {
     let mut lines = vec![
         "#!/bin/zsh -l".to_string(),
         format!("rm -f -- {}", shell_quote(&script_path.display().to_string())),
     ];
-    for (name, value) in launch_env(api_key, line_saved) {
+    for (name, value) in launch_env(line, line_saved) {
         lines.push(format!("export {name}={}", shell_quote(&value)));
     }
     lines.push(format!("exec {}", shell_quote(&executable.display().to_string())));
@@ -749,7 +767,7 @@ mod tests {
 
     #[test]
     fn gateway_env_uses_verified_endpoint_and_protocol() {
-        let env = gateway_env("  sk-gemini-test  ");
+        let env = gateway_env(&Line::gemini("  sk-gemini-test  "));
         assert_eq!(
             env,
             vec![
@@ -763,6 +781,14 @@ mod tests {
             !GATEWAY_URL.ends_with("/v1") && !GATEWAY_URL.ends_with("/v1beta"),
             "Antigravity 会自动拼接 /v1beta/models/...，URL 不能带路径后缀"
         );
+    }
+
+    #[test]
+    fn domestic_line_offers_only_its_own_models() {
+        let line = Line { api_key: "sk-cn".into(), custom: vec![("glm-5.4".into(), "GLM-5.4".into()), ("qwen4-max".into(), "Qwen4 Max".into())] };
+        let env = gateway_env(&line);
+        assert!(env.contains(&("AGY_LLM_GATEWAY_API_KEY", "sk-cn".to_string())));
+        assert!(env.contains(&("AGY_LLM_GATEWAY_MODELS", "glm-5.4,qwen4-max".to_string())));
     }
 
     #[test]
@@ -845,7 +871,7 @@ mod tests {
         let script = build_macos_cli_script(
             Path::new("/tmp/a b/launch-agy.command"),
             Path::new("/Users/test/.local/bin/agy"),
-            "sk-abc'def",
+            &Line::gemini("sk-abc'def"),
             true,
         );
         let lines: Vec<&str> = script.lines().collect();
@@ -879,7 +905,7 @@ mod tests {
     #[test]
     fn launch_vscode_rejects_empty_api_key() {
         let temp = tempfile::tempdir().unwrap();
-        let err = launch_vscode("   ", temp.path(), false, false).unwrap_err();
-        assert_eq!(err.code, "NO_GEMINI_KEY");
+        let err = launch_vscode(&Line::gemini("   "), temp.path(), false, false).unwrap_err();
+        assert_eq!(err.code, "NO_KEY");
     }
 }

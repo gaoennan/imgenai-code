@@ -21,6 +21,26 @@ pub const BASE_URL: &str = "https://api.imgenai.net";
 /// Claude Code 后台小任务（起标题、摘要）默认用 Haiku，线路上没有，换成 Sonnet。
 const SMALL_MODEL: &str = "claude-sonnet-5-5";
 
+/// 要写进 Claude Code 的线路：哪把密钥、用什么型号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub api_key: String,
+    /// 默认型号。Claude 线路不写，由 Claude Code 自己选；国产模型一定要写，否则它会去要 Claude 的型号。
+    pub model: Option<String>,
+    /// 后台小任务用的型号。
+    pub small: String,
+}
+
+impl Line {
+    pub fn claude(api_key: &str) -> Self {
+        Self { api_key: api_key.into(), model: None, small: SMALL_MODEL.into() }
+    }
+
+    pub fn with_models(api_key: &str, model: &str, small: &str) -> Self {
+        Self { api_key: api_key.into(), model: Some(model.into()), small: small.into() }
+    }
+}
+
 const STATE_FILE: &str = "claude-line.json";
 const BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
 const HELPER: &str = "apiKeyHelper";
@@ -43,14 +63,22 @@ const MANAGED_ENV: &[&str] = &[
     "CLAUDE_CODE_USE_FOUNDRY",
 ];
 
-fn wanted_env(api_key: &str) -> [(&'static str, &str); 4] {
-    [
+fn wanted_env(line: &Line) -> Vec<(&'static str, &str)> {
+    let mut env = vec![
         (BASE_URL_ENV, BASE_URL),
-        ("ANTHROPIC_AUTH_TOKEN", api_key),
+        ("ANTHROPIC_AUTH_TOKEN", line.api_key.trim()),
         // 系统环境变量里可能留着别家的 ANTHROPIC_API_KEY，它会和上面的密钥一起发出去；写成空的盖掉。
         ("ANTHROPIC_API_KEY", ""),
-        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", SMALL_MODEL),
-    ]
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", line.small.as_str()),
+    ];
+    if let Some(model) = &line.model {
+        // Claude Code 里选 Opus、Sonnet、Fable 的地方（菜单、子任务、技能）也都落到选中的型号上。
+        env.extend(
+            ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL"]
+                .map(|name| (name, model.as_str())),
+        );
+    }
+    env
 }
 
 fn yes() -> bool {
@@ -113,34 +141,40 @@ impl ClaudeLine {
         read_json(&self.settings).is_ok_and(|config| is_ours(&config))
     }
 
-    /// 打开 / 关闭开关。打开时立刻写（`api_key` 是当前密钥），关闭时放回原来的设置。
-    pub fn set_keep(&self, keep: bool, api_key: Option<&str>) -> anyhow::Result<()> {
+    /// 从页面上写过线路、而且开关开着：换了模型要跟着重写。
+    pub fn in_use(&self) -> bool {
+        let state = self.load_state();
+        state.keep && state.used
+    }
+
+    /// 打开 / 关闭开关。打开时立刻写（`line` 是当前线路），关闭时放回原来的设置。
+    pub fn set_keep(&self, keep: bool, line: Option<&Line>) -> anyhow::Result<()> {
         let mut state = self.load_state();
         state.keep = keep;
         if !keep {
             return self.put_back(state);
         }
         state.used = true;
-        match api_key {
-            Some(key) => self.write_line(state, key),
+        match line {
+            Some(line) => self.write_line(state, line),
             None => self.save_state(&state),
         }
     }
 
-    /// 刷新账号状态时调用：密钥变了就更新；这个账号确实不能用 Claude 了（`None`）就放回原来的设置。
+    /// 刷新账号状态时调用：密钥或型号变了就更新；这个账号确实不能用了（`None`）就放回原来的设置。
     /// 没用过、开关关着，或者用户后来自己换成了别家线路时什么也不做。
-    pub fn refresh(&self, api_key: Option<&str>) -> anyhow::Result<()> {
+    pub fn refresh(&self, line: Option<&Line>) -> anyhow::Result<()> {
         let state = self.load_state();
         if !state.keep || !state.used {
             return Ok(());
         }
-        let Some(key) = api_key else {
+        let Some(line) = line else {
             return self.put_back(state);
         };
         if is_other_line(&read_json(&self.settings)?) {
             return Ok(());
         }
-        self.write_line(state, key)
+        self.write_line(state, line)
     }
 
     /// 退出登录、卸载时调用：放回原来的设置。开关和「用过」的记录留着，重新登录后自动恢复线路。
@@ -159,9 +193,8 @@ impl ClaudeLine {
         write_json(&self.onboarding, &config)
     }
 
-    fn write_line(&self, mut state: State, api_key: &str) -> anyhow::Result<()> {
-        let api_key = api_key.trim();
-        anyhow::ensure!(!api_key.is_empty(), "缺少可用的中转密钥");
+    fn write_line(&self, mut state: State, line: &Line) -> anyhow::Result<()> {
+        anyhow::ensure!(!line.api_key.trim().is_empty(), "缺少可用的中转密钥");
         let mut config = read_json(&self.settings)?;
         let before = config.clone();
         let mut env = env_of(&config)?;
@@ -176,7 +209,7 @@ impl ClaudeLine {
         state.saved = true;
         self.save_state(&state)?;
 
-        let wanted = wanted_env(api_key);
+        let wanted = wanted_env(line);
         for name in MANAGED_ENV {
             match wanted.iter().find(|(wanted, _)| wanted == name) {
                 Some((_, value)) => {
@@ -330,10 +363,10 @@ mod tests {
             },
         });
         let (_temp, line) = line(Some(&original.to_string()));
-        line.refresh(Some("sk-one")).unwrap();
+        line.refresh(Some(&Line::claude("sk-one"))).unwrap();
         assert_eq!(read(&line.settings), original, "没在页面上用过的人不动");
 
-        line.set_keep(true, Some(" sk-one ")).unwrap();
+        line.set_keep(true, Some(&Line::claude(" sk-one "))).unwrap();
         let config = read(&line.settings);
         assert_eq!(
             config["env"],
@@ -350,21 +383,51 @@ mod tests {
         assert!(line.active());
 
         // 换密钥、重复打开：原值不能被我们自己写的线路覆盖。
-        line.refresh(Some("sk-two")).unwrap();
-        line.set_keep(true, Some("sk-three")).unwrap();
+        line.refresh(Some(&Line::claude("sk-two"))).unwrap();
+        line.set_keep(true, Some(&Line::claude("sk-three"))).unwrap();
         assert_eq!(read(&line.settings)["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-three");
 
         line.set_keep(false, None).unwrap();
         assert_eq!(read(&line.settings), original, "关掉后和原来一样");
         assert!(!line.keep() && !line.active());
-        line.refresh(Some("sk-four")).unwrap();
+        line.refresh(Some(&Line::claude("sk-four"))).unwrap();
+        assert_eq!(read(&line.settings), original);
+    }
+
+    #[test]
+    fn domestic_models_take_over_every_model_slot_and_leave_no_trace() {
+        let original = json!({ "model": "opus", "env": { "MY_VAR": "1" } });
+        let (_temp, line) = line(Some(&original.to_string()));
+        assert!(!line.in_use());
+        line.set_keep(true, Some(&Line::with_models("sk-cn", "glm-5.4", "deepseek-v4.1-flash"))).unwrap();
+        assert!(line.in_use());
+        assert_eq!(
+            read(&line.settings)["env"],
+            json!({
+                "ANTHROPIC_BASE_URL": BASE_URL,
+                "ANTHROPIC_AUTH_TOKEN": "sk-cn",
+                "ANTHROPIC_API_KEY": "",
+                "ANTHROPIC_MODEL": "glm-5.4",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-5.4",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.4",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL": "glm-5.4",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4.1-flash",
+                "MY_VAR": "1",
+            })
+        );
+        // 切回 Claude：国产模型的型号一个都不能留下。
+        line.refresh(Some(&Line::claude("sk-claude"))).unwrap();
+        let env = read(&line.settings)["env"].clone();
+        assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "sk-claude");
+        assert!(!env.to_string().contains("glm") && !env.to_string().contains("deepseek"));
+        line.set_keep(false, None).unwrap();
         assert_eq!(read(&line.settings), original);
     }
 
     #[test]
     fn missing_file_is_created_and_signing_out_then_in_brings_the_line_back() {
         let (_temp, line) = line(None);
-        line.set_keep(true, Some("sk-one")).unwrap();
+        line.set_keep(true, Some(&Line::claude("sk-one"))).unwrap();
         assert!(line.active());
         #[cfg(unix)]
         for path in [&line.settings, &line.state] {
@@ -373,7 +436,7 @@ mod tests {
         }
         line.restore().unwrap();
         assert_eq!(read(&line.settings), json!({}));
-        line.refresh(Some("sk-one")).unwrap();
+        line.refresh(Some(&Line::claude("sk-one"))).unwrap();
         assert!(line.active(), "重新登录后自动恢复");
         line.refresh(None).unwrap();
         assert!(!line.active(), "账号不能用 Claude 了就放回原来的设置");
@@ -383,16 +446,16 @@ mod tests {
     fn a_line_the_user_picked_later_and_broken_files_are_left_alone() {
         let other = r#"{"env":{"ANTHROPIC_BASE_URL":"https://other.example.com"}}"#;
         let (_temp, line) = line(None);
-        line.set_keep(true, Some("sk-one")).unwrap();
+        line.set_keep(true, Some(&Line::claude("sk-one"))).unwrap();
         std::fs::write(&line.settings, other).unwrap();
-        line.refresh(Some("sk-two")).unwrap();
+        line.refresh(Some(&Line::claude("sk-two"))).unwrap();
         assert_eq!(std::fs::read_to_string(&line.settings).unwrap(), other, "自动刷新不抢回来");
         line.set_keep(false, None).unwrap();
         assert_eq!(std::fs::read_to_string(&line.settings).unwrap(), other);
 
         for broken in ["{ not json", r#"{"env":"oops"}"#] {
             let (_temp, line) = self::line(Some(broken));
-            assert!(line.set_keep(true, Some("sk-one")).is_err());
+            assert!(line.set_keep(true, Some(&Line::claude("sk-one"))).is_err());
             assert_eq!(std::fs::read_to_string(&line.settings).unwrap(), broken);
         }
     }

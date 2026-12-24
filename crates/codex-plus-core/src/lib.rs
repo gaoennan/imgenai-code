@@ -152,6 +152,7 @@ pub mod imgenai_cn;
 pub mod imgenai_codex_direct;
 pub mod imgenai_loopback_proxy;
 pub mod imgenai_port;
+pub mod imgenai_source;
 pub mod imgenai_update_mirror;
 pub mod extension_claude;
 pub mod extension_codex;

@@ -216,6 +216,8 @@ fn decode_probe_chunked_body(body: &[u8]) -> Option<Vec<u8>> {
 pub async fn list_targets(debug_port: u16) -> anyhow::Result<Vec<CdpTarget>> {
     let client = reqwest::Client::builder()
         .no_proxy()
+        // 只连本机的 http，用不到证书：不关掉的话每次都要把系统证书库读一遍，后台检查每几秒一次，一直占着 CPU。
+        .tls_built_in_root_certs(false)
         .timeout(CDP_HTTP_TIMEOUT)
         .build()
         .context("failed to build CDP HTTP client")?;
@@ -241,6 +243,8 @@ pub async fn list_targets(debug_port: u16) -> anyhow::Result<Vec<CdpTarget>> {
 pub async fn browser_identity(debug_port: u16) -> anyhow::Result<CdpBrowserIdentity> {
     let client = reqwest::Client::builder()
         .no_proxy()
+        // 只连本机的 http，用不到证书：不关掉的话每次都要把系统证书库读一遍，后台检查每几秒一次，一直占着 CPU。
+        .tls_built_in_root_certs(false)
         .timeout(CDP_HTTP_TIMEOUT)
         .build()
         .context("failed to build CDP HTTP client")?;

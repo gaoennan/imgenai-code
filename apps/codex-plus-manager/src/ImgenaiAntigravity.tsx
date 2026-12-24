@@ -9,7 +9,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { Code2, ExternalLink, Loader2, Play, RefreshCw, Sparkles, Terminal } from "lucide-react";
 import { getLanguage } from "./i18n";
 import type { Notify } from "./gateway-ui";
+import { requestPlan } from "./imgenai-account-model";
 import { IMGENAI_ACCOUNT_KEY } from "./imgenai-guide-model";
+import { ImgenaiModelSource, yuanText, type CnWalletStatus, type ModelSource } from "./ImgenaiModelSource";
 import "./ImgenaiAntigravity.css";
 
 const L = (zh: string, en: string) => (getLanguage() === "en" ? en : zh);
@@ -22,7 +24,8 @@ export const antigravitySubtitle = () =>
   );
 
 export type AntigravitySidebarRun = {
-  hasGeminiKey: boolean;
+  /** 现在选的那一边（Gemini 或国产模型）能用。 */
+  available: boolean;
   running: boolean;
   busy: boolean;
   canLaunch: boolean;
@@ -56,15 +59,15 @@ export function useAntigravitySidebarRun(
 
   const env = status?.env ?? {};
   const loggedIn = status?.ok === true && status.loggedIn === true;
-  const hasGeminiKey = loggedIn && status?.hasGeminiKey === true;
+  const available = loggedIn && status?.available === true;
   const desktopInstalled = Boolean(env.desktopInstalled);
   const desktopSupported = Boolean(env.desktopVersionSupported);
   const running = Boolean(env.desktopRunning);
-  const canLaunch = hasGeminiKey && desktopInstalled && desktopSupported;
+  const canLaunch = available && desktopInstalled && desktopSupported;
 
   const hint = !loggedIn
     ? L("请先登录 imgenai 账号", "Sign in to imgenai first")
-    : !hasGeminiKey
+    : !available
       ? L("当前账号未开通 Gemini 4 套餐", "Gemini 4 plan not active")
       : !desktopInstalled
         ? L("未检测到 Antigravity 桌面版，点此查看接入指引", "Antigravity Desktop not found — open setup")
@@ -97,7 +100,7 @@ export function useAntigravitySidebarRun(
     })();
   }, [busy, canLaunch, running, notify, refresh]);
 
-  return { hasGeminiKey, running, busy, canLaunch, hint, onStart };
+  return { available, running, busy, canLaunch, hint, onStart };
 }
 
 type AntigravityEnv = {
@@ -120,6 +123,10 @@ type AntigravityStatusResult = {
   ok?: boolean;
   loggedIn?: boolean;
   hasGeminiKey?: boolean;
+  /** 现在选的那一边能用。 */
+  available?: boolean;
+  source?: ModelSource;
+  cn?: CnWalletStatus;
   keyName?: string;
   keyMasked?: string;
   /** 「一直使用 imgenai 线路」开关。 */
@@ -223,6 +230,32 @@ export function ImgenaiAntigravityPage({
     }
   };
 
+  const chooseSource = async (source: ModelSource, model?: string) => {
+    if (savingLine) return false;
+    setSavingLine(true);
+    try {
+      const result = await callAccount<AntigravityStatusResult>("antigravitySource", { source, model });
+      if (!result?.ok) {
+        void notify("Antigravity", result?.message || L("切换失败", "Failed to switch"), "failed");
+        return false;
+      }
+      setStatus(result);
+      const name = source === "plan" ? "Gemini" : result.cn?.models?.find((item) => item.id === result.cn?.model)?.name ?? L("国产模型", "domestic models");
+      void notify("Antigravity", result.lineActive ? L(`已换成 ${name}，重新打开 Antigravity 后生效`, `Switched to ${name}. Reopen Antigravity to apply`) : L(`已换成 ${name}`, `Switched to ${name}`), "ok");
+      return true;
+    } catch (error) {
+      void notify("Antigravity", String((error as Error)?.message || error), "failed");
+      return false;
+    } finally {
+      setSavingLine(false);
+    }
+  };
+
+  const openPlanPage = () => {
+    requestPlan("gemini");
+    onOpenAccount();
+  };
+
   const openDocs = () => {
     void callAccount("openUrl", { url: "https://antigravity.google/docs" }).catch(() => {});
   };
@@ -235,8 +268,9 @@ export function ImgenaiAntigravityPage({
 
   const env = status?.env ?? {};
   const loggedIn = status?.ok === true && status.loggedIn === true;
-  const hasGeminiKey = loggedIn && status?.hasGeminiKey === true;
+  const available = loggedIn && status?.available === true;
   const models = Array.isArray(env.models) ? env.models : [];
+  const usingCn = status?.source === "cn";
   const keepLine = status?.keepLine !== false;
   const lineActive = status?.lineActive === true;
 
@@ -270,19 +304,19 @@ export function ImgenaiAntigravityPage({
 
   const badge = !loggedIn
     ? { cls: "", text: L("未登录", "Signed out") }
-    : hasGeminiKey
-      ? { cls: "is-ok", text: L("Gemini 已开通", "Gemini enabled") }
+    : available
+      ? { cls: "is-ok", text: usingCn ? L("国产模型", "Domestic models") : L("Gemini 已开通", "Gemini enabled") }
       : { cls: "is-warn", text: L("暂未开通 Gemini", "Gemini not enabled") };
 
   const warnings: string[] = [];
-  if (hasGeminiKey && env.desktopInstalled && !env.desktopVersionSupported) {
+  if (available && env.desktopInstalled && !env.desktopVersionSupported) {
     warnings.push(
       L(
         "当前 Antigravity 桌面版低于 2.15.0，企业网关模式不可用，请先更新到最新版。",
         "Antigravity Desktop must be 2.15.0 or newer for enterprise gateway mode.",
       ),
     );
-  } else if (hasGeminiKey && env.desktopInstalled && env.desktopRunning && !isolated && !lineActive) {
+  } else if (available && env.desktopInstalled && env.desktopRunning && !isolated && !lineActive) {
     warnings.push(
       L(
         "检测到 Antigravity 桌面版正在运行：直接启动不会应用网关配置。请先完全退出 Antigravity，或勾选下方「独立窗口启动」。",
@@ -290,7 +324,7 @@ export function ImgenaiAntigravityPage({
       ),
     );
   }
-  if (hasGeminiKey && env.vscodeInstalled && env.vscodeRunning && !isolated && !lineActive) {
+  if (available && env.vscodeInstalled && env.vscodeRunning && !isolated && !lineActive) {
     warnings.push(
       L(
         "检测到 VS Code 正在运行：直接启动 VS Code 不会应用新环境变量，请先完全退出 VS Code，或勾选「独立窗口启动」。",
@@ -319,7 +353,9 @@ export function ImgenaiAntigravityPage({
                     ? errorText
                     : !loggedIn
                       ? L("请先登录 imgenai 账号，再使用官方企业网关模式一键启动 Antigravity。", "Sign in to your imgenai account to launch Antigravity via the enterprise gateway.")
-                      : !hasGeminiKey
+                      : usingCn
+                        ? L(`国产模型，按量付费，余额 ${yuanText(status?.cn?.balanceRmb)}。`, `Domestic models, pay as you go. Balance ${yuanText(status?.cn?.balanceRmb)}.`)
+                      : !available
                         ? L("当前账号暂未创建 Gemini 密钥；专业档或白名单用户可先在 imgenai.net「中转 API → Gemini 专区」一键创建，然后点右侧刷新即可启动。", "This account does not have a Gemini key yet. Pro or whitelisted users can create one on imgenai.net, then refresh here.")
                         : L(
                             `密钥${status?.keyName ? `「${status.keyName}」` : ""}（${status?.keyMasked || "已配置"}） · 网关 ${env.gatewayUrl || "https://api.imgenai.net"} · ${models.length} 个模型`,
@@ -334,7 +370,7 @@ export function ImgenaiAntigravityPage({
               <button className="imgenai-agy-btn is-primary" onClick={onOpenAccount} type="button">
                 {L("去登录 imgenai 账户", "Sign in to imgenai")}
               </button>
-            ) : !hasGeminiKey ? (
+            ) : !available ? (
               <button className="imgenai-agy-btn" onClick={onOpenAccount} type="button">
                 {L("打开 imgenai 账户", "Open imgenai account")}
               </button>
@@ -388,7 +424,22 @@ export function ImgenaiAntigravityPage({
           </div>
         ) : null}
 
-        {hasGeminiKey ? (
+        {loggedIn ? (
+          <ImgenaiModelSource
+            busy={savingLine || busyMode !== null}
+            cn={status?.cn}
+            modelHint={L("打开后默认用它，在 Antigravity 的模型菜单里也能换。", "Used by default. You can also switch in the Antigravity model menu.")}
+            onChoose={chooseSource}
+            onOpenAccount={onOpenAccount}
+            onOpenPlan={openPlanPage}
+            planName="Gemini"
+            planOffer={L("当前账号还没有开通 Gemini，可以到账户页选一个含 Gemini 的套餐。", "Gemini is not enabled. Pick a plan with Gemini on the account page.")}
+            planReady={status?.hasGeminiKey === true}
+            source={usingCn ? "cn" : "plan"}
+          />
+        ) : null}
+
+        {available ? (
           <>
             <div className="imgenai-agy-row">
               <div className="imgenai-agy-row-main">
@@ -501,9 +552,9 @@ export function ImgenaiAntigravityPage({
         <div className="imgenai-agy-card">
           <div className="imgenai-agy-head" style={{ paddingBottom: 12 }}>
             <div>
-              <div className="imgenai-agy-row-label">{L("可用 Gemini 模型", "Available Gemini models")}</div>
+              <div className="imgenai-agy-row-label">{usingCn ? L("可用国产模型", "Available domestic models") : L("可用 Gemini 模型", "Available Gemini models")}</div>
               <div className="imgenai-agy-sub">
-                {L("启动时自动注入官方企业网关模型列表（原生 Gemini 协议 · 支持 Low / Medium / High / Extra 思考深度切换与 PDF/多模态附件）", "Injected automatically via AGY_LLM_GATEWAY_MODELS (native Gemini genai protocol, supports Low / Medium / High / Extra thinking levels & PDF/multimodal attachments)")}
+                {usingCn ? L("启动时自动加进 Antigravity 的模型菜单。", "Added to the Antigravity model menu automatically.") : L("启动时自动注入官方企业网关模型列表（原生 Gemini 协议 · 支持 Low / Medium / High / Extra 思考深度切换与 PDF/多模态附件）", "Injected automatically via AGY_LLM_GATEWAY_MODELS (native Gemini genai protocol, supports Low / Medium / High / Extra thinking levels & PDF/multimodal attachments)")}
               </div>
             </div>
           </div>

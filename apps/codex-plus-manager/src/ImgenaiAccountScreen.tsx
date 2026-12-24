@@ -59,6 +59,7 @@ import {
   isCurrentPlan,
   packsFor,
   plansFor,
+  takeRequestedCnTopup,
   takeRequestedPlan,
   NO_SUBSCRIPTION_CODES,
   planSwitchOf,
@@ -260,6 +261,9 @@ export type CodexAccountRun = {
   onRestart: () => void;
 };
 
+/** 充值窗口默认选中的金额。 */
+const defaultCnAmount = (amounts: number[]) => (amounts.includes(50) ? 50 : amounts[0]);
+
 export function ImgenaiAccountScreen({
   apiKey,
   codexRun,
@@ -437,6 +441,9 @@ export function ImgenaiAccountScreen({
       setSelectedPlan(wantedPlan);
     } else if (!planPickedRef.current) {
       setSelectedPlan(defaultSelectedPlan(nextSub));
+    }
+    if (takeRequestedCnTopup() && ["unused", "ready"].includes(cnStateOf(nextSub))) {
+      setCnDialog({ kind: "topup", amount: defaultCnAmount(cnTopupAmounts(nextSub)) });
     }
     publishImgenaiAccount({ loggedIn: true, user: nextUser, accounts: nextAccounts, sub: nextSub });
     setView("account");
@@ -1573,7 +1580,7 @@ export function ImgenaiAccountScreen({
   const cnNote = cnState === "locked"
     ? L("需要先开通订阅，开通后就能充值使用", "Available once you have a paid plan")
     : cnState === "frozen" ? L("订阅已到期，余额先冻结，续费后恢复", "Balance is frozen until you renew")
-    : cnState === "unused" ? L("充值后，Codex 的模型列表里会多出国产模型", "Top up to add these models to Codex")
+    : cnState === "unused" ? L("充值后，Codex、Claude Code、Antigravity 里都能用国产模型", "Top up to use these models in Codex, Claude Code and Antigravity")
     : cnBalance <= 0 ? L("余额用完了，充值后接着用", "Balance used up — top up to continue")
     : cnPooled ? L("已加到 Codex 的模型列表，使用时保持 imgenai Code 打开", "Added to Codex — keep imgenai Code open while using them")
     : L("正在加到 Codex 的模型列表…", "Adding to Codex…");
@@ -1857,7 +1864,7 @@ export function ImgenaiAccountScreen({
                   <button
                     className="imgenai-acct-btn is-sm is-cn-outline"
                     disabled={cnState === "locked" || cnState === "frozen" || !cnAmounts.length || busyAction !== null}
-                    onClick={() => setCnDialog({ kind: "topup", amount: cnAmounts.includes(50) ? 50 : cnAmounts[0] })}
+                    onClick={() => setCnDialog({ kind: "topup", amount: defaultCnAmount(cnAmounts) })}
                     type="button"
                   >
                     {L("充值", "Top up")}

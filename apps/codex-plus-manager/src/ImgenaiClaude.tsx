@@ -13,6 +13,7 @@ import { AGENT_ICONS, type Notify } from "./gateway-ui";
 import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { requestPlan } from "./imgenai-account-model";
 import { IMGENAI_ACCOUNT_KEY } from "./imgenai-guide-model";
+import { ImgenaiModelSource, yuanText, type CnWalletStatus, type ModelSource } from "./ImgenaiModelSource";
 import "./ImgenaiAntigravity.css";
 
 const L = (zh: string, en: string) => (getLanguage() === "en" ? en : zh);
@@ -60,12 +61,14 @@ type ClaudePlan = {
 export type ClaudeStatus = {
   ok?: boolean;
   loggedIn?: boolean;
-  /** 已开通且没到期。 */
+  /** 现在选的那一边（Claude 或国产模型）能用。 */
   available?: boolean;
+  /** Claude 已开通且没到期。 */
+  planActive?: boolean;
+  source?: ModelSource;
+  cn?: CnWalletStatus;
   plan?: ClaudePlan;
   models?: string[];
-  keyName?: string;
-  keyMasked?: string;
   baseUrl?: string;
   /** 「一直使用 imgenai 线路」开关。 */
   keepLine?: boolean;
@@ -102,7 +105,7 @@ function readFolder(): string {
 }
 
 export type ClaudeSidebarRun = {
-  /** 当前账号有 Claude 额度。 */
+  /** 当前账号能用 Claude Code：有 Claude 额度，或选了国产模型。 */
   available: boolean;
   busy: boolean;
   canLaunch: boolean;
@@ -170,7 +173,7 @@ export function useClaudeSidebarRun(
 
 export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; onOpenAccount: () => void }) {
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<"launch" | "install" | "line" | "channel" | "desktop" | null>(null);
+  const [busy, setBusy] = useState<"launch" | "install" | "line" | "channel" | "source" | "desktop" | null>(null);
   const [askChannel, setAskChannel] = useState<ClaudeChannel | null>(null);
   const [askRestart, setAskRestart] = useState(false);
   const [status, setStatus] = useState<ClaudeStatus | null>(null);
@@ -245,6 +248,28 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
     }
   };
 
+  const chooseSource = async (source: ModelSource, model?: string) => {
+    if (busy) return false;
+    setBusy("source");
+    try {
+      const result = await callAccount<ClaudeStatus>("claudeSource", { source, model });
+      if (!result?.ok) {
+        void notify(TITLE, result?.message || L("切换失败", "Failed to switch"), "failed");
+        return false;
+      }
+      setStatus(result);
+      const name = source === "plan" ? "Claude" : result.cn?.models?.find((item) => item.id === result.cn?.model)?.name ?? L("国产模型", "domestic models");
+      const reopen = result.lineActive || result.desktopConnected;
+      void notify(TITLE, reopen ? L(`已换成 ${name}，重新打开 Claude Code 或桌面版后生效`, `Switched to ${name}. Reopen Claude Code or the desktop app to apply`) : L(`已换成 ${name}`, `Switched to ${name}`), "ok");
+      return true;
+    } catch (error) {
+      void notify(TITLE, String((error as Error)?.message || error), "failed");
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const openPlanPage = () => {
     requestPlan((plan.bundled && plan.planKey) || "claude");
     onOpenAccount();
@@ -289,6 +314,8 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   ));
   const models = status?.models ?? [];
   const plan = status?.plan ?? {};
+  const usingCn = status?.source === "cn";
+  const planActive = loggedIn && status?.planActive === true;
   const channels = plan.channels ?? [];
   const expireText = plan.expireAt ? new Date(plan.expireAt).toLocaleDateString("zh-CN") : "";
   const planName = (plan.bundled && plan.planLabel) || L("Claude 专享档", "Claude plan");
@@ -313,6 +340,8 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
       ? L("正在检查账号与本机 Claude Code…", "Checking account and local Claude Code…")
       : !loggedIn
         ? L("请先登录 imgenai 账号。", "Sign in to imgenai first.")
+        : usingCn
+          ? L(`国产模型，按量付费，余额 ${yuanText(status.cn?.balanceRmb)}。`, `Domestic models, pay as you go. Balance ${yuanText(status.cn?.balanceRmb)}.`)
         : !available
           ? plan.canBuy
             ? L(
@@ -347,7 +376,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                 {L("去登录 imgenai 账户", "Sign in to imgenai")}
               </button>
             ) : null}
-            {status && loggedIn && (plan.canBuy || plan.bundled) ? (
+            {status && loggedIn && !usingCn && (plan.canBuy || plan.bundled) ? (
               <button className={available ? "imgenai-agy-btn" : "imgenai-agy-btn is-primary"} onClick={openPlanPage} type="button">
                 {available ? L("续费", "Renew") : L("去开通", "Subscribe")}
               </button>
@@ -400,7 +429,27 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
           </div>
         ) : null}
 
-        {available ? (
+        {loggedIn ? (
+          <ImgenaiModelSource
+            busy={busy !== null}
+            cn={status?.cn}
+            modelHint={L("打开后默认用它，在 Claude Code 里输入 /model 也能换。", "Used by default. You can also switch with /model in Claude Code.")}
+            onChoose={chooseSource}
+            onOpenAccount={onOpenAccount}
+            onOpenPlan={openPlanPage}
+            planName="Claude"
+            planOffer={plan.canBuy
+              ? L(
+                  `Claude 专享档 ¥${plan.price} / ${plan.days} 天，每天 $${plan.capUsd} 独立额度。`,
+                  `Claude plan: ¥${plan.price} / ${plan.days} days, $${plan.capUsd} per day.`,
+                )
+              : L("当前账号暂未开通 Claude。", "Claude is not enabled for this account.")}
+            planReady={planActive}
+            source={usingCn ? "cn" : "plan"}
+          />
+        ) : null}
+
+        {available && !usingCn ? (
           <>
             <div className="imgenai-agy-row">
               <div className="imgenai-agy-row-main">
@@ -463,7 +512,11 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                 )}
               </div>
             ) : null}
+          </>
+        ) : null}
 
+        {available ? (
+          <>
             <div className="imgenai-agy-row">
               <div className="imgenai-agy-row-main">
                 <div className="imgenai-agy-row-label">{L("一直使用 imgenai 线路", "Always use the imgenai line")}</div>

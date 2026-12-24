@@ -67,3 +67,9 @@ fn codex_follows_the_local_service_to_another_port() {
     assert_eq!(start_helper_on_another_port(DEFAULT_PROTOCOL_PROXY_PORT, anyhow::anyhow!("占用")).unwrap(), port);
     stop_resident_helper();
 }
+
+/// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。
+#[ctor::ctor]
+fn enter_test_sandbox() {
+    codex_plus_core::test_sandbox::enter();
+}

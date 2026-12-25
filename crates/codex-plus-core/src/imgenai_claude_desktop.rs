@@ -72,10 +72,9 @@ fn package_roots(packages: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 用国产模型时关掉的内置工具。联网搜索要服务端配合，国产模型没有，会把记忆里的内容当成搜索结果；
-/// 其余几组只用来管理桌面版自己（归档对话、整理侧栏、开窗口），说明很长，每个新对话都要按量付费带上一遍。
-const DOMESTIC_DISABLED_TOOLS: [&str; 6] = [
-    "WebSearch",
+/// 用国产模型时关掉的内置工具。这几组只用来管理桌面版自己（归档对话、整理侧栏、开窗口），
+/// 说明很长，每个新对话都要按量付费带上一遍。
+const DOMESTIC_DISABLED_TOOLS: [&str; 5] = [
     "mcp__ccd_session_mgmt",
     "mcp__ccd_sidebar",
     "mcp__ccd_host",
@@ -539,7 +538,10 @@ mod tests {
             ])
         );
         assert_eq!((&written["autoModeEnabled"], &written["toolSearchEnabled"]), (&json!(false), &json!(false)));
-        assert_eq!(written["disabledBuiltinTools"][0], json!({ "tool": "WebSearch" }));
+        let disabled = written["disabledBuiltinTools"].as_array().unwrap();
+        assert!(disabled.contains(&json!({ "tool": "mcp__ccd_session_mgmt" })));
+        // 联网搜索国产模型也能用，不能关
+        assert!(!disabled.contains(&json!({ "tool": "WebSearch" })));
 
         desktop.connect(&plan).unwrap();
         assert_eq!(read(&path), before);

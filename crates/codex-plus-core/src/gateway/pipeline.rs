@@ -308,6 +308,11 @@ async fn open_candidates(
                 last_error = Some(error);
                 continue;
             }
+            crate::imgenai_cn::pick_protocol(
+                &mut prepared.relay,
+                &prepared.upstream_model,
+                Some((request.upstream_path, &request.responses_body)),
+            );
             let candidate = &prepared;
             let busy = recorder.begin(candidate);
             let started = Instant::now();

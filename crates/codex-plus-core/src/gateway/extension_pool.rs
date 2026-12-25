@@ -14,6 +14,8 @@
 //! - 声明了 `modelsFrom` 的：模型列表以那个配置项为准，新的补进来，拓展给过、现在不在列表里的移掉
 //!   （用户自己加的不动）。
 //! - 声明了 `ownKey` 的：同一地址上单独计费的另一把 Key，不因为池里已有同地址的供应商就不建。
+//! - 声明了 `disableToolSearch` 的：关掉 Codex 的 `tool_search`。旧版建的成员没有这个标记，补标记时协议也
+//!   一起换成声明的；只换这一次，之后用户自己改过的协议不动。
 //! - 声明了 `fast` 的：池里这家的每个模型（包括之后补进来的）都在 `model_metadata` 里标成支持 Fast，
 //!   Codex 的模型目录带上 Fast 档位，界面才有 Fast 按钮。用户自己给某个模型写过 Fast 声明的不改。
 //!
@@ -80,6 +82,16 @@ pub fn sync(store: &GatewayStore, manager: &UserScriptManager) -> anyhow::Result
                 apply::update_provider(store, &id, &input)?;
                 outcome.changed = true;
             }
+            if provider.disable_tool_search && !existing.relay.disable_tool_search {
+                store.update(|gateway| {
+                    if let Some(entry) = gateway.providers.iter_mut().find(|entry| entry.relay.id == id) {
+                        entry.relay.protocol = protocol(&provider.protocol);
+                        entry.relay.disable_tool_search = true;
+                    }
+                    Ok(())
+                })?;
+                outcome.changed = true;
+            }
             // 新版拓展多声明的模型补进列表（旧版建的成员列表里没有）。
             if offer_models(store, &id, &provider.models)?.changed {
                 outcome.changed = true;
@@ -131,6 +143,7 @@ pub fn sync(store: &GatewayStore, manager: &UserScriptManager) -> anyhow::Result
             model: provider.models.first().cloned().unwrap_or_default(),
             model_list: provider.models.join("\n"),
             model_prices: (!provider.prices.is_empty()).then(|| provider.prices.clone()),
+            disable_tool_search: provider.disable_tool_search.then_some(true),
             ..ProviderInput::default()
         };
         let (_, id) = apply::create_provider(store, &input, source, None)?;

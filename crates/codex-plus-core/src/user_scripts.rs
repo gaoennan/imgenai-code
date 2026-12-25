@@ -2272,6 +2272,9 @@ pub struct ExtensionProvider {
     /// `ownKey: true`：同一地址上另有一把单独计费的 Key。写进供应商池时不因为池里已有同地址的供应商就跳过，
     /// 只有同一把 Key 已经在池里时才跳过。
     pub own_key: bool,
+    /// `disableToolSearch: true`：上游不认 Codex 的 `tool_search`（会悄悄丢掉，MCP 工具就看不到了）。
+    /// 写进供应商池时关掉它，Codex 改为直接列出 MCP 工具。
+    pub disable_tool_search: bool,
     /// `prices`：按模型的价格（每百万 token、美元），写进供应商池时作为这家的模型价格、之后每次同步都以它为准，
     /// 用量页的费用就和服务商实际扣费一致（服务商价格与公开价不同时用）。显式写成 `{}` 时表示改由服务端实时账单展示，
     /// 同步时清掉旧版写入的本地单价。
@@ -2413,6 +2416,7 @@ fn parse_extension_providers(value: Option<&Value>, schema: &[ExtensionConfigFie
             let requires_key = item.get("requiresKey").and_then(Value::as_bool).unwrap_or(false);
             let pool = item.get("pool").and_then(Value::as_bool).unwrap_or(false);
             let own_key = item.get("ownKey").and_then(Value::as_bool).unwrap_or(false);
+            let disable_tool_search = item.get("disableToolSearch").and_then(Value::as_bool).unwrap_or(false);
             let fast = item.get("fast").and_then(Value::as_bool).unwrap_or(false);
             let prices_declared = matches!(item.get("prices"), Some(Value::Object(_)));
             let prices = match item.get("prices") {
@@ -2446,7 +2450,7 @@ fn parse_extension_providers(value: Option<&Value>, schema: &[ExtensionConfigFie
                     .collect::<anyhow::Result<BTreeMap<_, _>>>()?,
                 Some(_) => anyhow::bail!("providers.{id}.prices 要写成 {{ \"模型\": {{ \"input\", \"cachedInput\", \"output\" }} }}"),
             };
-            Ok(ExtensionProvider { name: if text("name").is_empty() { id.clone() } else { text("name") }, id, protocol, base_url, api_key, api_key_config, models, models_config, discover_models, override_existing, requires_key, pool, own_key, prices, prices_declared, fast })
+            Ok(ExtensionProvider { name: if text("name").is_empty() { id.clone() } else { text("name") }, id, protocol, base_url, api_key, api_key_config, models, models_config, discover_models, override_existing, requires_key, pool, own_key, disable_tool_search, prices, prices_declared, fast })
         })
         .collect()
 }

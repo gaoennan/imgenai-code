@@ -65,7 +65,8 @@
     {
       "id": "imgenai-cn",
       "name": "国产模型",
-      "protocol": "chat",
+      "protocol": "responses",
+      "disableToolSearch": true,
       "baseUrl": "https://api.imgenai.net/v1",
       "apiKey": { "config": "cnApiKey" },
       "requiresKey": true,

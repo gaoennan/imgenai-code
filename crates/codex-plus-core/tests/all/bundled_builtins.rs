@@ -527,10 +527,28 @@ fn cn_provider_lives_beside_imgenai_in_the_pool() {
     set(&[("cnApiKey", "sk-cn")]);
     let cn = find("imgenai-cn").expect("有密钥就写进池里");
     assert_eq!((cn.relay.id.as_str(), cn.relay.name.as_str()), ("imgenai-cn", "国产模型"));
-    assert_eq!(cn.relay.protocol, RelayProtocol::ChatCompletions);
+    assert_eq!((cn.relay.protocol, cn.relay.disable_tool_search), (RelayProtocol::Responses, true));
     assert_eq!(cn.relay.api_key, "sk-cn");
     assert_eq!(models().len(), 8);
     assert!(find("imgenai").is_none());
+
+    // 1.5.3 及以前建的是 Chat、没关 tool_search：升级后换过来一次，之后用户自己改的协议不动。
+    let tweak = |protocol: RelayProtocol, disabled: Option<bool>| {
+        store.update(|gateway| {
+            let relay = &mut gateway.providers.iter_mut().find(|entry| entry.relay.id == "imgenai-cn").unwrap().relay;
+            relay.protocol = protocol;
+            relay.disable_tool_search = disabled.unwrap_or(relay.disable_tool_search);
+            Ok(())
+        }).unwrap();
+    };
+    tweak(RelayProtocol::ChatCompletions, Some(false));
+    assert!(extension_pool::sync(&store, &manager).unwrap().changed);
+    let cn = find("imgenai-cn").unwrap();
+    assert_eq!((cn.relay.protocol, cn.relay.disable_tool_search, models().len()), (RelayProtocol::Responses, true, 8));
+    tweak(RelayProtocol::ChatCompletions, None);
+    assert_eq!(extension_pool::sync(&store, &manager).unwrap(), PoolSync::default());
+    assert_eq!(find("imgenai-cn").unwrap().relay.protocol, RelayProtocol::ChatCompletions);
+    tweak(RelayProtocol::Responses, None);
 
     // GPT 密钥后到：照样新建，id 仍是 imgenai，协议和密钥各是各的。
     assert_eq!(set(&[("apiKey", "sk-gpt")]).created, vec!["imgenai".to_string()]);

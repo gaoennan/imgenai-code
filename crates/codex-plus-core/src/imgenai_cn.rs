@@ -1,15 +1,18 @@
 //! imgenai 分发版：「国产模型」按人民币余额计费，和 GPT、Gemini、Claude 的每日额度分开。
 //!
 //! 供应商由内置账户拓展声明（`assets/extensions/imgenai-account/codexpp.json` 里的 `imgenai-cn`），充过值的账号
-//! 拿到专用密钥后写进供应商池。这里只管一件事：余额不够、密钥停用时，把服务器的报错换成说得清怎么办的中文，
-//! 并且不把密钥停用或冷却——充值或续费之后，下一次请求就要能用。
+//! 拿到专用密钥后写进供应商池。这里管两件事：
+//! - 余额不够、密钥停用时，把服务器的报错换成说得清怎么办的中文，并且不把密钥停用或冷却——充值或续费之后，
+//!   下一次请求就要能用；
+//! - 按型号和请求挑协议，见 [`pick_protocol`]。
 
 use serde_json::{json, Value};
 
 use crate::gateway::extension_pool::pool_source;
 use crate::gateway::key_pool::FailureClass;
 use crate::gateway::store::GatewayStore;
-use crate::settings::RelayProfile;
+use crate::protocol_proxy;
+use crate::settings::{RelayProfile, RelayProtocol};
 
 /// 换成中文说明的错误带的代号。
 const NOTICE_CODE: &str = "imgenai_cn_unavailable";
@@ -25,6 +28,24 @@ fn is_cn(relay: &RelayProfile) -> bool {
     GatewayStore::default()
         .load()
         .is_ok_and(|gateway| gateway.provider(&relay.id).is_some_and(|provider| provider.source == source))
+}
+
+/// 国产模型走 Responses 接口，Codex 自带的联网搜索才用得上。这几种改走 Chat，由本机代理转换：
+/// - MiniMax：上游没有给它开 Responses 接口；
+/// - 长对话压缩：上游不认 `compaction_trigger`，会当普通提问答一遍，等于整段对话多付一次钱；
+/// - 历史里有别家签发的压缩项：上游读不懂也不报错，走 Chat 才会换成占位说明。
+pub(crate) fn pick_protocol(relay: &mut RelayProfile, model: &str, request: Option<(&str, &Value)>) {
+    if relay.id != PROVIDER_ID || relay.protocol != RelayProtocol::Responses {
+        return;
+    }
+    let needs_chat = |(path, body): (&str, &Value)| {
+        protocol_proxy::is_responses_compact_proxy_path(path)
+            || protocol_proxy::request_has_compaction_trigger(body)
+            || protocol_proxy::input_has_upstream_compaction(body)
+    };
+    if model.trim().to_ascii_lowercase().starts_with("minimax") || request.is_some_and(needs_chat) {
+        relay.protocol = RelayProtocol::ChatCompletions;
+    }
 }
 
 /// 国产模型的失败：余额不够、密钥停用时换成中文说明，其余原样交回。
@@ -96,6 +117,26 @@ mod tests {
         assert!(events.contains("event: response.failed") && events.contains("invalid_prompt") && events.contains(NO_BALANCE));
         assert!(failed_stream(&json!({ "error": { "message": "x", "code": "insufficient_user_quota" } })).is_none());
         assert!(failed_stream(&json!({ "message": "x" })).is_none());
+    }
+
+    #[test]
+    fn only_minimax_and_compaction_fall_back_to_chat() {
+        let pick = |id: &str, model: &str, path: &str, item: Value| {
+            let mut relay = RelayProfile { id: id.into(), protocol: RelayProtocol::Responses, ..RelayProfile::default() };
+            pick_protocol(&mut relay, model, Some((path, &json!({ "input": [item] }))));
+            relay.protocol
+        };
+        let user = || json!({ "type": "message", "role": "user", "content": "hi" });
+        let trigger = || json!({ "type": "compaction_trigger" });
+        let foreign = || json!({ "type": "compaction", "encrypted_content": "gAAAA" });
+        assert_eq!(pick(PROVIDER_ID, "glm-5.4", "/responses", user()), RelayProtocol::Responses);
+        assert_eq!(pick(PROVIDER_ID, "MiniMax-M4", "/responses", user()), RelayProtocol::ChatCompletions);
+        assert_eq!(pick(PROVIDER_ID, "glm-5.4", "/responses", trigger()), RelayProtocol::ChatCompletions);
+        assert_eq!(pick(PROVIDER_ID, "glm-5.4", "/responses/compact", user()), RelayProtocol::ChatCompletions);
+        assert_eq!(pick(PROVIDER_ID, "glm-5.4", "/responses", foreign()), RelayProtocol::ChatCompletions);
+        // GPT 那条线路照旧原样发出。
+        assert_eq!(pick("imgenai", "gpt-6.2-sol", "/responses", trigger()), RelayProtocol::Responses);
+        assert_eq!(pick("someone-else", "minimax-m4", "/responses", user()), RelayProtocol::Responses);
     }
 
     #[test]

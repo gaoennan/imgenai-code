@@ -617,6 +617,7 @@ pub fn session_id(seed: Option<&str>) -> String {
 /// 发往 OpenCode 网关前：按模型换成它所在的协议和地址，并带上会话头。不是 OpenCode 的地址原样返回。
 pub fn prepare(relay: &mut RelayProfile, model: &str, seed: Option<&str>) -> Result<(), String> {
     let Some(plan) = plan_of(source_base_url(relay)) else {
+        crate::imgenai_cn::pick_protocol(relay, model, None);
         return Ok(());
     };
     let route = route_for(plan, model)?;

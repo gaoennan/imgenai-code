@@ -72,6 +72,17 @@ fn package_roots(packages: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// 用国产模型时关掉的内置工具。联网搜索要服务端配合，国产模型没有，会把记忆里的内容当成搜索结果；
+/// 其余几组只用来管理桌面版自己（归档对话、整理侧栏、开窗口），说明很长，每个新对话都要按量付费带上一遍。
+const DOMESTIC_DISABLED_TOOLS: [&str; 6] = [
+    "WebSearch",
+    "mcp__ccd_session_mgmt",
+    "mcp__ccd_sidebar",
+    "mcp__ccd_host",
+    "mcp__ccd_window",
+    "mcp__ccd_settings",
+];
+
 /// 桌面版走哪条线路：密钥、型号列表，以及要不要关掉只有 Claude 才配合得了的功能。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesktopLine {
@@ -130,6 +141,8 @@ fn profile(line: &DesktopLine) -> Map<String, Value> {
         // 自动模式要靠 Claude 审查每一步操作，按需加载工具也要上游配合；换成别的模型时按官方文档关掉。
         profile.insert("autoModeEnabled".into(), json!(false));
         profile.insert("toolSearchEnabled".into(), json!(false));
+        let tools: Vec<Value> = DOMESTIC_DISABLED_TOOLS.iter().map(|tool| json!({ "tool": tool })).collect();
+        profile.insert("disabledBuiltinTools".into(), json!(tools));
     }
     profile
 }
@@ -506,7 +519,7 @@ mod tests {
         let plan = claude("sk-claude", &["claude-opus-5-5"]);
         desktop.connect(&plan).unwrap();
         let before = read(&path);
-        assert!(before.get("autoModeEnabled").is_none() && before.get("toolSearchEnabled").is_none(), "Claude 套餐照旧");
+        assert!(["autoModeEnabled", "toolSearchEnabled", "disabledBuiltinTools"].iter().all(|key| before.get(key).is_none()), "Claude 套餐照旧");
 
         let model = |name: &str, label: &str, tier: Option<&str>| DesktopModel {
             name: name.into(),
@@ -526,6 +539,7 @@ mod tests {
             ])
         );
         assert_eq!((&written["autoModeEnabled"], &written["toolSearchEnabled"]), (&json!(false), &json!(false)));
+        assert_eq!(written["disabledBuiltinTools"][0], json!({ "tool": "WebSearch" }));
 
         desktop.connect(&plan).unwrap();
         assert_eq!(read(&path), before);

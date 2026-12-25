@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 
 use crate::imgenai_antigravity::Line as AntigravityRoute;
 use crate::imgenai_antigravity_line::{AntigravityLine, default_config_path};
-use crate::imgenai_claude_desktop::{self, ClaudeDesktop};
+use crate::imgenai_claude_desktop::{self, ClaudeDesktop, DesktopLine};
 use crate::imgenai_claude_line::{self, ClaudeLine, Line as ClaudeCodeRoute};
 use crate::imgenai_source::{Choice, CnWallet, Source, SourceStore};
 
@@ -36,6 +36,7 @@ const CN_TOKENS: &str = "/api/relay/tokens?include_cn=1";
 const ALL_TOKENS: &str = "/api/relay/tokens?include_claude=1&include_cn=1";
 /// 「使用的模型」按页面分开记，这是两个页面的名字。
 const CLAUDE_AGENT: &str = "claude";
+const DESKTOP_AGENT: &str = "claudeDesktop";
 const ANTIGRAVITY_AGENT: &str = "antigravity";
 const USER_AGENT: &str = "imgenai-desktop";
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -111,6 +112,7 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "claudeSource" => account.claude_source(params).await,
         "antigravitySource" => account.antigravity_source(params).await,
         "openClaudeDesktop" => account.open_claude_desktop(params).await,
+        "claudeDesktopSource" => account.claude_desktop_source(params).await,
         "restoreClaudeDesktop" => account.restore_claude_desktop(),
         "unreadMessages" => account.unread_messages().await,
         "messages" => account.messages().await,
@@ -844,10 +846,16 @@ impl Account {
         let (plan, wallet) = (&data.plan, &data.wallet);
         let shown = choice.shown(plan.active, wallet);
         let line = self.claude_line();
-        // 桌面版只认 Claude 自己的模型，不跟着上面的选择走，一直用 Claude 套餐。
+        // 桌面版自己选一边，不跟着上面的选择走。
         let desktop = self.claude_desktop();
-        let key = if plan.active { pick_claude_token(&data.tokens).and_then(usable_key) } else { None };
-        log_claude_line_error("refresh", desktop.refresh(key.as_deref().map(|key| (key, plan.models.as_slice()))));
+        let desktop_choice = self.sources().get(DESKTOP_AGENT);
+        let key = match desktop_choice.line() {
+            Source::Plan if plan.active => pick_claude_token(&data.tokens),
+            Source::Cn if wallet.ready => pick_cn_token(&data.tokens, &self.current_cn_key),
+            _ => None,
+        };
+        let desktop_line = key.and_then(usable_key).and_then(|key| data.desktop_line(desktop_choice.line(), &key));
+        log_claude_line_error("refresh", desktop.refresh(desktop_line.as_ref()));
         let models: Vec<String> = match shown {
             Source::Plan => plan.models.clone(),
             Source::Cn => wallet.ordered(&wallet.main_model(choice.model.as_deref())).into_iter().map(|(id, _)| id).collect(),
@@ -865,6 +873,7 @@ impl Account {
             "lineActive": line.active(),
             "settingsPath": line.settings_path().display().to_string(),
             "desktopConnected": desktop.connected(),
+            "desktopSource": data.desktop_shown(&desktop_choice),
             "cliPath": claude_cli_path(),
             "installCommand": crate::imgenai_claude::install_command(),
         });
@@ -1005,14 +1014,43 @@ impl Account {
 
     /// 给桌面版配好线路再打开。桌面版只在启动时读配置，正开着又要改配置时先让页面问一句（`restart`）。
     async fn open_claude_desktop(&self, params: &Value) -> ApiResult<Value> {
-        let restart = params.get("restart").and_then(Value::as_bool) == Some(true);
         let data = self.line_info().await?;
-        let Some(key) = self.claude_key(&data, true).await? else {
-            return Err(claude_unavailable(Source::Plan, data.plan.active));
+        let mut choice = self.sources().get(DESKTOP_AGENT);
+        choice.source = Some(data.desktop_shown(&choice));
+        self.apply_desktop(params, &data, choice, true).await?;
+        Ok(json!({ "message": "已打开 Claude 桌面版（走 imgenai 线路）", "desktopConnected": true }))
+    }
+
+    /// 换「桌面版使用的模型」。没接入时只记下来；接入了就跟着换，正开着的话同样先问一句。
+    async fn claude_desktop_source(&self, params: &Value) -> ApiResult<Value> {
+        let choice = self.wanted_choice(DESKTOP_AGENT, params)?;
+        let data = self.line_info().await?;
+        if self.claude_desktop().connected() {
+            self.apply_desktop(params, &data, choice.clone(), false).await?;
+        } else {
+            self.desktop_line(&data, choice.line()).await?;
+            self.save_choice(DESKTOP_AGENT, &choice)?;
+        }
+        Ok(self.claude_page(&data, &self.sources().get(CLAUDE_AGENT)))
+    }
+
+    /// 桌面版的线路；没有密钥时在网站上建一把，用不了时说清楚原因。
+    async fn desktop_line(&self, data: &LineInfo, source: Source) -> ApiResult<DesktopLine> {
+        let key = match source {
+            Source::Plan => self.claude_key(data, true).await?,
+            Source::Cn => self.cn_key(data, true).await?,
         };
-        let desktop = self.claude_desktop();
+        key.and_then(|key| data.desktop_line(source, &key)).ok_or_else(|| claude_unavailable(source, data.plan.active))
+    }
+
+    /// 按 `choice` 写好桌面版的线路并记下选择；`open`：写好后打开桌面版。
+    async fn apply_desktop(&self, params: &Value, data: &LineInfo, choice: Choice, open: bool) -> ApiResult<()> {
+        let restart = params.get("restart").and_then(Value::as_bool) == Some(true);
+        let line = self.desktop_line(data, choice.line()).await?;
+        let (desktop, sources) = (self.claude_desktop(), self.sources());
+        let save = move || sources.set(DESKTOP_AGENT, &choice);
         // 查安装位置、等旧进程退出都可能要好几秒。
-        tokio::task::spawn_blocking(move || connect_and_open_desktop(&desktop, &key, &data.plan.models, restart))
+        tokio::task::spawn_blocking(move || connect_desktop(&desktop, &line, restart, open, save))
             .await
             .map_err(|error| ApiError::code(format!("打开桌面版失败：{error}"), "LAUNCH_FAILED"))?
     }
@@ -1248,23 +1286,36 @@ impl Account {
     }
 }
 
-fn connect_and_open_desktop(desktop: &ClaudeDesktop, key: &str, models: &[String], restart: bool) -> ApiResult<Value> {
+/// 写好桌面版的线路，`save` 记下用的是哪一边；没换成时两样都不动。为了换线路关掉的，换好后一定重新打开。
+fn connect_desktop(
+    desktop: &ClaudeDesktop,
+    line: &DesktopLine,
+    restart: bool,
+    mut open: bool,
+    save: impl FnOnce() -> anyhow::Result<()>,
+) -> ApiResult<()> {
     let failed = |error: anyhow::Error| ApiError::code(format!("{error:#}"), "LAUNCH_FAILED");
-    let Some(app) = imgenai_claude_desktop::find_app().map_err(failed)? else {
+    let line_failed = |error: anyhow::Error| ApiError::code(format!("{error:#}"), "LINE_FAILED");
+    let app = imgenai_claude_desktop::find_app().map_err(failed)?;
+    if open && app.is_none() {
         return Err(ApiError::code("本机还没有安装 Claude 桌面版，请先下载安装", "DESKTOP_NOT_INSTALLED"));
-    };
-    if !desktop.up_to_date(key, models) {
-        if imgenai_claude_desktop::running(&app) {
-            if !restart {
-                return Err(ApiError::code("桌面版正开着，要重启它才能接入", "DESKTOP_RUNNING"));
-            }
-            imgenai_claude_desktop::quit(&app).map_err(failed)?;
-        }
-        desktop.connect(key, models).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
     }
-    imgenai_claude_desktop::open(&app)
-        .map_err(|error| ApiError::code(format!("线路已经配好，但没能打开桌面版，请手动打开：{error:#}"), "LAUNCH_FAILED"))?;
-    Ok(json!({ "message": "已打开 Claude 桌面版（走 imgenai 线路）", "desktopConnected": true }))
+    if !desktop.up_to_date(line) {
+        if let Some(app) = app.as_deref().filter(|app| imgenai_claude_desktop::running(app)) {
+            if !restart {
+                return Err(ApiError::code("桌面版正开着，要重启它才能生效", "DESKTOP_RUNNING"));
+            }
+            imgenai_claude_desktop::quit(app).map_err(failed)?;
+            open = true;
+        }
+        desktop.connect(line).map_err(line_failed)?;
+    }
+    save().map_err(line_failed)?;
+    if let Some(app) = app.filter(|_| open) {
+        imgenai_claude_desktop::open(&app)
+            .map_err(|error| ApiError::code(format!("线路已经配好，但没能打开桌面版，请手动打开：{error:#}"), "LAUNCH_FAILED"))?;
+    }
+    Ok(())
 }
 
 /// 一次取齐的账号情况，换模型、刷新页面都从这里拿，不用反复去问网站。
@@ -1272,6 +1323,21 @@ struct LineInfo {
     plan: ClaudePlan,
     wallet: CnWallet,
     tokens: Vec<Value>,
+}
+
+impl LineInfo {
+    /// 桌面版那一行显示哪一边。网站没给桌面版型号时只有 Claude 套餐。
+    fn desktop_shown(&self, choice: &Choice) -> Source {
+        if self.wallet.desktop.is_empty() { Source::Plan } else { choice.shown(self.plan.active, &self.wallet) }
+    }
+
+    fn desktop_line(&self, source: Source, key: &str) -> Option<DesktopLine> {
+        match source {
+            Source::Plan => Some(DesktopLine::claude(key, &self.plan.models)),
+            Source::Cn if self.wallet.desktop.is_empty() => None,
+            Source::Cn => Some(DesktopLine::domestic(key, &self.wallet.desktop)),
+        }
+    }
 }
 
 fn claude_cli_path() -> Option<String> {

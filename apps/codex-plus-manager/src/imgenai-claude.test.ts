@@ -24,7 +24,7 @@ test("账户页的 Claude Code 行不看有没有开通，没开通时 Claude �
 
 test("Claude Code 页面只调用内置账户后台的方法，不接触明文密钥", () => {
   const page = read("ImgenaiClaude.tsx");
-  for (const method of ["claudeStatus", "launchClaude", "installClaude", "claudeKeepLine", "claudeChannel", "openClaudeDesktop", "restoreClaudeDesktop"]) {
+  for (const method of ["claudeStatus", "launchClaude", "installClaude", "claudeKeepLine", "claudeChannel", "openClaudeDesktop", "claudeDesktopSource", "restoreClaudeDesktop"]) {
     assert.match(page, new RegExp(`"${method}"`));
   }
   assert.doesNotMatch(page, /ANTHROPIC_AUTH_TOKEN|apiKey/);
@@ -50,7 +50,8 @@ test("没开通 Claude 也能看到桌面版下载，按系统给对应的安装
 
 test("桌面版正开着时先问一句，用户点了才重启它", () => {
   const page = read("ImgenaiClaude.tsx");
-  assert.match(page, /setAskRestart\(result\?\.code === "DESKTOP_RUNNING"\);/);
+  assert.match(page, /setAskRestart\(code === "DESKTOP_RUNNING" \? \{ source \} : null\);/);
+  assert.match(page, /if \(askToRestart\(result\?\.code\)\) return;/);
   assert.equal(page.match(/restart: true/g)?.length, 1);
-  assert.match(page, /\{askRestart \? \(\s*<div className="imgenai-agy-actions">\s*<button[\s\S]{0,260}restart: true/);
+  assert.match(page, /\{askRestart \? \(\s*<div className="imgenai-agy-actions">\s*<button[\s\S]{0,360}restart: true/);
 });

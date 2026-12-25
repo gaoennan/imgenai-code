@@ -72,20 +72,64 @@ fn package_roots(packages: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn profile(api_key: &str, models: &[String]) -> Map<String, Value> {
+/// 桌面版走哪条线路：密钥、型号列表，以及要不要关掉只有 Claude 才配合得了的功能。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesktopLine {
+    api_key: String,
+    /// 只列能用的，第一个是默认型号。
+    models: Vec<Value>,
+    claude: bool,
+}
+
+/// 国产模型在桌面版里的一项：`name` 是发给中转的代号，`label` 是菜单里显示的真名。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DesktopModel {
+    pub name: String,
+    pub label: String,
+    /// 桌面版派子任务、起标题时只说要哪一档，标了那一档的型号来做。
+    pub tier: Option<String>,
+}
+
+impl DesktopLine {
+    /// Claude 套餐。
+    pub fn claude(api_key: &str, models: &[String]) -> Self {
+        Self { api_key: api_key.trim().into(), models: models.iter().map(|model| json!(model)).collect(), claude: true }
+    }
+
+    /// 国产模型。
+    pub fn domestic(api_key: &str, models: &[DesktopModel]) -> Self {
+        let models = models
+            .iter()
+            .map(|model| {
+                let mut entry = json!({ "name": model.name, "labelOverride": model.label });
+                if let Some(tier) = &model.tier {
+                    entry["anthropicFamilyTier"] = json!(tier);
+                }
+                entry
+            })
+            .collect();
+        Self { api_key: api_key.trim().into(), models, claude: false }
+    }
+}
+
+fn profile(line: &DesktopLine) -> Map<String, Value> {
     let mut profile = Map::new();
     profile.insert("inferenceProvider".into(), json!("gateway"));
     profile.insert("inferenceCredentialKind".into(), json!("static"));
     profile.insert("inferenceGatewayBaseUrl".into(), json!(BASE_URL));
-    profile.insert("inferenceGatewayApiKey".into(), json!(api_key));
+    profile.insert("inferenceGatewayApiKey".into(), json!(line.api_key));
     profile.insert("inferenceGatewayAuthScheme".into(), json!("bearer"));
     // 直接进第三方模式，不停在 Anthropic 登录页，以前选过官方登录也一样。
     profile.insert("disableDeploymentModeChooser".into(), json!(true));
     // 不写的话，对话里读网页会被桌面版自己全部拦下。
     profile.insert("coworkEgressAllowedHosts".into(), json!(["*"]));
-    if !models.is_empty() {
-        // 只列当前渠道能用的，第一个是默认型号。
-        profile.insert("inferenceModels".into(), json!(models));
+    if !line.models.is_empty() {
+        profile.insert("inferenceModels".into(), json!(line.models));
+    }
+    if !line.claude {
+        // 自动模式要靠 Claude 审查每一步操作，按需加载工具也要上游配合；换成别的模型时按官方文档关掉。
+        profile.insert("autoModeEnabled".into(), json!(false));
+        profile.insert("toolSearchEnabled".into(), json!(false));
     }
     profile
 }
@@ -101,31 +145,31 @@ impl ClaudeDesktop {
     }
 
     /// 接入：写好配置并设为正在用的。返回内容有没有变（变了的话，开着的桌面版要重启才生效）。
-    pub fn connect(&self, api_key: &str, models: &[String]) -> anyhow::Result<bool> {
+    pub fn connect(&self, line: &DesktopLine) -> anyhow::Result<bool> {
         let mut state = self.load_state();
         state.used = true;
-        self.write(state, api_key, models)
+        self.write(state, line)
     }
 
     /// 现在接入的话要不要改文件。
-    pub fn up_to_date(&self, api_key: &str, models: &[String]) -> bool {
-        self.connected() && self.load_state().written == fingerprint(&profile(api_key.trim(), models))
+    pub fn up_to_date(&self, line: &DesktopLine) -> bool {
+        self.connected() && self.load_state().written == fingerprint(&profile(line))
     }
 
-    /// 刷新账号状态时调用：密钥或可用型号变了就更新；这个账号不能用 Claude 了（`None`）就恢复原来的配置。
+    /// 刷新账号状态时调用：密钥或可用型号变了就更新；这条线路不能用了（`None`）就恢复原来的配置。
     /// 没接入过，或者用户后来在桌面版里自己换成了别的配置时什么也不做。
-    pub fn refresh(&self, line: Option<(&str, &[String])>) -> anyhow::Result<()> {
+    pub fn refresh(&self, line: Option<&DesktopLine>) -> anyhow::Result<()> {
         let state = self.load_state();
         if !state.used {
             return Ok(());
         }
-        let Some((key, models)) = line else {
+        let Some(line) = line else {
             return self.put_back(state);
         };
         if !state.saved.is_empty() && !self.connected() {
             return Ok(());
         }
-        self.write(state, key, models).map(drop)
+        self.write(state, line).map(drop)
     }
 
     /// 页面上点「恢复原设置」：以后也不再自动写。
@@ -140,10 +184,9 @@ impl ClaudeDesktop {
         self.put_back(self.load_state())
     }
 
-    fn write(&self, mut state: State, api_key: &str, models: &[String]) -> anyhow::Result<bool> {
-        let api_key = api_key.trim();
-        anyhow::ensure!(!api_key.is_empty(), "缺少可用的中转密钥");
-        let profile = profile(api_key, models);
+    fn write(&self, mut state: State, line: &DesktopLine) -> anyhow::Result<bool> {
+        anyhow::ensure!(!line.api_key.is_empty(), "缺少可用的中转密钥");
+        let profile = profile(line);
         let hash = fingerprint(&profile);
         if state.written == hash && !self.libraries.is_empty() && self.libraries.iter().all(|library| is_applied(library)) {
             self.save_state(&state)?;
@@ -333,19 +376,19 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
-    fn models(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| name.to_string()).collect()
+    fn claude(key: &str, names: &[&str]) -> DesktopLine {
+        DesktopLine::claude(key, &names.iter().map(|name| name.to_string()).collect::<Vec<_>>())
     }
 
     #[test]
     fn a_fresh_install_gets_our_profile_and_restoring_leaves_nothing_behind() {
         let (_temp, desktop) = desktop(None);
         let library = desktop.libraries[0].clone();
-        let models = models(&["claude-opus-5-5", "claude-sonnet-5-5"]);
-        desktop.refresh(Some(("sk-one", &models))).unwrap();
+        let one = claude(" sk-one ", &["claude-opus-5-5", "claude-sonnet-5-5"]);
+        desktop.refresh(Some(&one)).unwrap();
         assert!(!library.exists(), "没在页面上接入过的人不动");
 
-        assert!(desktop.connect(" sk-one ", &models).unwrap());
+        assert!(desktop.connect(&one).unwrap());
         assert_eq!(
             read(&profile_path(&library)),
             json!({
@@ -372,7 +415,7 @@ mod tests {
 
         desktop.disconnect().unwrap();
         assert_eq!(std::fs::read_dir(&library).unwrap().count(), 0, "恢复后不留密钥和空配置");
-        desktop.refresh(Some(("sk-one", &models))).unwrap();
+        desktop.refresh(Some(&one)).unwrap();
         assert!(!desktop.connected(), "点了恢复就不再自动写");
     }
 
@@ -385,10 +428,10 @@ mod tests {
         let own_file = library.join(format!("{own}.json"));
         std::fs::write(&own_file, "{\"inferenceProvider\":\"gateway\"}").unwrap();
 
-        let models = models(&["claude-opus-5-5"]);
-        desktop.connect("sk-one", &models).unwrap();
+        let (one, two) = (claude("sk-one", &["claude-opus-5-5"]), claude("sk-two", &["claude-opus-5-5"]));
+        desktop.connect(&one).unwrap();
         // 换密钥、重复接入：原来用的那份不能被我们自己的编号盖掉。
-        desktop.connect("sk-two", &models).unwrap();
+        desktop.connect(&two).unwrap();
         let meta = read(&library.join(META_FILE));
         assert_eq!(meta["appliedId"], PROFILE_ID);
         assert_eq!(meta["entries"].as_array().unwrap().len(), 2);
@@ -398,7 +441,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&own_file).unwrap(), "{\"inferenceProvider\":\"gateway\"}");
         assert!(!profile_path(&library).exists());
 
-        desktop.refresh(Some(("sk-two", &models))).unwrap();
+        desktop.refresh(Some(&two)).unwrap();
         assert!(desktop.connected(), "重新登录后自动接回来");
         desktop.refresh(None).unwrap();
         assert_eq!(read(&library.join(META_FILE)), original, "账号不能用 Claude 了就恢复原来的");
@@ -408,19 +451,19 @@ mod tests {
     fn a_key_the_app_encrypted_is_not_rewritten_until_something_changes() {
         let (_temp, desktop) = desktop(None);
         let path = profile_path(&desktop.libraries[0]);
-        let opus = models(&["claude-opus-5-5"]);
-        desktop.connect("sk-one", &opus).unwrap();
+        let opus = claude("sk-one", &["claude-opus-5-5"]);
+        desktop.connect(&opus).unwrap();
         let mut encrypted = read(&path);
         encrypted["inferenceGatewayApiKey"] = json!("__sealed");
         std::fs::write(&path, encrypted.to_string()).unwrap();
 
-        desktop.refresh(Some(("sk-one", &opus))).unwrap();
-        assert!(desktop.up_to_date("sk-one", &opus) && !desktop.connect("sk-one", &opus).unwrap());
+        desktop.refresh(Some(&opus)).unwrap();
+        assert!(desktop.up_to_date(&opus) && !desktop.connect(&opus).unwrap());
         assert_eq!(read(&path), encrypted, "内容没变就不碰桌面版加密过的密钥");
 
-        let more = models(&["claude-opus-5-5", "claude-fable-5"]);
-        assert!(!desktop.up_to_date("sk-one", &more));
-        desktop.refresh(Some(("sk-one", &more))).unwrap();
+        let more = claude("sk-one", &["claude-opus-5-5", "claude-fable-5"]);
+        assert!(!desktop.up_to_date(&more));
+        desktop.refresh(Some(&more)).unwrap();
         assert_eq!(read(&path)["inferenceGatewayApiKey"], "sk-one");
         assert_eq!(read(&path)["inferenceModels"], json!(["claude-opus-5-5", "claude-fable-5"]));
     }
@@ -429,15 +472,15 @@ mod tests {
     fn a_profile_the_user_picked_later_and_broken_files_are_left_alone() {
         let (_temp, desktop) = desktop(None);
         let library = desktop.libraries[0].clone();
-        let models = models(&["claude-opus-5-5"]);
-        desktop.connect("sk-one", &models).unwrap();
+        let (one, two) = (claude("sk-one", &["claude-opus-5-5"]), claude("sk-two", &["claude-opus-5-5"]));
+        desktop.connect(&one).unwrap();
         let other = "11111111-1111-4111-8111-111111111111";
         let picked = json!({
             "appliedId": other,
             "entries": [{ "id": PROFILE_ID, "name": "imgenai" }, { "id": other, "name": "mine" }],
         });
         std::fs::write(library.join(META_FILE), picked.to_string()).unwrap();
-        desktop.refresh(Some(("sk-two", &models))).unwrap();
+        desktop.refresh(Some(&two)).unwrap();
         assert_eq!(read(&library.join(META_FILE)), picked, "自动刷新不抢回来");
         desktop.disconnect().unwrap();
         assert_eq!(
@@ -450,10 +493,42 @@ mod tests {
             let meta = desktop.libraries[0].join(META_FILE);
             std::fs::create_dir_all(&desktop.libraries[0]).unwrap();
             std::fs::write(&meta, broken).unwrap();
-            assert!(desktop.connect("sk-one", &models).is_err());
+            assert!(desktop.connect(&one).is_err());
             assert_eq!(std::fs::read_to_string(&meta).unwrap(), broken);
             assert!(!profile_path(&desktop.libraries[0]).exists());
         }
+    }
+
+    #[test]
+    fn domestic_models_show_their_real_names_and_switching_back_leaves_no_trace() {
+        let (_temp, desktop) = desktop(None);
+        let path = profile_path(&desktop.libraries[0]);
+        let plan = claude("sk-claude", &["claude-opus-5-5"]);
+        desktop.connect(&plan).unwrap();
+        let before = read(&path);
+        assert!(before.get("autoModeEnabled").is_none() && before.get("toolSearchEnabled").is_none(), "Claude 套餐照旧");
+
+        let model = |name: &str, label: &str, tier: Option<&str>| DesktopModel {
+            name: name.into(),
+            label: label.into(),
+            tier: tier.map(str::to_string),
+        };
+        let domestic = DesktopLine::domestic("sk-cn", &[model("code-1", "Model One", Some("opus")), model("code-2", "Model Two", None)]);
+        assert!(!desktop.up_to_date(&domestic));
+        desktop.connect(&domestic).unwrap();
+        let written = read(&path);
+        assert_eq!(written["inferenceGatewayApiKey"], "sk-cn");
+        assert_eq!(
+            written["inferenceModels"],
+            json!([
+                { "name": "code-1", "labelOverride": "Model One", "anthropicFamilyTier": "opus" },
+                { "name": "code-2", "labelOverride": "Model Two" },
+            ])
+        );
+        assert_eq!((&written["autoModeEnabled"], &written["toolSearchEnabled"]), (&json!(false), &json!(false)));
+
+        desktop.connect(&plan).unwrap();
+        assert_eq!(read(&path), before);
     }
 
     #[cfg(target_os = "macos")]

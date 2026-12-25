@@ -23,11 +23,17 @@ export type CnWalletStatus = {
   /** 选中的型号。 */
   model?: string;
   models?: { id: string; name: string }[];
+  /** Claude 桌面版也能用。 */
+  desktop?: boolean;
 };
 
 export const yuanText = (value: number | undefined) => `¥${(Number(value) || 0).toFixed(2)}`;
 
-export function ImgenaiModelSource({ planName, planReady, planOffer, source, cn, busy, modelHint, onChoose, onOpenAccount, onOpenPlan }: {
+export function ImgenaiModelSource({ label, compact = false, planName, planReady, planOffer, source, cn, busy, modelHint, onChoose, onOpenAccount, onOpenPlan }: {
+  /** 不写就是「使用的模型」。 */
+  label?: string;
+  /** 只要切换这一行：余额写在说明里，不列默认模型。 */
+  compact?: boolean;
   /** 套餐那一边的名字：Claude 或 Gemini。 */
   planName: string;
   planReady: boolean;
@@ -36,7 +42,7 @@ export function ImgenaiModelSource({ planName, planReady, planOffer, source, cn,
   source: ModelSource;
   cn: CnWalletStatus | undefined;
   busy: boolean;
-  /** 「默认模型」下面的说明。 */
+  /** 「默认模型」下面的说明；只有一行时接在余额后面。 */
   modelHint: string;
   /** 换来源或换型号；返回是否成功。 */
   onChoose: (source: ModelSource, model?: string) => Promise<boolean>;
@@ -49,6 +55,7 @@ export function ImgenaiModelSource({ planName, planReady, planOffer, source, cn,
   const [pending, setPending] = useState<ModelSource | null>(null);
   if (cn?.enabled !== true) return null;
 
+  const title = label ?? L("使用的模型", "Models");
   const cnName = L("国产模型", "Domestic models");
   const needPlan = cn.frozen || !cn.eligible;
   const pick = (next: ModelSource) => {
@@ -72,14 +79,18 @@ export function ImgenaiModelSource({ planName, planReady, planOffer, source, cn,
           ? L("国产模型按量付费，需要先开通任意一档套餐。", "Pay-as-you-go models need an active plan.")
           : L("国产模型按量付费，用多少扣多少，先充值才能用。", "Domestic models are pay-as-you-go. Top up first.")
       : source === "cn"
-        ? L("按量付费，用多少扣多少，不占套餐的每日额度。", "Pay as you go. It does not use your daily plan quota.")
+        ? compact
+          ? cn.frozen
+            ? L("套餐到期，余额先冻结，续费后恢复。", "Frozen until you renew your plan.")
+            : L(`按量付费，余额 ${yuanText(cn.balanceRmb)}。${modelHint}`, `Pay as you go, balance ${yuanText(cn.balanceRmb)}. ${modelHint}`)
+          : L("按量付费，用多少扣多少，不占套餐的每日额度。", "Pay as you go. It does not use your daily plan quota.")
         : L(`用套餐里的 ${planName} 额度，也可以换成按量付费的国产模型。`, `Uses your ${planName} quota. You can switch to pay-as-you-go models.`);
 
   return (
     <>
       <div className="imgenai-agy-row">
         <div className="imgenai-agy-row-main">
-          <div className="imgenai-agy-row-label">{L("使用的模型", "Models")}</div>
+          <div className="imgenai-agy-row-label">{title}</div>
           <div className="imgenai-agy-row-detail">{detail}</div>
         </div>
         {ask ? (
@@ -96,7 +107,7 @@ export function ImgenaiModelSource({ planName, planReady, planOffer, source, cn,
             </button>
           </div>
         ) : (
-          <div aria-label={L("使用的模型", "Models")} className="imgenai-claude-channels" role="group">
+          <div aria-label={title} className="imgenai-claude-channels" role="group">
             {(["plan", "cn"] as const).map((key) => (
               <button aria-busy={key === pending} aria-pressed={key === (pending ?? source)} disabled={busy} key={key} onClick={() => pick(key)} type="button">
                 {key === pending ? <Loader2 className="spin" size={13} /> : null}
@@ -107,7 +118,7 @@ export function ImgenaiModelSource({ planName, planReady, planOffer, source, cn,
         )}
       </div>
 
-      {source === "cn" ? (
+      {source === "cn" && !compact ? (
         <>
           <div className="imgenai-agy-row">
             <div className="imgenai-agy-row-main">

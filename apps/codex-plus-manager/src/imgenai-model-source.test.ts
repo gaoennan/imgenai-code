@@ -34,11 +34,18 @@ test("选了国产模型时不显示 Claude 的额度和渠道", () => {
   assert.match(page, /\{available \? \(\s*<>\s*<div className="imgenai-agy-row">\s*<div className="imgenai-agy-row-main">\s*<div className="imgenai-agy-row-label">\{L\("一直使用 imgenai 线路"/);
 });
 
-test("桌面版只认 Claude 模型：看有没有 Claude 套餐，不跟着国产模型走", () => {
+test("桌面版自己选用哪一边，不跟着上面的选择走；网站没给桌面版型号时不显示", () => {
   const page = read("ImgenaiClaude.tsx");
-  assert.match(page, /const desktopConnected = planActive && status\?\.desktopConnected === true;/);
-  assert.match(page, /\{planActive \? \(\s*<button[\s\S]{0,200}"openClaudeDesktop"/);
-  assert.match(page, /桌面版用的是你的 Claude 套餐额度，不走国产模型，也不扣国产模型余额/);
+  assert.match(page, /const desktopReady = desktopCn \? loggedIn && status\?\.cn\?\.ready === true : planActive;/);
+  assert.match(page, /\{desktopReady \? \(\s*<button[\s\S]{0,200}"openClaudeDesktop"/);
+  assert.match(page, /\{loggedIn && status\?\.cn\?\.desktop \? \(\s*<ImgenaiModelSource[\s\S]*?compact[\s\S]*?chooseDesktopSource\(source\)/);
+  assert.match(page, /callAccount<ClaudeStatus>\("claudeDesktopSource", \{ source, restart \}\)/);
+});
+
+test("换桌面版的模型时它正开着：先问一句，确认的是要换成的那一边", () => {
+  const page = read("ImgenaiClaude.tsx");
+  assert.match(page, /if \(askToRestart\(result\?\.code, source\)\) return false;/);
+  assert.match(page, /askRestart\.source\s*\? chooseDesktopSource\(askRestart\.source, true\)/);
 });
 
 test("装好 Claude Code 后页面和侧栏自己更新，安装期间不能重复点", () => {

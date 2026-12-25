@@ -77,6 +77,8 @@ export type ClaudeStatus = {
   settingsPath?: string;
   /** Claude 桌面版现在用的是不是 imgenai 线路。 */
   desktopConnected?: boolean;
+  /** 桌面版自己选的那一边，和上面的 source 互不影响。 */
+  desktopSource?: ModelSource;
   cliPath?: string | null;
   installCommand?: string;
   code?: string;
@@ -190,7 +192,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<"launch" | "install" | "line" | "channel" | "source" | "desktop" | null>(null);
   const [askChannel, setAskChannel] = useState<ClaudeChannel | null>(null);
-  const [askRestart, setAskRestart] = useState(false);
+  const [askRestart, setAskRestart] = useState<{ source: ModelSource | null } | null>(null);
   const [status, setStatus] = useState<ClaudeStatus | null>(null);
   const [errorText, setErrorText] = useState("");
   const [needNode, setNeedNode] = useState(false);
@@ -243,15 +245,19 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
     };
   }, [missingCli, installing]);
 
+  // 桌面版正开着：换成一句确认，由用户决定要不要现在重启它。`source` 是要换成的那一边，没有就是直接打开。
+  const askToRestart = (code: string | undefined, source: ModelSource | null = null) => {
+    setAskRestart(code === "DESKTOP_RUNNING" ? { source } : null);
+    return code === "DESKTOP_RUNNING";
+  };
+
   const run = async (kind: "launch" | "install" | "line" | "desktop", method: string, params: Record<string, unknown>, done?: string) => {
     if (busy) return;
     setBusy(kind);
     try {
       const result = await callAccount<ActionResult>(method, params);
       setNeedNode(result?.code === "NODE_NOT_INSTALLED");
-      // 桌面版正开着：换成一句确认，由用户决定要不要现在重启它。
-      setAskRestart(result?.code === "DESKTOP_RUNNING");
-      if (result?.code === "DESKTOP_RUNNING") return;
+      if (askToRestart(result?.code)) return;
       if (result?.ok) {
         if (kind === "install") setInstalling(true);
         if (typeof result.desktopConnected === "boolean") {
@@ -311,6 +317,28 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
     }
   };
 
+  const chooseDesktopSource = async (source: ModelSource, restart = false) => {
+    if (busy) return false;
+    setBusy("desktop");
+    try {
+      const result = await callAccount<ClaudeStatus>("claudeDesktopSource", { source, restart });
+      if (askToRestart(result?.code, source)) return false;
+      if (!result?.ok) {
+        void notify(TITLE, result?.message || L("切换失败", "Failed to switch"), "failed");
+        return false;
+      }
+      setStatus(result);
+      const name = source === "plan" ? "Claude" : L("国产模型", "domestic models");
+      void notify(TITLE, L(`桌面版已换成 ${name}`, `Desktop app switched to ${name}`), "ok");
+      return true;
+    } catch (error) {
+      void notify(TITLE, String((error as Error)?.message || error), "failed");
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const openPlanPage = () => {
     requestPlan((plan.bundled && plan.planKey) || "claude");
     onOpenAccount();
@@ -356,14 +384,22 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
   const plan = status?.plan ?? {};
   const usingCn = status?.source === "cn";
   const planActive = loggedIn && status?.planActive === true;
-  // 桌面版只认 Claude 自己的模型：不管上面选了哪一边，都用 Claude 套餐。
-  const desktopConnected = planActive && status?.desktopConnected === true;
+  // 桌面版自己选一边，不跟着上面的选择走。
+  const desktopCn = status?.desktopSource === "cn";
+  const desktopReady = desktopCn ? loggedIn && status?.cn?.ready === true : planActive;
+  const desktopConnected = desktopReady && status?.desktopConnected === true;
   const channels = plan.channels ?? [];
   const expireText = plan.expireAt ? new Date(plan.expireAt).toLocaleDateString("zh-CN") : "";
   const planName = (plan.bundled && plan.planLabel) || L("Claude 专享档", "Claude plan");
   const reservedText = plan.bundled && Number(plan.reservedDays) > 0
     ? L(`；Claude 专享档剩余 ${plan.reservedDays} 天，到期后接着用`, `; ${plan.reservedDays} days of the Claude plan saved for later`)
     : "";
+  const planOffer = plan.canBuy
+    ? L(
+        `Claude 专享档 ¥${plan.price} / ${plan.days} 天，每天 $${plan.capUsd} 独立额度。`,
+        `Claude plan: ¥${plan.price} / ${plan.days} days, $${plan.capUsd} per day.`,
+      )
+    : L("当前账号暂未开通 Claude。", "Claude is not enabled for this account.");
   const usd = (value?: number | null) => `$${Number(value ?? 0).toFixed(2)}`;
 
   const badge = !status
@@ -480,12 +516,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
             onOpenAccount={onOpenAccount}
             onOpenPlan={openPlanPage}
             planName="Claude"
-            planOffer={plan.canBuy
-              ? L(
-                  `Claude 专享档 ¥${plan.price} / ${plan.days} 天，每天 $${plan.capUsd} 独立额度。`,
-                  `Claude plan: ¥${plan.price} / ${plan.days} days, $${plan.capUsd} per day.`,
-                )
-              : L("当前账号暂未开通 Claude。", "Claude is not enabled for this account.")}
+            planOffer={planOffer}
             planReady={planActive}
             source={usingCn ? "cn" : "plan"}
           />
@@ -651,14 +682,17 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
             </div>
             <div className="imgenai-agy-row-detail">
               {askRestart
-                ? L(
-                    "桌面版正开着，要关掉重开才能接入，没发出去的内容会丢。",
-                    "The desktop app is open. It has to restart to connect, and unsent text will be lost.",
-                  )
-                : !planActive
-                  ? usingCn
-                    ? L("桌面版用的是 Claude 套餐，要用的话先开通。", "The desktop app uses your Claude plan. Enable one first.")
-                    : L("官方离线安装包，国内直连下载，约 2.5 GB，下载后双击安装。", "Official offline installer, about 2.5 GB. Double-click it to install.")
+                ? askRestart.source
+                  ? L(
+                      "桌面版正开着，要关掉重开才能换，没发出去的内容会丢。",
+                      "The desktop app is open. It has to restart to switch, and unsent text will be lost.",
+                    )
+                  : L(
+                      "桌面版正开着，要关掉重开才能接入，没发出去的内容会丢。",
+                      "The desktop app is open. It has to restart to connect, and unsent text will be lost.",
+                    )
+                : !desktopReady
+                  ? L("官方离线安装包，国内直连下载，约 2.5 GB，下载后双击安装。", "Official offline installer, about 2.5 GB. Double-click it to install.")
                   : desktopConnected
                     ? L(
                         "直接打开桌面版就走 imgenai，不用登录 Anthropic 账号。",
@@ -669,12 +703,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
                         "Install it first, then click Connect and open. No Anthropic sign-in needed.",
                       )}
             </div>
-            {planActive && usingCn && !askRestart ? (
-              <div className="imgenai-agy-row-detail">
-                {L("桌面版用的是你的 Claude 套餐额度，不走国产模型，也不扣国产模型余额。", "The desktop app uses your Claude plan, not the domestic balance.")}
-              </div>
-            ) : null}
-            {planActive && !askRestart ? (
+            {desktopReady && !askRestart ? (
               <div className="imgenai-agy-row-detail">
                 {desktopConnected
                   ? L(
@@ -694,13 +723,15 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
               <button
                 className="imgenai-agy-btn is-primary"
                 disabled={busy !== null}
-                onClick={() => void run("desktop", "openClaudeDesktop", { restart: true })}
+                onClick={() => void (askRestart.source
+                  ? chooseDesktopSource(askRestart.source, true)
+                  : run("desktop", "openClaudeDesktop", { restart: true }))}
                 type="button"
               >
                 {busy === "desktop" ? <Loader2 className="spin" size={14} /> : null}
-                <span>{L("重启并接入", "Restart and connect")}</span>
+                <span>{askRestart.source ? L("重启并切换", "Restart and switch") : L("重启并接入", "Restart and connect")}</span>
               </button>
-              <button className="imgenai-agy-btn" disabled={busy !== null} onClick={() => setAskRestart(false)} type="button">
+              <button className="imgenai-agy-btn" disabled={busy !== null} onClick={() => setAskRestart(null)} type="button">
                 {L("取消", "Cancel")}
               </button>
             </div>
@@ -718,7 +749,7 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
               ) : (
                 desktopLinks
               )}
-              {planActive ? (
+              {desktopReady ? (
                 <button
                   className="imgenai-agy-btn"
                   disabled={busy !== null}
@@ -732,6 +763,23 @@ export function ImgenaiClaudePage({ notify, onOpenAccount }: { notify: Notify; o
             </div>
           )}
         </div>
+
+        {loggedIn && status?.cn?.desktop ? (
+          <ImgenaiModelSource
+            busy={busy !== null}
+            cn={status.cn}
+            compact
+            label={L("桌面版使用的模型", "Desktop app models")}
+            modelHint={L("型号在桌面版的模型菜单里换。", "Pick a model in the desktop app's model menu.")}
+            onChoose={(source) => chooseDesktopSource(source)}
+            onOpenAccount={onOpenAccount}
+            onOpenPlan={openPlanPage}
+            planName="Claude"
+            planOffer={planOffer}
+            planReady={planActive}
+            source={desktopCn ? "cn" : "plan"}
+          />
+        ) : null}
       </div>
 
       {available ? (

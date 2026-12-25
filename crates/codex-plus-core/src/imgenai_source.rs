@@ -1,4 +1,4 @@
-//! imgenai 分发版：Claude Code、Antigravity 页面上「使用的模型」的选择——自己那档套餐，或按量付费的国产模型。
+//! imgenai 分发版：Claude Code、Claude 桌面版、Antigravity 页面上「使用的模型」的选择——自己那档套餐，或按量付费的国产模型。
 //!
 //! 只有用户在页面上选过才会改成国产模型：套餐到期、余额变化都不自动切，免得不知不觉花余额里的钱。
 
@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+use crate::imgenai_claude_desktop::DesktopModel;
 
 const STATE_FILE: &str = "model-source.json";
 /// 没选过型号时用的默认型号，以及 Claude Code 后台小任务用的型号；网站不卖了就换成列表里的第一个 / 正在用的那个。
@@ -89,6 +91,8 @@ pub struct CnWallet {
     pub balance: f64,
     /// 型号 ID 和显示名称。
     pub models: Vec<(String, String)>,
+    /// Claude 桌面版的型号列表，代号由网站给；网站没给就是桌面版还不能用国产模型。
+    pub desktop: Vec<DesktopModel>,
 }
 
 impl CnWallet {
@@ -98,17 +102,18 @@ impl CnWallet {
         let balance = number("cn_balance_rmb");
         let (enabled, eligible) = (flag("cn_enabled"), flag("cn_eligible"));
         let frozen = flag("cn_frozen") || (!eligible && balance > 0.0);
-        let models: Vec<(String, String)> = sub
-            .get("cn_models")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|model| {
-                let id = model.get("id")?.as_str()?.trim();
-                let name = model.get("name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty());
-                (!id.is_empty()).then(|| (id.to_string(), name.unwrap_or(id).to_string()))
-            })
-            .collect();
+        let text = |model: &Value, field: &str| {
+            model.get(field).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_string)
+        };
+        let (mut models, mut desktop) = (Vec::new(), Vec::new());
+        for model in sub.get("cn_models").and_then(Value::as_array).into_iter().flatten() {
+            let Some(id) = text(model, "id") else { continue };
+            let label = text(model, "name").unwrap_or_else(|| id.clone());
+            if let Some(name) = text(model, "desktop_id") {
+                desktop.push(DesktopModel { name, label: label.clone(), tier: text(model, "desktop_tier") });
+            }
+            models.push((id, label));
+        }
         Self {
             enabled,
             ready: enabled && eligible && !frozen && !models.is_empty() && (balance > 0.0 || number("cn_used_rmb") > 0.0),
@@ -116,6 +121,7 @@ impl CnWallet {
             eligible,
             balance,
             models,
+            desktop,
         }
     }
 
@@ -152,6 +158,7 @@ impl CnWallet {
             "frozen": self.frozen,
             "eligible": self.eligible,
             "balanceRmb": self.balance,
+            "desktop": !self.desktop.is_empty(),
             "model": self.main_model(chosen),
             "models": self.models.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
         })
@@ -204,6 +211,25 @@ mod tests {
         let only = CnWallet::from_subscription(&sub(json!({ "cn_models": [{ "id": "glm-5.4" }] })));
         assert_eq!((only.main_model(None), only.small_model("glm-5.4")), ("glm-5.4".into(), "glm-5.4".into()));
         assert_eq!(only.models[0].1, "glm-5.4", "没有名称就显示型号");
+    }
+
+    #[test]
+    fn desktop_models_need_a_code_from_the_site() {
+        let wallet = CnWallet::from_subscription(&sub(json!({ "cn_models": [
+            { "id": "one", "name": "One", "desktop_id": "code-1", "desktop_tier": "opus" },
+            { "id": "two", "name": "Two" },
+            { "id": "three", "desktop_id": "code-3" },
+        ] })));
+        assert_eq!(wallet.models.len(), 3);
+        assert_eq!(
+            wallet.desktop,
+            [
+                DesktopModel { name: "code-1".into(), label: "One".into(), tier: Some("opus".into()) },
+                DesktopModel { name: "code-3".into(), label: "three".into(), tier: None },
+            ]
+        );
+        assert_eq!(wallet.page(None)["desktop"], true);
+        assert_eq!(CnWallet::from_subscription(&sub(json!({}))).page(None)["desktop"], false);
     }
 
     #[test]

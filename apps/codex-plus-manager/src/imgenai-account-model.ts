@@ -69,8 +69,11 @@ export function plansFor(sub: ImgenaiSubscription | null | undefined): ImgenaiPl
   return (fromSite.length ? fromSite : IMGENAI_PLANS).filter((plan) => !plan.stackable || sub?.claude_can_buy === true);
 }
 
-/** 网站返回的在售加油包规格。 */
-export type ImgenaiServerPack = { key?: string; usd?: number; price?: number };
+/** 每日额度分三份，各算各的，加油包也各买各的。 */
+export type ImgenaiPackTarget = "gpt" | "gemini" | "claude";
+
+/** 网站返回的在售加油包规格。同一种规格充进不同的额度，到账金额不一样：`usd` 是 GPT 的。 */
+export type ImgenaiServerPack = { key?: string; usd?: number; gemini_usd?: number; claude_usd?: number; price?: number };
 
 export type ImgenaiPack = {
   /** 规格代号，由网站决定。空串表示网站没给规格列表，下单时不带规格。 */
@@ -81,14 +84,27 @@ export type ImgenaiPack = {
   better: boolean;
 };
 
-/** 能买的加油包规格，以网站返回的为准；网站没给列表时用原来的单一规格。 */
-export function packsFor(sub: ImgenaiSubscription | null | undefined): ImgenaiPack[] {
+/**
+ * 充进某一份额度时能买的加油包规格，以网站返回的为准；网站没给列表时用原来的单一规格。
+ * 网站没写 Claude 到账金额，就是没开卖，返回空列表。
+ */
+export function packsFor(sub: ImgenaiSubscription | null | undefined, target: ImgenaiPackTarget = "gpt"): ImgenaiPack[] {
+  const amountOf = (pack: ImgenaiServerPack) =>
+    target === "claude" ? usdOf(pack.claude_usd) : target === "gemini" ? usdOf(pack.gemini_usd ?? pack.usd) : usdOf(pack.usd);
   const valid = (Array.isArray(sub?.packs) ? sub.packs : [])
-    .filter((pack) => /^[a-z0-9_]{1,32}$/.test(pack?.key ?? "") && usdOf(pack.usd) > 0 && usdOf(pack.price) > 0)
-    .map((pack) => ({ key: pack.key!, usd: usdOf(pack.usd), price: usdOf(pack.price) }));
-  const single = { key: "", usd: usdOf(sub?.pack_usd), price: usdOf(sub?.pack_price) };
+    .filter((pack) => /^[a-z0-9_]{1,32}$/.test(pack?.key ?? "") && amountOf(pack) > 0 && usdOf(pack.price) > 0)
+    .map((pack) => ({ key: pack.key!, usd: amountOf(pack), price: usdOf(pack.price) }));
+  const single = { key: "", usd: target === "claude" ? 0 : usdOf(sub?.pack_usd), price: usdOf(sub?.pack_price) };
   const list = valid.length ? valid : single.usd > 0 && single.price > 0 ? [single] : [];
   return list.map((pack) => ({ ...pack, better: pack.usd / pack.price > list[0].usd / list[0].price }));
+}
+
+/** Claude 的渠道怎么扣加油包，按网站给的渠道和倍率写；网站没给就不写。 */
+export function claudePackNote(sub: ImgenaiSubscription | null | undefined): string {
+  const channels = (Array.isArray(sub?.claude_channels) ? sub.claude_channels : []).filter((item) => item?.label && usdOf(item.ratio) > 0);
+  if (channels.length < 2) return "";
+  const extra = channels.filter((item) => usdOf(item.ratio) !== 1).map((item) => `${item.label}按 ${item.ratio}× 扣额度`);
+  return `${channels.map((item) => item.label).join("、")}都能用${extra.length ? `，${extra.join("，")}` : ""}。`;
 }
 
 export type ImgenaiCnPrice = { input: number; output: number; cache: number };
@@ -275,6 +291,12 @@ export type ImgenaiSubscription = {
   claude_daily_cap_usd?: number;
   claude_daily_remaining_usd?: number;
   claude_daily_used_usd?: number;
+  claude_pack_remaining_usd?: number;
+  claude_pack_frozen?: boolean;
+  /** 网站可以单独暂停卖 Claude 加油包，买过的照常用。 */
+  claude_pack_on_sale?: boolean;
+  claude_can_buy_pack?: boolean;
+  claude_channels?: { key?: string; label?: string; ratio?: number }[];
   /** 国产模型：按人民币余额计费，和上面几份每日额度无关。没有这些字段表示没开放。 */
   cn_enabled?: boolean;
   /** 有没有能用它的订阅，由网站判断。 */
@@ -389,6 +411,36 @@ export function hasClaudePool(sub: ImgenaiSubscription | null | undefined): bool
   return sub?.claude_active === true;
 }
 
+export type ImgenaiPool = {
+  id: ImgenaiPackTarget;
+  remaining: number;
+  cap: number;
+  used: number;
+  pack: number;
+  packFrozen: boolean;
+  /** 今日额度用完了，正在扣加油包。 */
+  usingPack: boolean;
+};
+
+/** 当前能用的几份额度，按 GPT、Gemini、Claude 的顺序。 */
+export function quotaPools(sub: ImgenaiSubscription | null | undefined): ImgenaiPool[] {
+  if (!sub) return [];
+  const pool = (id: ImgenaiPackTarget, remaining: unknown, cap: unknown, used: unknown, pack: unknown, frozen: unknown): ImgenaiPool => {
+    const left = { remaining: nonNegNumber(remaining), cap: nonNegNumber(cap), pack: nonNegNumber(pack), packFrozen: frozen === true };
+    return { id, ...left, used: resolveDailyUsed(used, remaining, cap), usingPack: left.cap > 0 && left.remaining <= 0 && left.pack > 0 && !left.packFrozen };
+  };
+  return [
+    ...(hasGptPool(sub) ? [pool("gpt", sub.daily_remaining_usd, sub.daily_cap_usd, sub.daily_used_usd, sub.pack_remaining_usd, sub.pack_frozen)] : []),
+    ...(hasGemPool(sub) ? [pool("gemini", sub.gemini_daily_remaining_usd, sub.gemini_daily_cap_usd, sub.gemini_daily_used_usd, sub.gemini_pack_remaining_usd, sub.gemini_pack_frozen)] : []),
+    ...(hasClaudePool(sub) ? [pool("claude", sub.claude_daily_remaining_usd, sub.claude_daily_cap_usd, sub.claude_daily_used_usd, sub.claude_pack_remaining_usd, sub.claude_pack_frozen)] : []),
+  ];
+}
+
+/** 没有 Claude 额度了、但还有没用完的加油包：先冻结着，要告诉用户还在。 */
+export function frozenClaudePack(sub: ImgenaiSubscription | null | undefined): number {
+  return !hasClaudePool(sub) && sub?.claude_pack_frozen ? nonNegNumber(sub.claude_pack_remaining_usd) : 0;
+}
+
 /** 只开通了 Gemini 或 Claude、没有 GPT 额度：上手指引讲的是 Codex，不用再催这类账号开通订阅。 */
 export function onlyOtherPools(sub: ImgenaiSubscription | null | undefined): boolean {
   return !hasGptPool(sub) && (hasGemPool(sub) || hasClaudePool(sub));
@@ -427,7 +479,7 @@ export function isPlanDowngrade(sub: ImgenaiSubscription | null | undefined, key
 export function describeSwitchEffect(sub: ImgenaiSubscription | null | undefined, target: ImgenaiPlan): string {
   const current = [...plansFor(sub), ...IMGENAI_PLANS].find((plan) => plan.key === sub?.tier);
   return current && current.cap > 0 && target.cap > 0
-    ? "到期日不变，GPT 额度和加油包不变，另一份额度按今日剩余比例折算"
+    ? "到期日不变，GPT 额度和加油包不变，另一份额度按今日剩余比例折算，它没用完的加油包冻结保留、切回后恢复"
     : "到期日不变，当日额度按剩余比例折算，原有加油包自动冻结保留";
 }
 
@@ -561,51 +613,29 @@ export function formatImgenaiTodaySpend(
   sub: ImgenaiSubscription | null | undefined,
   english = false,
 ): ImgenaiTodaySpend | null {
-  if (!sub) return null;
-  const left = (remaining: unknown, cap: unknown, sep: string) => `${formatUsd(remaining)}${sep}${formatCompactUsd(cap)}`;
-  const pools = [
-    hasGptPool(sub) && {
-      name: "GPT",
-      label: "",
-      used: resolveDailyUsed(sub.daily_used_usd, sub.daily_remaining_usd, sub.daily_cap_usd),
-      remaining: sub.daily_remaining_usd,
-      cap: sub.daily_cap_usd,
-      pack: nonNegNumber(sub.pack_remaining_usd),
-    },
-    hasGemPool(sub) && {
-      name: "Gem",
-      label: "Gemini",
-      used: resolveDailyUsed(sub.gemini_daily_used_usd, sub.gemini_daily_remaining_usd, sub.gemini_daily_cap_usd),
-      remaining: sub.gemini_daily_remaining_usd,
-      cap: sub.gemini_daily_cap_usd,
-      pack: nonNegNumber(sub.gemini_pack_remaining_usd),
-    },
-    hasClaudePool(sub) && {
-      name: "Claude",
-      label: "Claude",
-      used: resolveDailyUsed(sub.claude_daily_used_usd, sub.claude_daily_remaining_usd, sub.claude_daily_cap_usd),
-      remaining: sub.claude_daily_remaining_usd,
-      cap: sub.claude_daily_cap_usd,
-      pack: 0,
-    },
-  ].filter((pool) => pool !== false);
+  const names = { gpt: "GPT", gemini: "Gem", claude: "Claude" };
+  const labels = { gpt: "", gemini: "Gemini", claude: "Claude" };
+  const left = (pool: ImgenaiPool, sep: string) => pool.usingPack
+    ? `${english ? "Boost pack" : "加油包余"} ${formatUsd(pool.pack)}`
+    : `${english ? "left" : "剩余"} ${formatUsd(pool.remaining)}${sep}${formatCompactUsd(pool.cap)}`;
+  const pools = quotaPools(sub);
   const head = english ? "imgenai live billing" : "imgenai 服务端实时统计";
   if (!pools.length) return null;
   if (pools.length > 1) {
-    const rest = pools.map((pool) => `${pool.name} ${english ? "left" : "剩余"} ${left(pool.remaining, pool.cap, "/")}`).join(" · ");
+    const rest = pools.map((pool) => `${names[pool.id]} ${left(pool, "/")}`).join(" · ");
     return {
       value: formatUsd(pools.reduce((sum, pool) => sum + pool.used, 0)),
-      hint: pools.map((pool) => `${pool.name} ${formatUsd(pool.used)}`).join(" · "),
+      hint: pools.map((pool) => `${names[pool.id]} ${formatUsd(pool.used)}`).join(" · "),
       title: `${head} · ${rest}`,
     };
   }
 
   const [pool] = pools;
-  const rem = left(pool.remaining, pool.cap, " / ");
-  const prefix = pool.label ? `${pool.label} ` : "";
-  const hint = english ? `${prefix}${prefix ? "left" : "Left"} ${rem}` : `${prefix}剩余 ${rem}`;
-  const packNote = pool.pack > 0
+  const prefix = labels[pool.id] ? `${labels[pool.id]} ` : "";
+  const rem = left(pool, " / ");
+  const hint = prefix ? `${prefix}${rem}` : rem.charAt(0).toUpperCase() + rem.slice(1);
+  const packNote = pool.pack > 0 && !pool.usingPack
     ? (english ? ` · Boost pack ${formatUsd(pool.pack)}` : ` · 加油包余 ${formatUsd(pool.pack)}`)
     : "";
-  return { value: formatUsd(pool.used), hint, title: `${head} · ${prefix || english ? "" : "今日"}${hint}${packNote}` };
+  return { value: formatUsd(pool.used), hint, title: `${head} · ${prefix || english || pool.usingPack ? "" : "今日"}${hint}${packNote}` };
 }

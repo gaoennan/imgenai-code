@@ -657,7 +657,7 @@ impl Account {
         }))
     }
 
-    /// kind = subscription（plan 为网站套餐列表里的代号）、pack（加油包，packTarget 为 gpt / gemini，packKey 为网站加油包列表里的规格代号，不带就是默认规格）
+    /// kind = subscription（plan 为网站套餐列表里的代号）、pack（加油包，packTarget 为 gpt / gemini / claude，packKey 为网站加油包列表里的规格代号，不带就是默认规格）
     /// 或 cn_topup（国产模型余额，amount 为充值金额）。套餐和加油包的金额由网站后端计算；充值金额也由网站核对是不是在售的几档。
     async fn create_order(&self, params: &Value) -> ApiResult<Value> {
         let body = order_request_body(params)?;
@@ -1764,10 +1764,11 @@ fn order_request_body(params: &Value) -> ApiResult<Value> {
         return Ok(json!({ "type": "cn_topup", "amount": amount, "payMethod": "wxpay", "channel": "native" }));
     }
     if params.get("kind").and_then(Value::as_str) == Some("pack") {
-        let target = if params.get("packTarget").and_then(Value::as_str) == Some("gemini") {
-            "gemini"
-        } else {
-            "gpt"
+        // 没带就是 GPT；带了不认识的不下单，不能悄悄充到别的额度里。
+        let target = match params.get("packTarget").filter(|value| !value.is_null()).map(Value::as_str) {
+            None => "gpt",
+            Some(Some(target @ ("gpt" | "gemini" | "claude"))) => target,
+            _ => return Err(ApiError::code("请重新选择加油包", "INVALID_INPUT")),
         };
         let mut body = json!({ "type": "relay_pack", "packTarget": target });
         // 规格代号来自网站的加油包列表；没带就是网站的默认规格，格式不对不下单，不能悄悄换成别的规格。
@@ -2004,7 +2005,7 @@ mod tests {
     }
 
     #[test]
-    fn order_request_body_supports_every_plan_and_dual_packs() {
+    fn order_request_body_supports_every_plan_and_pack_target() {
         let body = |params: Value| order_request_body(&params).ok();
         for plan in ["paid", "gemini_std", "pro", "gemini", "max", "max_claude", "claude", "next_plan_2"] {
             assert_eq!(body(json!({ "kind": "subscription", "plan": plan })), Some(json!({ "type": "subscription", "plan": plan })));
@@ -2022,7 +2023,11 @@ mod tests {
         }
         assert_eq!(body(json!({ "kind": "pack" })), Some(json!({ "type": "relay_pack", "packTarget": "gpt" })));
         assert_eq!(body(json!({ "kind": "pack", "packTarget": "gemini" })), Some(json!({ "type": "relay_pack", "packTarget": "gemini" })));
-        for target in ["gpt", "gemini"] {
+        assert_eq!(body(json!({ "kind": "pack", "packTarget": null })), Some(json!({ "type": "relay_pack", "packTarget": "gpt" })));
+        for target in [json!(""), json!("Claude"), json!("grok"), json!(1)] {
+            assert_eq!(body(json!({ "kind": "pack", "packTarget": target })), None);
+        }
+        for target in ["gpt", "gemini", "claude"] {
             assert_eq!(
                 body(json!({ "kind": "pack", "packTarget": target, "packKey": "plus" })),
                 Some(json!({ "type": "relay_pack", "packTarget": target, "packKey": "plus" }))

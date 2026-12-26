@@ -30,6 +30,9 @@ import {
   requestPlan,
   takeRequestedPlan,
   type ImgenaiSubscription,
+  claudePackNote,
+  frozenClaudePack,
+  quotaPools,
 } from "./imgenai-account-model.ts";
 
 const read = (relative: string) => fs.readFileSync(path.join(import.meta.dirname, relative), "utf8");
@@ -160,6 +163,51 @@ test("加油包规格从网站读取，网站没给列表时用原来的单一�
   // 内容不对的规格不显示，不能让用户点到下不了单的。
   assert.deepEqual(packsFor({ pack_price: 9.9, pack_usd: 60, packs: [{ key: "../x", usd: 1, price: 1 }, { key: "free", usd: 10, price: 0 }, { key: "x" }] }), single);
   assert.deepEqual(packsFor(null), []);
+});
+
+test("同一种规格充进不同的额度，到账金额按网站给的写；网站没写 Claude 金额就是没开卖", () => {
+  const packs = [
+    { key: "std", usd: 60, gemini_usd: 120, claude_usd: 120, price: 9.9 },
+    { key: "plus", usd: 130, gemini_usd: 260, claude_usd: 260, price: 19.9 },
+  ];
+  const amounts = (sub: ImgenaiSubscription, target: "gpt" | "gemini" | "claude") => packsFor(sub, target).map((pack) => pack.usd);
+  assert.deepEqual(amounts({ packs }, "gpt"), [60, 130]);
+  assert.deepEqual(amounts({ packs }, "gemini"), [120, 260]);
+  assert.deepEqual(amounts({ packs }, "claude"), [120, 260]);
+  // 以后网站改价，客户端跟着变，“更划算”也按这份额度自己的单价算。
+  const flat = [{ ...packs[0], claude_usd: 130 }, packs[1]];
+  assert.deepEqual(packsFor({ packs: flat }, "claude").map((pack) => pack.better), [false, false]);
+  const old = { pack_price: 9.9, pack_usd: 60, packs: [{ key: "std", usd: 60, price: 9.9 }] };
+  assert.deepEqual(amounts(old, "gemini"), [60]);
+  assert.deepEqual(amounts(old, "claude"), []);
+});
+
+test("Claude 加油包的扣法按网站给的渠道写", () => {
+  const claude_channels = [{ key: "stable", label: "稳定渠道", ratio: 1 }, { key: "pure", label: "纯血渠道", ratio: 7 }];
+  assert.equal(claudePackNote({ claude_channels }), "稳定渠道、纯血渠道都能用，纯血渠道按 7× 扣额度。");
+  assert.equal(claudePackNote({ claude_channels: claude_channels.slice(0, 1) }), "");
+  assert.equal(claudePackNote({}), "");
+});
+
+test("今日额度用完后写加油包余额，冻结的不算在用；Claude 停用后剩的包单独提示", () => {
+  const claude: ImgenaiSubscription = {
+    claude_active: true, claude_daily_cap_usd: 70, claude_daily_used_usd: 70, claude_daily_remaining_usd: 0,
+    claude_pack_remaining_usd: 96.4, claude_pack_frozen: false,
+  };
+  assert.deepEqual(quotaPools(claude).map((pool) => [pool.id, pool.usingPack, pool.pack]), [["claude", true, 96.4]]);
+  assert.equal(quotaPools({ ...claude, claude_daily_remaining_usd: 1 })[0].usingPack, false);
+  assert.deepEqual(formatImgenaiTodaySpend(claude), {
+    value: "$70.00",
+    hint: "Claude 加油包余 $96.40",
+    title: "imgenai 服务端实时统计 · Claude 加油包余 $96.40",
+  });
+  const both = formatImgenaiTodaySpend({ ...claude, active: true, daily_cap_usd: 100, daily_used_usd: 5, daily_remaining_usd: 95 });
+  assert.match(both?.title ?? "", /GPT 剩余 \$95\.00\/\$100 · Claude 加油包余 \$96\.40/);
+  assert.equal(quotaPools({ active: true, daily_cap_usd: 80, daily_remaining_usd: 0, pack_remaining_usd: 20, pack_frozen: true })[0].usingPack, false);
+
+  assert.equal(frozenClaudePack(claude), 0);
+  assert.equal(frozenClaudePack({ active: true, claude_active: false, claude_pack_remaining_usd: 64, claude_pack_frozen: true }), 64);
+  assert.equal(frozenClaudePack({ claude_active: false, claude_pack_remaining_usd: 0, claude_pack_frozen: false }), 0);
 });
 
 test("Claude 旗舰档：和旗舰档免费互切，GPT 不受影响；自带 Claude 时不再单独卖专享档", () => {

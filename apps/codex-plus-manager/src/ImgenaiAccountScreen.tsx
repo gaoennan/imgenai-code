@@ -43,6 +43,7 @@ import {
   cnModelsFor,
   cnStateOf,
   cnTopupAmounts,
+  claudePackNote,
   defaultSelectedPlan,
   describePlanAction,
   describePlanCardSubtitle,
@@ -53,6 +54,7 @@ import {
   formatRmb,
   formatRmbPrice,
   formatUsd,
+  frozenClaudePack,
   hasClaudePool,
   hasGemPool,
   hasGptPool,
@@ -65,10 +67,13 @@ import {
   planSwitchOf,
   planUpgradeOf,
   quotaPercent,
+  quotaPools,
   shouldAutoSyncKey,
   sidebarAccountTitle,
   type ImgenaiApiKeyItem,
+  type ImgenaiPackTarget,
   type ImgenaiPlanKey,
+  type ImgenaiPool,
   type ImgenaiSavedAccount,
   type ImgenaiSubscription,
   type ImgenaiUser,
@@ -82,6 +87,8 @@ import type { Route } from "./routes";
 import "./ImgenaiAccount.css";
 
 const L = (zh: string, en: string) => (getLanguage() === "en" ? en : zh);
+
+const PACK_NAMES: Record<ImgenaiPackTarget, string> = { gpt: "GPT", gemini: "Gemini", claude: "Claude" };
 
 export const imgenaiAccountTitle = () => L("imgenai 账户", "imgenai Account");
 export const imgenaiAccountSubtitle = () =>
@@ -162,13 +169,11 @@ export function ImgenaiSidebarAccount({
   const showClaude = hasClaudePool(sub);
   const subActive = Boolean(sub?.active) || showClaude;
   const tierLabel = (sub?.active ? sub.tier_label : showClaude ? L("Claude 专享档", "Claude") : "") || L("已订阅", "Active");
-  const gptPct = quotaPercent(sub?.daily_remaining_usd, sub?.daily_cap_usd);
-  const gemPct = quotaPercent(sub?.gemini_daily_remaining_usd, sub?.gemini_daily_cap_usd);
-  const claudePct = quotaPercent(sub?.claude_daily_remaining_usd, sub?.claude_daily_cap_usd);
-  const poolCount = [showGpt, showGem, showClaude].filter(Boolean).length;
-  // 三个额度同时有时一行放不下总额，只写剩余。
-  const capOf = (cap: unknown) => (poolCount < 3 ? `/${formatCompactUsd(cap)}` : "");
-  const onlyPct = showGpt ? gptPct : showGem ? gemPct : claudePct;
+  const pools = quotaPools(sub);
+  // 今日额度用完、在扣加油包时写加油包余额。三个额度同时有时一行放不下总额，只写剩余。
+  const poolText = (pool: ImgenaiPool) => pool.usingPack
+    ? `${L("包", "Pack ")}${formatCompactUsd(pool.pack)}`
+    : `${formatCompactUsd(pool.remaining)}${pools.length < 3 ? `/${formatCompactUsd(pool.cap)}` : ""}`;
 
   return (
     <button
@@ -209,36 +214,20 @@ export function ImgenaiSidebarAccount({
               {subActive ? tierLabel : L("未订阅", "Free")}
             </span>
           </div>
-          {poolCount ? (
+          {pools.length ? (
             <div className="imgenai-side-account-quota">
               <div className="imgenai-side-account-nums imgenai-acct-tabular">
-                {showGpt ? (
-                  <span>GPT {formatCompactUsd(sub?.daily_remaining_usd)}{capOf(sub?.daily_cap_usd)}</span>
-                ) : null}
-                {showGem ? (
-                  <span>Gem {formatCompactUsd(sub?.gemini_daily_remaining_usd)}{capOf(sub?.gemini_daily_cap_usd)}</span>
-                ) : null}
-                {showClaude ? (
-                  <span>Claude {formatCompactUsd(sub?.claude_daily_remaining_usd)}{capOf(sub?.claude_daily_cap_usd)}</span>
-                ) : null}
-                {poolCount === 1 ? <span>{Math.round(onlyPct)}%</span> : null}
+                {pools.map((pool) => (
+                  <span key={pool.id}>{pool.id === "gpt" ? "GPT" : pool.id === "gemini" ? "Gem" : "Claude"} {poolText(pool)}</span>
+                ))}
+                {pools.length === 1 && !pools[0].usingPack ? <span>{Math.round(quotaPercent(pools[0].remaining, pools[0].cap))}%</span> : null}
               </div>
               <div className="imgenai-side-account-bars" aria-hidden="true">
-                {showGpt ? (
-                  <div className="imgenai-side-account-track">
-                    <i style={{ width: `${gptPct}%` }} />
+                {pools.map((pool) => (
+                  <div className={`imgenai-side-account-track ${pool.id === "gpt" ? "" : pool.id === "gemini" ? "is-gem" : "is-claude"}`.trim()} key={pool.id}>
+                    <i style={{ width: `${quotaPercent(pool.remaining, pool.cap)}%` }} />
                   </div>
-                ) : null}
-                {showGem ? (
-                  <div className="imgenai-side-account-track is-gem">
-                    <i style={{ width: `${gemPct}%` }} />
-                  </div>
-                ) : null}
-                {showClaude ? (
-                  <div className="imgenai-side-account-track is-claude">
-                    <i style={{ width: `${claudePct}%` }} />
-                  </div>
-                ) : null}
+                ))}
               </div>
             </div>
           ) : (
@@ -296,7 +285,6 @@ export function ImgenaiAccountScreen({
 
   const [selectedPlan, setSelectedPlan] = useState<ImgenaiPlanKey>("paid");
   const plans = plansFor(sub);
-  const packs = packsFor(sub);
   const planPickedRef = useRef(false);
 
   const [phoneInput, setPhoneInput] = useState("");
@@ -325,7 +313,7 @@ export function ImgenaiAccountScreen({
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [paymentModal, setPaymentModal] = useState<PaymentModalState | null>(null);
-  const [packPicker, setPackPicker] = useState<{ target: "gpt" | "gemini"; key: string } | null>(null);
+  const [packPicker, setPackPicker] = useState<{ target: ImgenaiPackTarget; key: string } | null>(null);
   /** 国产模型的弹窗：选充值金额，或看价格表。 */
   const [cnDialog, setCnDialog] = useState<{ kind: "topup"; amount: number } | { kind: "prices" } | null>(null);
 
@@ -918,7 +906,7 @@ export function ImgenaiAccountScreen({
     });
   };
 
-  const startPayment = async (params: { kind: "subscription"; plan: ImgenaiPlanKey } | { kind: "pack"; packTarget: "gpt" | "gemini"; packKey?: string }) => {
+  const startPayment = async (params: { kind: "subscription"; plan: ImgenaiPlanKey } | { kind: "pack"; packTarget: ImgenaiPackTarget; packKey?: string }) => {
     const actionKey = params.kind === "pack" ? `pack-${params.packTarget}` : "buy-plan";
     setBusyAction(actionKey);
     const result = await callImgenaiAccount<CreateOrderResult>("createOrder", params);
@@ -932,13 +920,14 @@ export function ImgenaiAccountScreen({
       ? (plans.find((plan) => plan.key === params.plan) ?? plans[0])
       : plans[0];
     const upgrade = params.kind === "subscription" ? planUpgradeOf(sub, chosen.key) : null;
+    const packs = params.kind === "pack" ? packsFor(sub, params.packTarget) : [];
     const pack = params.kind === "pack" ? (packs.find((item) => item.key === (params.packKey ?? "")) ?? packs[0]) : undefined;
     const packUsd = pack ? `$${pack.usd} ` : "";
     const amount = params.kind === "pack"
       ? (pack?.price ?? null)
       : upgrade ? upgrade.price : chosen.price;
     const title = params.kind === "pack"
-      ? (params.packTarget === "gemini" ? L(`购买 ${packUsd}Gemini 加油包`, `${packUsd}Gemini Boost Pack`) : L(`购买 ${packUsd}GPT 加油包`, `${packUsd}GPT Boost Pack`))
+      ? L(`购买 ${packUsd}${PACK_NAMES[params.packTarget]} 加油包`, `${packUsd}${PACK_NAMES[params.packTarget]} Boost Pack`)
       : describePlanAction(sub, chosen).payLabel;
 
     setPackPicker(null);
@@ -958,11 +947,12 @@ export function ImgenaiAccountScreen({
     showPayment(result, "cn_topup", L("国产模型充值", "Top up"), amount);
   };
 
-  const buyPack = (target: "gpt" | "gemini", key: string) =>
+  const buyPack = (target: ImgenaiPackTarget, key: string) =>
     startPayment({ kind: "pack", packTarget: target, ...(key ? { packKey: key } : {}) });
 
   /** 只有一种规格时直接下单，有多种时先让用户选。 */
-  const openPackPicker = (target: "gpt" | "gemini") => {
+  const openPackPicker = (target: ImgenaiPackTarget) => {
+    const packs = packsFor(sub, target);
     if (packs.length > 1) setPackPicker({ target, key: packs[0].key });
     else void buyPack(target, packs[0]?.key ?? "");
   };
@@ -1548,25 +1538,42 @@ export function ImgenaiAccountScreen({
   const showGpt = hasGptPool(sub);
   const showGem = hasGemPool(sub);
   const showClaude = hasClaudePool(sub);
+  const pools = quotaPools(sub);
+  const claudeFrozen = frozenClaudePack(sub);
   const gptCap = Number(sub?.daily_cap_usd) || 0;
   const gptRem = Number(sub?.daily_remaining_usd);
   const gptUsed = Number(sub?.daily_used_usd);
-  const gptPack = Number(sub?.pack_remaining_usd) || 0;
   const gptCards = Number(sub?.reset_cards) || 0;
   const gptPct = quotaPercent(gptRem, gptCap);
 
   const gemCap = Number(sub?.gemini_daily_cap_usd) || 0;
   const gemRem = Number(sub?.gemini_daily_remaining_usd);
   const gemUsed = Number(sub?.gemini_daily_used_usd);
-  const gemPack = Number(sub?.gemini_pack_remaining_usd) || 0;
   const gemCards = Number(sub?.gemini_reset_cards) || 0;
   const gemPct = quotaPercent(gemRem, gemCap);
+
+  const poolOf = (id: ImgenaiPackTarget) => pools.find((pool) => pool.id === id);
+  /** 每份额度右下角那句：在用加油包、有加油包、加油包冻结了；都没有就返回空串。 */
+  const packNoteOf = (id: ImgenaiPackTarget) => {
+    const pool = poolOf(id);
+    if (!pool?.pack) return "";
+    const name = PACK_NAMES[id];
+    const left = formatUsd(pool.pack);
+    if (pool.packFrozen) return L(`${name} 加油包余 ${left}（已冻结，切回或续费 ${name} 档后恢复）`, `${name} pack ${left} (frozen)`);
+    return pool.usingPack
+      ? L(`今日额度已用完，正在用 ${name} 加油包，余 ${left}`, `Using ${name} pack, ${left} left`)
+      : L(`${name} 加油包余 ${left}（0 点不清零）`, `${name} pack ${left}`);
+  };
 
   const canPack = Boolean(sub?.can_buy_pack);
   const hasGptPackBtn = active && sub?.gpt_included !== false && gptCap > 0 && (canPack || Boolean(sub?.pack_eligible));
   const hasGemPackBtn = active && Boolean(sub?.gemini_eligible) && (canPack || Boolean(sub?.pack_eligible));
-  const packPriceText = packs.map((pack) => L(`¥${pack.price} 得 $${pack.usd}`, `¥${pack.price} / $${pack.usd}`)).join(L("，", ", "));
-  const pickedPack = packPicker ? (packs.find((pack) => pack.key === packPicker.key) ?? packs[0]) : undefined;
+  const hasClaudePackBtn = showClaude && packsFor(sub, "claude").length > 0;
+  const canClaudePack = Boolean(sub?.claude_can_buy_pack);
+  const packPriceText = packsFor(sub).map((pack) => L(`¥${pack.price} 得 $${pack.usd}`, `¥${pack.price} / $${pack.usd}`)).join(L("，", ", "));
+  const pickerPacks = packPicker ? packsFor(sub, packPicker.target) : [];
+  const pickedPack = packPicker ? (pickerPacks.find((pack) => pack.key === packPicker.key) ?? pickerPacks[0]) : undefined;
+  const canPickPack = packPicker?.target === "claude" ? canClaudePack : canPack;
   const packWeeklyText = sub?.pack_week_limit && sub.pack_week_limit < 100
     ? L(`近 7 天已买 ${Number(sub.pack_week_bought) || 0}/${sub.pack_week_limit} 次`, `${Number(sub.pack_week_bought) || 0}/${sub.pack_week_limit} bought in 7d`)
     : "";
@@ -1694,11 +1701,11 @@ export function ImgenaiAccountScreen({
       ) : null}
 
       {/* 今日额度（GPT / Gemini / Claude 各算各的） */}
-      {showGpt || showGem || showClaude ? (
+      {pools.length || claudeFrozen > 0 ? (
         <section className="imgenai-acct-section">
           <div className="imgenai-acct-section-head">
-            <span>{L("今日额度", "Today's Quota")}</span>
-            <span>{L("北京时间每日 00:00 自动恢复", "Resets daily at 00:00 UTC+8")}</span>
+            <span>{pools.length ? L("今日额度", "Today's Quota") : L("加油包", "Boost Pack")}</span>
+            {pools.length ? <span>{L("北京时间每日 00:00 自动恢复", "Resets daily at 00:00 UTC+8")}</span> : null}
           </div>
           <div className="imgenai-acct-card">
             {showGpt ? (
@@ -1721,7 +1728,7 @@ export function ImgenaiAccountScreen({
                         type="button"
                       >
                         {busyAction === "pack-gpt" ? <Loader2 size={12} className="animate-spin" /> : null}
-                        {showGem ? L("买 GPT 加油包", "Buy GPT Pack") : L("买加油包", "Buy Boost Pack")}
+                        {showGem || showClaude ? L("买 GPT 加油包", "Buy GPT Pack") : L("买加油包", "Buy Boost Pack")}
                       </button>
                     ) : null}
                     {gptCards > 0 ? (
@@ -1743,9 +1750,8 @@ export function ImgenaiAccountScreen({
                 <div className="imgenai-acct-quota-meta imgenai-acct-tabular">
                   <span>{Number.isFinite(gptUsed) ? L(`今日已用 ${formatUsd(gptUsed)}`, `Used today ${formatUsd(gptUsed)}`) : ""}</span>
                   <span>
-                    {gptPack > 0
-                      ? L(`GPT 加油包余 ${formatUsd(gptPack)}${sub?.pack_frozen ? "（已冻结，切回或续费 GPT 档后恢复）" : "（0 点不清零）"}`, `Boost pack ${formatUsd(gptPack)}${sub?.pack_frozen ? " (frozen)" : ""}`)
-                      : (packPriceText && hasGptPackBtn ? L(`加油包 ${packPriceText}${packWeeklyText ? ` · ${packWeeklyText}` : ""}`, `Pack ${packPriceText}`) : L("当日额度用完后自动消耗加油包", "Boost pack activates after daily quota"))}
+                    {packNoteOf("gpt")
+                      || (packPriceText && hasGptPackBtn ? L(`加油包 ${packPriceText}${packWeeklyText ? ` · ${packWeeklyText}` : ""}`, `Pack ${packPriceText}`) : L("当日额度用完后自动消耗加油包", "Boost pack activates after daily quota"))}
                   </span>
                 </div>
                 {gptCards > 0 && (sub?.reset_card_used_today || sub?.reset_card_next_expire_at) ? (
@@ -1800,9 +1806,7 @@ export function ImgenaiAccountScreen({
                 <div className="imgenai-acct-quota-meta imgenai-acct-tabular">
                   <span>{Number.isFinite(gemUsed) ? L(`今日已用 ${formatUsd(gemUsed)}`, `Used today ${formatUsd(gemUsed)}`) : ""}</span>
                   <span>
-                    {gemPack > 0
-                      ? L(`Gemini 加油包余 ${formatUsd(gemPack)}${sub?.gemini_pack_frozen ? "（已冻结，切回或续费 Gemini 档后恢复）" : "（0 点不清零）"}`, `Gemini pack ${formatUsd(gemPack)}${sub?.gemini_pack_frozen ? " (frozen)" : ""}`)
-                      : L("独立额度池，不消耗 GPT 额度", "Independent Gemini pool")}
+                    {packNoteOf("gemini") || L("独立额度池，不消耗 GPT 额度", "Independent Gemini pool")}
                   </span>
                 </div>
                 {gemCards > 0 && (sub?.gemini_reset_card_used_today || sub?.gemini_reset_card_next_expire_at) ? (
@@ -1823,13 +1827,41 @@ export function ImgenaiAccountScreen({
                     <span className="imgenai-acct-quota-amount imgenai-acct-tabular">{formatUsd(sub?.claude_daily_remaining_usd)}</span>
                     <span className="imgenai-acct-quota-cap imgenai-acct-tabular">/ {formatUsd(sub?.claude_daily_cap_usd)}</span>
                   </div>
+                  <div className="imgenai-acct-row-actions">
+                    {hasClaudePackBtn ? (
+                      <button
+                        className="imgenai-acct-btn is-sm"
+                        disabled={!canClaudePack || busyAction !== null}
+                        onClick={() => openPackPicker("claude")}
+                        type="button"
+                      >
+                        {busyAction === "pack-claude" ? <Loader2 size={12} className="animate-spin" /> : null}
+                        {sub?.claude_pack_on_sale === false ? L("加油包暂停销售", "Packs paused")
+                          : showGpt || showGem ? L("买 Claude 加油包", "Buy Claude Pack") : L("买加油包", "Buy Boost Pack")}
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
                 <div className="imgenai-acct-bar is-claude" aria-hidden="true">
                   <i style={{ width: `${quotaPercent(sub?.claude_daily_remaining_usd, sub?.claude_daily_cap_usd)}%` }} />
                 </div>
                 <div className="imgenai-acct-quota-meta imgenai-acct-tabular">
                   <span>{L(`今日已用 ${formatUsd(sub?.claude_daily_used_usd)}`, `Used today ${formatUsd(sub?.claude_daily_used_usd)}`)}</span>
-                  <span>{L("独立额度池，不消耗 GPT、Gemini 额度", "Independent Claude pool")}</span>
+                  <span>{packNoteOf("claude") || L("独立额度池，不消耗 GPT、Gemini 额度", "Independent Claude pool")}</span>
+                </div>
+              </div>
+            ) : null}
+
+            {claudeFrozen > 0 ? (
+              <div className="imgenai-acct-block">
+                <div className="imgenai-acct-quota-top">
+                  <div className="imgenai-acct-quota-stat">
+                    <span className="imgenai-acct-pill is-muted">{L("Claude 加油包已冻结", "Claude pack frozen")}</span>
+                    <span className="imgenai-acct-quota-amount imgenai-acct-tabular is-dim">{formatUsd(claudeFrozen)}</span>
+                  </div>
+                </div>
+                <div className="imgenai-acct-quota-meta" style={{ marginTop: 9 }}>
+                  <span>{L("额度保留着，重新开通 Claude 后自动恢复", "Restored once you have a Claude plan again")}</span>
                 </div>
               </div>
             ) : null}
@@ -2295,22 +2327,22 @@ export function ImgenaiAccountScreen({
           }}
           role="dialog"
           aria-modal="true"
-          aria-label={packPicker.target === "gemini" ? L("购买 Gemini 加油包", "Gemini Boost Pack") : L("购买 GPT 加油包", "GPT Boost Pack")}
+          aria-label={L(`购买 ${PACK_NAMES[packPicker.target]} 加油包`, `${PACK_NAMES[packPicker.target]} Boost Pack`)}
         >
           <div className="imgenai-acct-modal">
             <div className="imgenai-acct-modal-head">
-              <h3>{packPicker.target === "gemini" ? L("购买 Gemini 加油包", "Gemini Boost Pack") : L("购买 GPT 加油包", "GPT Boost Pack")}</h3>
+              <h3>{L(`购买 ${PACK_NAMES[packPicker.target]} 加油包`, `${PACK_NAMES[packPicker.target]} Boost Pack`)}</h3>
               <button aria-label={L("关闭", "Close")} className="imgenai-acct-modal-close" onClick={() => setPackPicker(null)} type="button">
                 <X size={15} />
               </button>
             </div>
             <div className="imgenai-acct-modal-body">
               <div className="imgenai-acct-packs">
-                {packs.map((pack) => (
+                {pickerPacks.map((pack) => (
                   <button
                     key={pack.key}
                     aria-pressed={pack.key === pickedPack.key}
-                    className={`imgenai-acct-plan ${packPicker.target === "gemini" ? "is-gem" : ""} ${pack.key === pickedPack.key ? "is-selected" : ""}`.trim()}
+                    className={`imgenai-acct-plan ${packPicker.target === "gemini" ? "is-gem" : packPicker.target === "claude" ? "is-claude" : ""} ${pack.key === pickedPack.key ? "is-selected" : ""}`.trim()}
                     onClick={() => setPackPicker({ target: packPicker.target, key: pack.key })}
                     type="button"
                   >
@@ -2324,6 +2356,7 @@ export function ImgenaiAccountScreen({
               </div>
               <div className="imgenai-acct-row-desc">
                 {L("当日额度用完后自动使用，0 点不清零，用完为止。", "Used automatically after the daily quota runs out. Never resets at midnight.")}
+                {packPicker.target === "claude" ? L(claudePackNote(sub), "") : null}
               </div>
             </div>
             <div className="imgenai-acct-modal-foot">
@@ -2332,7 +2365,7 @@ export function ImgenaiAccountScreen({
               </button>
               <button
                 className="imgenai-acct-btn is-brand imgenai-acct-tabular"
-                disabled={!canPack || busyAction !== null}
+                disabled={!canPickPack || busyAction !== null}
                 onClick={() => void buyPack(packPicker.target, pickedPack.key)}
                 type="button"
               >

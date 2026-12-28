@@ -30,6 +30,8 @@ enum ProxyChoice {
     Direct,
     /// 显式代理（供应商设置 / 系统代理 / 代理环境变量）。
     Explicit(String),
+    /// 目标是 imgenai、系统代理开在本机：先走代理，代理连不通时改走直连（见 [`local_proxy_for`]）。
+    LocalWithFallback(String),
     /// 都没有：交给 reqwest 默认的系统代理处理。
     Auto,
 }
@@ -159,10 +161,140 @@ fn direct_when_local_proxy_down_with(
         return choice;
     }
     let addrs = loopback_proxy_addrs(proxy);
-    if addrs.is_empty() || listening(&addrs) {
+    if addrs.is_empty() {
         return choice;
     }
+    if listening(&addrs) {
+        return ProxyChoice::LocalWithFallback(proxy.clone());
+    }
     ProxyChoice::Direct
+}
+
+/// 本机代理软件开着、节点却不通时：端口有人听（上面的探测算正常），但连接建不起来，
+/// 客户看到「tls handshake eof」。代理这样失败一次后，多久之内 imgenai 直接走直连。
+const LOCAL_PROXY_BYPASS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// 经本机代理建连接（含 TLS 握手）最多等多久。节点卡住不回时到点就改直连，不无限等。
+const LOCAL_PROXY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 这次请求新建连接时走的是哪条路，由 [`local_proxy_for`] 记下、[`execute_upstream`] 读取。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalProxyRoute {
+    proxy: String,
+    direct: bool,
+}
+
+type LocalProxyRouteSlot = std::sync::Arc<std::sync::Mutex<Option<LocalProxyRoute>>>;
+
+tokio::task_local! {
+    static LOCAL_PROXY_ROUTE: LocalProxyRouteSlot;
+}
+
+/// 刚连不通的本机代理 → 在什么时候之前先绕开它。
+fn bypassed_local_proxies()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, std::time::Instant>> {
+    static BYPASSED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    BYPASSED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// NO_PROXY 列表里有没有这个主机：`*`、域名（含子域名）、IP。
+fn no_proxy_matches(list: &str, host: &str) -> bool {
+    let host = host.trim_matches(['[', ']', '.']).to_ascii_lowercase();
+    list.split(',').any(|entry| {
+        let entry = entry.trim().trim_matches(['[', ']', '.']).to_ascii_lowercase();
+        entry == "*"
+            || (!entry.is_empty()
+                && (host == entry
+                    || host
+                        .strip_suffix(&entry)
+                        .is_some_and(|rest| rest.ends_with('.'))))
+    })
+}
+
+/// [`ProxyChoice::LocalWithFallback`] 每次新建连接时问一次：返回代理地址就走代理，None 走直连。
+fn local_proxy_for(proxy: &str, no_proxy: &str, url: &reqwest::Url) -> Option<String> {
+    if no_proxy_matches(no_proxy, url.host_str()?) {
+        return None;
+    }
+    if !is_imgenai_url(url.as_str()) {
+        return Some(proxy.to_string());
+    }
+    let direct = bypassed_local_proxies()
+        .get(proxy)
+        .is_some_and(|until| std::time::Instant::now() < *until);
+    let _ = LOCAL_PROXY_ROUTE.try_with(|slot| {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(LocalProxyRoute {
+            proxy: proxy.to_string(),
+            direct,
+        });
+    });
+    (!direct).then(|| proxy.to_string())
+}
+
+/// 连接没建起来后换另一条路：代理不通就改直连一阵子，直连也不通就回到代理。
+fn switch_local_proxy_route(route: &LocalProxyRoute) {
+    if route.direct {
+        bypassed_local_proxies().remove(&route.proxy);
+    } else {
+        bypassed_local_proxies().insert(
+            route.proxy.clone(),
+            std::time::Instant::now() + LOCAL_PROXY_BYPASS_TTL,
+        );
+    }
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "http_client.local_proxy_route_switched",
+        serde_json::json!({
+            // 只记地址，不记代理里可能带的账号密码。
+            "proxy": loopback_proxy_addrs(&route.proxy).iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "action": if route.direct { "imgenai 直连不通，改回本机代理" } else { "本机代理连不通，imgenai 改走直连" },
+        }),
+    );
+}
+
+/// 发一次请求。连接没建起来（请求还没送出去）、走的又是 [`ProxyChoice::LocalWithFallback`] 时换路，
+/// 第二个返回值为 true：调用方重发一次就会走另一条路。
+async fn execute_switching_route(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+) -> (reqwest::Result<reqwest::Response>, bool) {
+    let slot = LocalProxyRouteSlot::default();
+    let result = LOCAL_PROXY_ROUTE
+        .scope(slot.clone(), async { client.execute(request).await })
+        .await;
+    let mut switched = false;
+    if result.as_ref().is_err_and(reqwest::Error::is_connect) {
+        let route = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        if let Some(route) = route {
+            switch_local_proxy_route(&route);
+            switched = true;
+        }
+    }
+    (result, switched)
+}
+
+/// 模型请求发送一次；重试由调用方的循环负责，换路后的下一次自然走另一条路。
+pub(crate) async fn execute_upstream(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+) -> reqwest::Result<reqwest::Response> {
+    execute_switching_route(client, request).await.0
+}
+
+/// 同 `RequestBuilder::send`；本机代理连不通时改走直连重发一次（账户、套餐这类没有重试循环的请求用）。
+pub(crate) async fn send_with_direct_fallback(
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let retry = request.try_clone();
+    let (client, request) = request.build_split();
+    let (result, switched) = execute_switching_route(&client, request?).await;
+    match retry {
+        Some(retry) if switched => execute_upstream(&client, retry.build()?).await,
+        _ => result,
+    }
 }
 
 /// 供应商上游请求的代理。供应商单独设了代理（或直连）时完全按设置走；
@@ -194,10 +326,14 @@ struct ClientOptions {
 /// 显式代理会关闭 reqwest 默认的代理排除规则。沿用它的环境变量优先级，
 /// 即使已有排除项，也要补齐回环地址，避免本机网关请求被转发给外部代理（#3220）。
 fn no_proxy_with_loopback() -> Option<reqwest::NoProxy> {
+    reqwest::NoProxy::from_string(&no_proxy_list_with_loopback())
+}
+
+fn no_proxy_list_with_loopback() -> String {
     let inherited = std::env::var("NO_PROXY")
         .or_else(|_| std::env::var("no_proxy"))
         .unwrap_or_default();
-    reqwest::NoProxy::from_string(&crate::proxy::codex_launch_no_proxy_from(&inherited, None))
+    crate::proxy::codex_launch_no_proxy_from(&inherited, None)
 }
 
 fn build_client_with_proxy_choice(
@@ -205,13 +341,28 @@ fn build_client_with_proxy_choice(
     proxy: &ProxyChoice,
     options: ClientOptions,
 ) -> anyhow::Result<reqwest::Client> {
+    let builder = client_builder_with_proxy_choice(user_agent, proxy, options)?;
+    Ok(apply_configured_ca_certificate(builder)?.build()?)
+}
+
+fn client_builder_with_proxy_choice(
+    user_agent: &str,
+    proxy: &ProxyChoice,
+    options: ClientOptions,
+) -> anyhow::Result<reqwest::ClientBuilder> {
     let ua = if user_agent.trim().is_empty() {
         format!("CodexPlusPlus/{}", env!("CARGO_PKG_VERSION"))
     } else {
         user_agent.trim().to_string()
     };
     let mut builder = reqwest::Client::builder().user_agent(ua);
-    if let Some(timeout) = options.connect_timeout {
+    let connect_timeout = match proxy {
+        ProxyChoice::LocalWithFallback(_) => {
+            options.connect_timeout.or(Some(LOCAL_PROXY_CONNECT_TIMEOUT))
+        }
+        _ => options.connect_timeout,
+    };
+    if let Some(timeout) = connect_timeout {
         builder = builder.connect_timeout(timeout);
     }
     if let Some(timeout) = options.total_timeout {
@@ -230,9 +381,17 @@ fn build_client_with_proxy_choice(
                 reqwest::Proxy::all(proxy.as_str())?.no_proxy(no_proxy_with_loopback()),
             );
         }
+        ProxyChoice::LocalWithFallback(proxy) => {
+            // `Proxy::custom` 不理会地址错误和 no_proxy：地址先校验，排除规则在 local_proxy_for 里判断。
+            reqwest::Proxy::all(proxy.as_str())?;
+            let (proxy, no_proxy) = (proxy.clone(), no_proxy_list_with_loopback());
+            builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+                local_proxy_for(&proxy, &no_proxy, url)
+            }));
+        }
         ProxyChoice::Auto => {}
     }
-    Ok(apply_configured_ca_certificate(builder)?.build()?)
+    Ok(builder)
 }
 
 fn build_proxied_client_with_timeouts(
@@ -651,7 +810,7 @@ mod imgenai_direct_fallback_tests {
             ProxyChoice::Explicit(proxy.clone()),
             "https://api.imgenai.net/v1",
         );
-        assert_eq!(choice, ProxyChoice::Explicit(proxy));
+        assert_eq!(choice, ProxyChoice::LocalWithFallback(proxy));
     }
 
     #[test]
@@ -718,6 +877,279 @@ mod imgenai_direct_fallback_tests {
             relay_proxy_choice(Some("direct"), "https://api.imgenai.net/v1"),
             ProxyChoice::Direct
         );
+    }
+}
+
+/// 本机代理软件开着、节点却不通（客户看到「tls handshake eof」）时改走直连。
+#[cfg(test)]
+mod imgenai_broken_proxy_tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Clone, Copy)]
+    enum Node {
+        /// 先答应建隧道，再把连接断开：Clash 一类软件节点不通时的样子。
+        Dropped,
+        /// 直接回 502。
+        Refused,
+        /// 答应建隧道后一直不出声。
+        Silent,
+        /// 正常转发到这个地址。
+        Working(SocketAddr),
+    }
+
+    async fn read_head(stream: &mut (impl AsyncReadExt + Unpin)) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte).await {
+                Ok(1) => head.push(byte[0]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    async fn fake_proxy(node: Node) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let tunnels = Arc::new(AtomicUsize::new(0));
+        let counter = tunnels.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    if !read_head(&mut stream).await.starts_with("CONNECT ") {
+                        return; // 端口探测只连一下，不算
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if matches!(node, Node::Refused) {
+                        let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
+                    match node {
+                        Node::Dropped => {
+                            // 先收下握手的第一段再断开，对方看到的是 EOF 而不是 RST。
+                            let mut hello = [0_u8; 4096];
+                            let _ = stream.read(&mut hello).await;
+                        }
+                        Node::Silent => tokio::time::sleep(std::time::Duration::from_secs(30)).await,
+                        Node::Working(target) => {
+                            let mut upstream = TcpStream::connect(target).await.unwrap();
+                            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                        }
+                        Node::Refused => unreachable!(),
+                    }
+                });
+            }
+        });
+        (address, tunnels)
+    }
+
+    /// 冒充 api.imgenai.net 的 HTTPS 服务，数收到了几个完整请求；请求体原样返回。
+    async fn fake_imgenai() -> (SocketAddr, Arc<AtomicUsize>) {
+        let certified = rcgen::generate_simple_self_signed(vec!["api.imgenai.net".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, counter) = (acceptor.clone(), counter.clone());
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let head = read_head(&mut stream).await.to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+                    let mut body = vec![0_u8; length];
+                    stream.read_exact(&mut body).await.unwrap();
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (address, requests)
+    }
+
+    /// 按正式代码的规则选代理、建 client；只有两处是测试专用：域名指到本机、认自签证书。
+    fn client(proxy: &str, connect_timeout: Option<std::time::Duration>) -> reqwest::Client {
+        let choice = direct_when_local_proxy_down(
+            ProxyChoice::Explicit(proxy.to_string()),
+            "https://api.imgenai.net/v1",
+        );
+        assert_eq!(choice, ProxyChoice::LocalWithFallback(proxy.to_string()), "代理端口有人听");
+        client_builder_with_proxy_choice(
+            "imgenai-test",
+            &choice,
+            ClientOptions { connect_timeout, ..ClientOptions::default() },
+        )
+        .unwrap()
+        .resolve("api.imgenai.net", "127.0.0.1:0".parse().unwrap())
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap()
+    }
+
+    fn url(server: SocketAddr) -> String {
+        format!("https://api.imgenai.net:{}/v1/responses", server.port())
+    }
+
+    fn bypassed(proxy: &str) -> bool {
+        bypassed_local_proxies().contains_key(proxy)
+    }
+
+    #[tokio::test]
+    async fn model_request_survives_broken_node() {
+        for node in [Node::Dropped, Node::Refused] {
+            let (server, requests) = fake_imgenai().await;
+            let (proxy, tunnels) = fake_proxy(node).await;
+            let client = client(&proxy, None);
+            let response = crate::protocol_proxy::send_upstream_request_with_header_timeout(
+                client.post(url(server)).body("你好"),
+                None,
+            )
+            .await
+            .expect("代理不通时应当改走直连");
+            assert_eq!(response.text().await.unwrap(), "你好");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "请求只能到服务器一次");
+            assert_eq!(tunnels.load(Ordering::SeqCst), 1);
+
+            // 后面的请求不再先撞一次坏节点。
+            client.get(url(server)).send().await.unwrap();
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+            assert_eq!(tunnels.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_node_is_given_up_after_connect_timeout() {
+        let (server, requests) = fake_imgenai().await;
+        let (proxy, _) = fake_proxy(Node::Silent).await;
+        let client = client(&proxy, Some(std::time::Duration::from_millis(300)));
+        let started = std::time::Instant::now();
+        crate::protocol_proxy::send_upstream_request_with_header_timeout(client.get(url(server)), None)
+            .await
+            .expect("节点不出声时应当改走直连");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn account_request_survives_broken_node() {
+        let (server, requests) = fake_imgenai().await;
+        let (proxy, _) = fake_proxy(Node::Dropped).await;
+        let request = client(&proxy, None).post(url(server)).body("order");
+        let response = send_with_direct_fallback(request).await.expect("应当改走直连");
+        assert_eq!(response.status(), 200);
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "下单这类请求不能发两次");
+    }
+
+    #[tokio::test]
+    async fn working_proxy_is_still_used() {
+        let (server, requests) = fake_imgenai().await;
+        let (proxy, tunnels) = fake_proxy(Node::Working(server)).await;
+        let client = client(&proxy, None);
+        for _ in 0..2 {
+            crate::protocol_proxy::send_upstream_request_with_header_timeout(client.get(url(server)), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(tunnels.load(Ordering::SeqCst), 2, "代理正常时照旧走代理");
+        assert!(!bypassed(&proxy));
+    }
+
+    #[tokio::test]
+    async fn returns_to_proxy_when_direct_fails_too() {
+        // 直连的端口没人听；代理能转发到真正的服务。
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (server, requests) = fake_imgenai().await;
+        let (proxy, tunnels) = fake_proxy(Node::Working(server)).await;
+        let client = client(&proxy, None);
+        switch_local_proxy_route(&LocalProxyRoute { proxy: proxy.clone(), direct: false });
+        crate::protocol_proxy::send_upstream_request_with_header_timeout(client.get(url(closed)), None)
+            .await
+            .expect("直连不通时应当回到代理");
+        assert_eq!((tunnels.load(Ordering::SeqCst), requests.load(Ordering::SeqCst)), (1, 1));
+        assert!(!bypassed(&proxy));
+    }
+
+    #[tokio::test]
+    async fn both_routes_down_reports_the_error() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (proxy, _) = fake_proxy(Node::Dropped).await;
+        let error = crate::protocol_proxy::send_upstream_request_with_header_timeout(
+            client(&proxy, None).get(url(closed)),
+            None,
+        )
+        .await
+        .expect_err("两条路都不通应当报错");
+        assert!(error.to_string().contains("上游请求失败"), "{error:#}");
+    }
+
+    #[test]
+    fn bypass_expires_and_only_covers_imgenai() {
+        let proxy = "http://127.0.0.1:1";
+        let route = |url: &str| local_proxy_for(proxy, "localhost,127.0.0.1,::1", &url.parse().unwrap());
+        assert_eq!(route("https://api.imgenai.net/v1").as_deref(), Some(proxy));
+        switch_local_proxy_route(&LocalProxyRoute { proxy: proxy.into(), direct: false });
+        assert_eq!(route("https://api.imgenai.net/v1"), None);
+        assert_eq!(route("https://api.openai.com/v1").as_deref(), Some(proxy), "别家的地址照旧走代理");
+        assert_eq!(route("http://127.0.0.1:57521/gw"), None);
+        bypassed_local_proxies().insert(proxy.into(), std::time::Instant::now());
+        assert_eq!(route("https://api.imgenai.net/v1").as_deref(), Some(proxy), "到时间后重新试代理");
+    }
+
+    #[test]
+    fn no_proxy_list_is_respected() {
+        assert!(no_proxy_matches("localhost, imgenai.net", "api.imgenai.net"));
+        assert!(no_proxy_matches(".imgenai.net", "api.imgenai.net"));
+        assert!(no_proxy_matches("*", "api.imgenai.net"));
+        assert!(no_proxy_matches("::1", "[::1]"));
+        assert!(!no_proxy_matches("genai.net", "api.imgenai.net"));
+        assert!(!no_proxy_matches("", "api.imgenai.net"));
+        assert!(!no_proxy_matches("localhost,,127.0.0.1", "api.imgenai.net"));
+    }
+
+    /// 真实网络：经不通的本机代理请求真正的 api.imgenai.net。没带 Key，服务器回 4xx。手动跑：
+    /// `bash scripts/imgenai/test.sh -p codex-plus-core --lib real_request_survives_broken_node -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_request_survives_broken_node() {
+        let (proxy, tunnels) = fake_proxy(Node::Dropped).await;
+        let choice = direct_when_local_proxy_down(ProxyChoice::Explicit(proxy), "https://api.imgenai.net/v1");
+        let client = build_client_with_proxy_choice("imgenai-test", &choice, ClientOptions::default()).unwrap();
+        let url = "https://api.imgenai.net/v1/models";
+        let error = client.get(url).send().await.expect_err("不换路时就是客户看到的报错");
+        eprintln!("不换路：{}", crate::protocol_proxy::error_chain(&anyhow::Error::new(error)));
+        let response = crate::protocol_proxy::send_upstream_request_with_header_timeout(client.get(url), None)
+            .await
+            .expect("应当改走直连");
+        eprintln!("换路后：HTTP {}", response.status());
+        assert!(response.status().is_client_error());
+        assert_eq!(tunnels.load(Ordering::SeqCst), 2);
     }
 }
 

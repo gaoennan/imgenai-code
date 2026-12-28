@@ -3006,7 +3006,12 @@ pub async fn send_upstream_request_with_header_timeout(
         crate::extension_gateway::refresh_response_passthrough(&mut request);
         let attempt_started = Instant::now();
         let execute_result = match attempt_timeout {
-            Some(limit) => match tokio::time::timeout(limit, client.execute(request)).await {
+            Some(limit) => match tokio::time::timeout(
+                limit,
+                crate::http_client::execute_upstream(&client, request),
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(_) => {
                     return Err(anyhow::anyhow!(
@@ -3015,7 +3020,7 @@ pub async fn send_upstream_request_with_header_timeout(
                     ));
                 }
             },
-            None => client.execute(request).await,
+            None => crate::http_client::execute_upstream(&client, request).await,
         };
         match execute_result {
             Ok(response) => return Ok(response),

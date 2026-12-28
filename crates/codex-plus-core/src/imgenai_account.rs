@@ -1513,7 +1513,7 @@ async fn send(request: reqwest::RequestBuilder, max_bytes: usize) -> ApiResult<(
             ApiError::code(format!("连接 imgenai 失败：{}", describe(&error)), "NETWORK")
         }
     };
-    let mut response = request.send().await.map_err(network)?;
+    let mut response = crate::http_client::send_with_direct_fallback(request).await.map_err(network)?;
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let mut body = Vec::new();

@@ -830,3 +830,139 @@ fn startup_identity_sync_preserves_external_takeover_in_both_reapply_paths() {
         assert!(binding_enabled(ctx, &ToolId::Codex));
     }
 }
+
+/// 接入 Codex，不固定默认型号；池里第一个是 deepseek-v4-pro。
+fn enable_codex_without_pinned_model(ctx: &ApplyContext) -> std::path::PathBuf {
+    seed_codex_direct(ctx);
+    enable_binding(ctx, &ToolId::Codex, AgentBinding::default()).unwrap();
+    let path = ctx.codex_home.join("config.toml");
+    assert_eq!(codex_choice(&path), (Some("deepseek-v4-pro".into()), None), "刚接入用池里第一个");
+    path
+}
+
+fn codex_choice(path: &std::path::Path) -> (Option<String>, Option<String>) {
+    let config: toml::Value = toml::from_str(&read(path)).unwrap();
+    let root = |key: &str| config.get(key).and_then(toml::Value::as_str).map(str::to_string);
+    (root("model"), root("model_reasoning_effort"))
+}
+
+/// 像 Codex 那样把用户选的型号和档位写进 config.toml。
+fn choose_in_codex(path: &std::path::Path, model: &str, effort: &str) {
+    let mut doc: toml_edit::DocumentMut = read(path).parse().unwrap();
+    doc["model"] = toml_edit::value(model);
+    doc["model_reasoning_effort"] = toml_edit::value(effort);
+    std::fs::write(path, doc.to_string()).unwrap();
+}
+
+/// imgenai：客户端重开、供应商刷新、换端口都会重写 Codex 配置，用户自己选的型号和档位不能被改回去。
+#[test]
+fn imgenai_codex_keeps_chosen_model_and_effort_on_rewrite() {
+    let mut fixture = fixture(57441);
+    let path = enable_codex_without_pinned_model(&fixture.ctx);
+    choose_in_codex(&path, "deepseek-v4-flash", "high");
+    let chosen = (Some("deepseek-v4-flash".to_string()), Some("high".to_string()));
+
+    refresh_enabled(&fixture.ctx).unwrap();
+    assert_eq!(codex_choice(&path), chosen, "供应商刷新");
+    refresh_enabled(&fixture.ctx).unwrap();
+    assert_eq!(codex_choice(&path), chosen, "连着刷新两次");
+    reapply_enabled(&fixture.ctx).unwrap();
+    assert_eq!(codex_choice(&path), chosen, "启动时重新接入");
+    fixture.ctx.port = 57442;
+    assert_eq!(reapply_if_port_changed(&fixture.ctx).unwrap(), 1);
+    assert_eq!(codex_choice(&path), chosen, "换端口");
+    assert!(read(&path).contains(":57442/gw/codex/v1"));
+
+    // 只改了档位、型号还是默认那个，也留着。
+    choose_in_codex(&path, "deepseek-v4-pro", "low");
+    refresh_enabled(&fixture.ctx).unwrap();
+    assert_eq!(codex_choice(&path), (Some("deepseek-v4-pro".into()), Some("low".into())));
+}
+
+/// 安装更新前会把 Codex 还原成接入前的配置，新版本启动时再接回：型号和档位跟着回来。
+#[test]
+fn imgenai_codex_choice_survives_client_update() {
+    let fixture = fixture(57443);
+    let ctx = &fixture.ctx;
+    let path = enable_codex_without_pinned_model(ctx);
+    choose_in_codex(&path, "deepseek-v4-flash", "high");
+
+    let settings = ctx.settings.load().unwrap();
+    restore_all_for_exit(ctx, &settings, true).unwrap();
+    assert_eq!(codex_choice(&path), (Some("gpt-direct".into()), None), "先还原成接入前的");
+    assert_eq!(reapply_enabled(ctx).unwrap(), 1);
+    assert_eq!(codex_choice(&path), (Some("deepseek-v4-flash".into()), Some("high".into())));
+    let gateway = ctx.gateway.load().unwrap();
+    assert_eq!(gateway.binding(&ToolId::Codex).unwrap().restore.codex_choice, None, "用完就清掉");
+}
+
+/// 选的型号已经下架：换成池里第一个，原来的档位不带过去。
+#[test]
+fn imgenai_codex_choice_falls_back_when_model_is_gone() {
+    let fixture = fixture(57444);
+    let ctx = &fixture.ctx;
+    let path = enable_codex_without_pinned_model(ctx);
+    choose_in_codex(&path, "model-retired", "max");
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(codex_choice(&path), (Some("deepseek-v4-pro".into()), None));
+}
+
+/// 「一键接入」会把默认型号固定成 `<供应商 id>/<型号>`。之后在 Codex 里换了型号的，自动重写不改回去；
+/// 用户在客户端里重新保存接入设置，才按固定的写。
+#[test]
+fn imgenai_codex_choice_made_after_one_click_connect_is_kept() {
+    let fixture = fixture(57445);
+    let ctx = &fixture.ctx;
+    seed_codex_direct(ctx);
+    let provider = ctx.gateway.load().unwrap().providers[0].relay.id.clone();
+    let pinned = |model: &str| AgentBinding { model: format!("{provider}/{model}"), ..AgentBinding::default() };
+    enable_binding(ctx, &ToolId::Codex, pinned("deepseek-v4-pro")).unwrap();
+    let path = ctx.codex_home.join("config.toml");
+    assert_eq!(codex_choice(&path), (Some(format!("{provider}/deepseek-v4-pro")), None));
+
+    choose_in_codex(&path, "deepseek-v4-flash", "high");
+    let chosen = (Some("deepseek-v4-flash".to_string()), Some("high".to_string()));
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(codex_choice(&path), chosen, "供应商刷新");
+    reapply_enabled(ctx).unwrap();
+    assert_eq!(codex_choice(&path), chosen, "启动时重新接入");
+    let settings = ctx.settings.load().unwrap();
+    restore_all_for_exit(ctx, &settings, true).unwrap();
+    reapply_enabled(ctx).unwrap();
+    assert_eq!(codex_choice(&path), chosen, "更新后接回");
+
+    // 只改了档位：型号还是固定的那个，档位留着。
+    choose_in_codex(&path, &format!("{provider}/deepseek-v4-pro"), "low");
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(codex_choice(&path), (Some(format!("{provider}/deepseek-v4-pro")), Some("low".into())));
+
+    // 在客户端里又点了一次默认型号：听客户端的，别的型号的档位不带过来。
+    choose_in_codex(&path, "deepseek-v4-flash", "high");
+    enable_binding(ctx, &ToolId::Codex, pinned("deepseek-v4-pro")).unwrap();
+    assert_eq!(codex_choice(&path), (Some(format!("{provider}/deepseek-v4-pro")), None));
+    // 换一个默认型号：写成新的；取消固定：型号不变，只是换回列表里的写法。
+    enable_binding(ctx, &ToolId::Codex, pinned("deepseek-v4-flash")).unwrap();
+    assert_eq!(codex_choice(&path), (Some(format!("{provider}/deepseek-v4-flash")), None));
+    enable_binding(ctx, &ToolId::Codex, AgentBinding::default()).unwrap();
+    assert_eq!(codex_choice(&path), (Some("deepseek-v4-flash".into()), None));
+}
+
+/// 刚接入时配置里是别家供应商的选择，不带进来；断开后接入前的配置原样回来。
+#[test]
+fn imgenai_codex_choice_from_other_provider_is_not_carried_in() {
+    let fixture = fixture(57446);
+    let ctx = &fixture.ctx;
+    seed_codex_direct(ctx);
+    let path = ctx.codex_home.join("config.toml");
+    choose_in_codex(&path, "deepseek-v4-flash", "high");
+    enable_binding(ctx, &ToolId::Codex, AgentBinding::default()).unwrap();
+    assert_eq!(codex_choice(&path), (Some("deepseek-v4-pro".into()), None));
+
+    choose_in_codex(&path, "deepseek-v4-flash", "low");
+    refresh_enabled(ctx).unwrap();
+    let settings = ctx.settings.load().unwrap();
+    disable_binding(ctx, &settings, &ToolId::Codex).unwrap();
+    assert_eq!(codex_choice(&path), (Some("deepseek-v4-flash".into()), Some("high".into())), "断开回到接入前");
+    let gateway = ctx.gateway.load().unwrap();
+    assert_eq!(gateway.binding(&ToolId::Codex).unwrap().restore.codex_choice, None);
+}

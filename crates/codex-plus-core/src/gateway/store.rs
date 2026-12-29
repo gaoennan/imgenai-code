@@ -763,6 +763,10 @@ pub struct GatewayRestoreState {
     /// 变了说明用户在这期间用别的工具改过，不再接回（会盖掉用户的新选择）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_endpoint: Option<String>,
+    /// imgenai：还原成直连前用户在 Codex 里选的型号与思考档位，接回网关时写回去
+    /// （见 [`crate::imgenai_codex_choice`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_choice: Option<crate::imgenai_codex_choice::CodexChoice>,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,

@@ -977,7 +977,7 @@ pub fn model_is_routable(gateway: &GatewaySettings, binding: &AgentBinding, mode
 }
 
 /// #2897 的跨供应商回退不能证明历史选择仍有效。
-pub(super) fn codex_model_available(gateway: &GatewaySettings, binding: &AgentBinding, model: &str) -> bool {
+pub(crate) fn codex_model_available(gateway: &GatewaySettings, binding: &AgentBinding, model: &str) -> bool {
     match selected_provider(gateway, binding, model) {
         Ok(Some(_)) => true,
         Err(_) => false,

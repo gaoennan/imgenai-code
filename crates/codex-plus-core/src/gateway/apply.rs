@@ -333,11 +333,13 @@ fn agent_gateway_model_list(
 }
 
 /// 写 Agent 配置。Claude 首次切换时若把 live 配置存成了「切换前的配置」，返回它的 id。
+/// `by_user`：用户在客户端里保存接入设置时为真；启动、供应商变化等自动重写为假。
 fn write_agent_config(
     ctx: &ApplyContext,
     agent: &ToolId,
     binding: &mut AgentBinding,
     reapply: bool,
+    by_user: bool,
 ) -> anyhow::Result<(Option<String>, bool)> {
     // 拓展声明的供应商也写进 Agent 的模型资料（只读，不落盘）。
     // 路由组按 Agent 各自一份（#2972）：模型列表、模型目录只列这个 Agent 的路由组。
@@ -412,7 +414,7 @@ fn write_agent_config(
             }
         }
         ToolId::Codex => {
-            let changed = write_codex(ctx, &gateway, binding, reapply)?;
+            let changed = write_codex(ctx, &gateway, binding, reapply, by_user)?;
             let models = route::codex_binding_models(&gateway, binding)
                 .into_iter()
                 .filter(|model| route::codex_model_available(&gateway, binding, model))
@@ -2229,6 +2231,7 @@ fn write_codex(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     reapply: bool,
+    by_user: bool,
 ) -> anyhow::Result<bool> {
     let mut settings = ctx.settings.load()?;
     validate_codex_model(&settings, gateway, binding)?;
@@ -2261,6 +2264,11 @@ fn write_codex(
         )
     {
         profile.config_contents = carried;
+    }
+    // imgenai：用户在 Codex 里自己选的型号和思考档位留着，不改回池里第一个。
+    if let Some(choice) = live_codex_choice(ctx, &settings).or_else(|| binding.restore.codex_choice.clone()) {
+        let keep_effort = !codex_common_root_keys(&settings).contains("model_reasoning_effort");
+        crate::imgenai_codex_choice::apply(&mut profile, &choice, gateway, binding, by_user, keep_effort)?;
     }
     match settings
         .relay_profiles
@@ -2324,6 +2332,18 @@ fn write_codex(
         lend_login_to_codex(ctx, &provider_id)?;
     }
     Ok(reapply || switching_in || connection_before != codex_connection_state(&ctx.codex_home)?)
+}
+
+/// Codex 正连着网关时，用户在 Codex 里选的型号与思考档位；没连着（没接入、被别的工具接管）时为 None。
+fn live_codex_choice(
+    ctx: &ApplyContext,
+    settings: &BackendSettings,
+) -> Option<crate::imgenai_codex_choice::CodexChoice> {
+    if settings.active_relay_id != CODEX_GATEWAY_RELAY_ID || drift::check(ctx, &ToolId::Codex).is_some() {
+        return None;
+    }
+    let live = std::fs::read_to_string(ctx.codex_home.join(CODEX_LIVE_FILES[0])).ok()?;
+    crate::imgenai_codex_choice::from_config(&live)
 }
 
 fn codex_connection_state(
@@ -2551,7 +2571,7 @@ fn enable_binding_inner(
             Ok(previous.clone())
         }
     })?;
-    let (snapshot, changed) = write_agent_config(ctx, agent, &mut binding, false)?;
+    let (snapshot, changed) = write_agent_config(ctx, agent, &mut binding, false, true)?;
     if let Some(snapshot) = snapshot
         && binding.restore.claude_previous_provider_id.is_empty()
     {
@@ -3240,7 +3260,7 @@ pub fn sync_codex_identity(ctx: &ApplyContext) -> anyhow::Result<bool> {
         release_signed_out_selection_after_native_login(ctx, &mut settings)?;
         return Ok(false);
     }
-    if write_codex(ctx, &gateway, &binding.clone(), false)? {
+    if write_codex(ctx, &gateway, &binding.clone(), false, false)? {
         crate::gateway::connection_generation::publish(&ctx.codex_home)?;
     }
     Ok(true)
@@ -3295,7 +3315,7 @@ fn sync_codex_wsl_endpoint_locked(ctx: &ApplyContext) -> anyhow::Result<bool> {
         );
         return Ok(false);
     }
-    if write_codex(ctx, &gateway, &binding, false)? {
+    if write_codex(ctx, &gateway, &binding, false, false)? {
         crate::gateway::connection_generation::publish(&ctx.codex_home)?;
     }
     Ok(true)
@@ -3324,7 +3344,7 @@ pub fn reapply_if_port_changed(ctx: &ApplyContext) -> anyhow::Result<usize> {
         };
         let mut binding = binding.clone();
         binding.restore.applied_port = Some(ctx.port);
-        let result = write_agent_config(ctx, &agent, &mut binding, false).and_then(|(_, changed)| {
+        let result = write_agent_config(ctx, &agent, &mut binding, false, false).and_then(|(_, changed)| {
             // 写配置时可能改过 gateway.json：只更新本次成功项，不回写旧快照。
             ctx.gateway.update(|latest| {
                 if let Some(target) = latest.bindings.get_mut(agent.as_str()) {
@@ -3372,8 +3392,12 @@ pub fn restore_all_for_exit(
             continue;
         }
         let tool = ToolId::parse(agent);
+        // 还原会把 Codex 的型号和档位一起换回接入前的：先记下，下次接回时写回去。
+        let codex_choice = (tool == ToolId::Codex)
+            .then(|| ctx.settings.load().ok().and_then(|settings| live_codex_choice(ctx, &settings)))
+            .flatten();
         match restore_agent(ctx, settings, &tool, binding) {
-            Ok(outcome) => outcomes.push((agent.clone(), tool, outcome)),
+            Ok(outcome) => outcomes.push((agent.clone(), tool, outcome, codex_choice)),
             Err(error) => {
                 first_error.get_or_insert(error.context(format!("还原 {agent} 失败")));
             }
@@ -3382,7 +3406,7 @@ pub fn restore_all_for_exit(
     if !outcomes.is_empty() {
         // 带锁读改写：只动这几个绑定和标记，不盖掉同时写进来的 token。
         ctx.gateway.update(|latest| {
-            for (agent, tool, outcome) in &outcomes {
+            for (agent, tool, outcome, codex_choice) in &outcomes {
                 let Some(binding) = latest.bindings.get_mut(agent) else {
                     continue;
                 };
@@ -3390,6 +3414,9 @@ pub fn restore_all_for_exit(
                     // 记下还原后连的地址：下次启动前用户又改了的话就不再接回。
                     RestoreOutcome::Restored => {
                         binding.restore.restored_endpoint = live_endpoint(ctx, tool);
+                        if codex_choice.is_some() {
+                            binding.restore.codex_choice = codex_choice.clone();
+                        }
                         latest.restored_at_exit = true;
                     }
                     // 已被别的工具接管：等于用户自己断开了，绑定关掉，下次启动不再接回。
@@ -3425,7 +3452,7 @@ pub fn refresh_enabled(ctx: &ApplyContext) -> anyhow::Result<usize> {
             continue;
         }
         let mut published = binding.clone();
-        let result = write_agent_config(ctx, &agent, &mut published, false).and_then(|(_, changed)| {
+        let result = write_agent_config(ctx, &agent, &mut published, false, false).and_then(|(_, changed)| {
             if published.known_models != binding.known_models {
                 ctx.gateway.update(|latest| {
                     if let Some(current) = latest.bindings.get_mut(agent.as_str())
@@ -3742,7 +3769,9 @@ fn reapply_binding(
             binding.restore.codex_previous_relay_id = current;
         }
     }
-    let (snapshot, changed) = write_agent_config(ctx, agent, &mut binding, true)?;
+    let (snapshot, changed) = write_agent_config(ctx, agent, &mut binding, true, false)?;
+    // 已写回 Codex 的配置，之后以配置里的为准。
+    binding.restore.codex_choice = None;
     if let Some(snapshot) = snapshot
         && binding.restore.claude_previous_provider_id.is_empty()
     {
@@ -5929,7 +5958,7 @@ mod tests {
             port: 57394,
             agent_env: crate::gateway::agents::AgentEnv::at(temp.path().join("home")),
         };
-        let error = write_codex(&ctx, &gateway, &binding, false).unwrap_err();
+        let error = write_codex(&ctx, &gateway, &binding, false, false).unwrap_err();
         assert!(
             error.to_string().contains("默认模型无法写入 Codex 配置"),
             "{error:#}"

@@ -184,17 +184,32 @@ fn model_hint(gateway: &GatewaySettings, agent: &ToolId) -> String {
     }
     let wanted = gateway.image_model_for(agent).trim();
     let current = if wanted.is_empty() {
-        "Codex++ 里当前为自动选择，可用 model 指定模型名".to_string()
+        "Codex++ 里当前为自动选择".to_string()
     } else if wanted.eq_ignore_ascii_case(crate::gateway::images::IMAGE_OFF) {
         "Codex++ 里这个 Agent 的生图已关闭".to_string()
     } else {
-        format!("Codex++ 里固定使用 {wanted}，model 参数不起作用")
+        format!("Codex++ 里选的是 {wanted}")
     };
     if models.is_empty() {
         format!("{current}；本地服务里暂时没有识别出生图模型。")
     } else {
-        format!("{current}；可用模型：{}。", models.join("、"))
+        format!("{current}；用户点名要别的型号时才写 model（各型号价格差得多，不要自己换），可用模型：{}。", models.join("、"))
     }
+}
+
+/// 调用方写了型号：认得的写全「供应商/型号」，网关就按它来。认不得的，用 imgenai 生图时直接说有哪些，
+/// 免得悄悄换成别的型号扣了积分；其他供应商照旧交给网关。
+fn asked_model(gateway: &GatewaySettings, agent: &ToolId, name: &str) -> anyhow::Result<String> {
+    if let Some(id) = crate::gateway::images::named_model(gateway, agent, name) {
+        return Ok(id);
+    }
+    let site: Vec<String> = crate::gateway::images::options(gateway)
+        .into_iter()
+        .filter(|option| option.provider_id == crate::imgenai_image::PROVIDER_ID)
+        .map(|option| option.model)
+        .collect();
+    ensure!(site.is_empty(), "没有叫 {name} 的生图型号，这次没有画，也没有扣积分。可用的有：{}", site.join("、"));
+    Ok(name.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +627,7 @@ impl ImageMcpServer {
                     "prompt": { "type": "string", "description": "要画什么：主体、风格、构图、颜色、文字内容等，越具体越好。" },
                     "size": { "type": "string", "description": "可选：尺寸，写成 宽x高（如 1024x1024、1536x1024、1024x1536）或 1K / 2K / 4K。不写使用 Codex++ 生图默认设置或由模型决定。" },
                     "aspect_ratio": { "type": "string", "description": "可选：画面比例，写成 宽:高（如 1:1、16:9、9:16、4:3、3:4）。" },
-                    "model": { "type": "string", "description": "可选：生图模型名。不写用 Codex++ 里为这个 Agent 选的生图模型。" },
+                    "model": { "type": "string", "description": "可选：生图模型名，用户点名要某个型号时才写。不写用 Codex++ 里为这个 Agent 选的生图模型。" },
                     "n": { "type": "integer", "minimum": 1, "maximum": MAX_IMAGES, "description": "可选：生成几张，默认 1。" },
                     "images": { "type": "array", "items": { "type": "string" }, "maxItems": crate::imgenai_image::MAX_REFERENCES, "description": "可选：参考图，写本机文件路径或网址。要修改某张图、或照着某张图画时给，prompt 里写清楚怎么改。" },
                     "output_dir": { "type": "string", "description": "可选：保存目录。绝对路径，或相对当前工作目录的路径；不存在会自动创建。" },
@@ -678,7 +693,10 @@ impl ImageMcpServer {
         if name != TOOL_NAME {
             bail!("没有这个工具：{name}");
         }
-        let args = parse_generate_args(arguments)?;
+        let mut args = parse_generate_args(arguments)?;
+        if let (Some(name), EndpointSource::Gateway(agent)) = (&args.model, &self.source) {
+            args.model = Some(asked_model(&Self::load_gateway(agent), agent, name)?);
+        }
         let mut body = request_body(&args);
         let references = load_references(&args.images, &self.cwd)?;
         if !references.is_empty() {
@@ -837,4 +855,46 @@ pub fn run_mcp(args: &[OsString]) -> anyhow::Result<()> {
         .build()
         .context("无法启动生图 MCP 运行时")?;
     runtime.block_on(async move { serve(ImageMcpServer::new(args.agent)?).await })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::store::GatewayProvider;
+
+    #[test]
+    fn a_model_the_user_names_wins_over_the_setting() {
+        let provider = |id: &str, models: &str| -> GatewayProvider {
+            serde_json::from_value(json!({
+                "enabled": true,
+                "relay": { "id": id, "name": id, "upstreamBaseUrl": "https://imgenai.net/v1", "apiKey": "sk_live_x", "modelList": models },
+            }))
+            .unwrap()
+        };
+        let mut gateway = GatewaySettings {
+            providers: vec![provider("other", "gpt-image-2"), provider("imgenai-image", "gpt-image-2\nnano-banana-pro")],
+            ..GatewaySettings::default()
+        };
+        gateway.image_models.insert("claude".into(), "imgenai-image/gpt-image-2".into());
+        let claude = ToolId::Claude;
+        let picked = |asked: Option<&str>| {
+            let targets = crate::gateway::images::targets(&gateway, &claude, asked).unwrap();
+            targets.into_iter().map(|target| format!("{}/{}", target.relay.id, target.model.unwrap())).collect::<Vec<_>>()
+        };
+
+        for name in ["nano-banana-pro", "Nano Banana Pro", "imgenai-image/nano-banana-pro"] {
+            let asked = asked_model(&gateway, &claude, name).unwrap();
+            assert_eq!(asked, "imgenai-image/nano-banana-pro", "{name}");
+            assert_eq!(picked(Some(&asked)), ["imgenai-image/nano-banana-pro"]);
+        }
+        // 两家都有的型号，用选中的那家；没点名、或只是 Codex 固定带的名字，仍按设置。
+        assert_eq!(asked_model(&gateway, &claude, "GPT Image 2").unwrap(), "imgenai-image/gpt-image-2");
+        assert_eq!(picked(Some("nano-banana-pro")), ["imgenai-image/gpt-image-2"]);
+        assert_eq!(picked(None), ["imgenai-image/gpt-image-2"]);
+
+        let error = asked_model(&gateway, &claude, "midjourney").unwrap_err().to_string();
+        assert!(error.contains("没有扣积分") && error.contains("nano-banana-pro"), "{error}");
+        gateway.providers.pop();
+        assert_eq!(asked_model(&gateway, &claude, "midjourney").unwrap(), "midjourney");
+    }
 }

@@ -181,6 +181,16 @@ pub struct ImageTarget {
     pub model: Option<String>,
 }
 
+/// 用户点名的型号（`Nano Banana Pro`、`nano-banana-pro` 都认）对应的「供应商/型号」；这个 Agent 选中的那家优先。
+pub fn named_model(gateway: &GatewaySettings, agent: &ToolId, name: &str) -> Option<String> {
+    let plain = |name: &str| name.trim().to_lowercase().replace([' ', '_'], "-");
+    let name = plain(name);
+    let chosen = gateway.image_model_for(agent).trim().split_once('/').map_or("", |(provider, _)| provider);
+    let mut all = options(gateway);
+    all.sort_by_key(|option| option.provider_id != chosen);
+    all.into_iter().find(|option| plain(&option.id) == name || plain(&option.model) == name).map(|option| option.id)
+}
+
 /// 按这个 Agent 的设置排出这次生图要依次尝试的上游。`requested` 是请求里写的模型名。
 /// 返回错误表示关闭了或没有能画图的供应商，错误信息说明原因。
 pub fn targets(
@@ -203,6 +213,10 @@ pub fn targets(
             })
     };
     let all = options(gateway);
+    // 写全「供应商/型号」的是用户点名要的（见 [`named_model`]），不看设置里选的。
+    if let Some(named) = requested.and_then(|requested| all.iter().find(|option| option.id.eq_ignore_ascii_case(requested.trim()))) {
+        return Ok(target(named).into_iter().collect());
+    }
     if wanted.is_empty() {
         // ChatGPT 账号在前；其余每家只试一次（同一家换个模型多半也是同样的错）。
         let mut targets: Vec<ImageTarget> = all

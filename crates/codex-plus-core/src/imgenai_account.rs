@@ -24,6 +24,7 @@ use crate::imgenai_antigravity_line::{AntigravityLine, default_config_path};
 use crate::imgenai_claude_desktop::{self, ClaudeDesktop, DesktopLine};
 use crate::imgenai_claude_line::{self, ClaudeLine, Line as ClaudeCodeRoute};
 use crate::imgenai_source::{Choice, CnWallet, Source, SourceStore};
+use crate::tools::ToolId;
 
 const DEFAULT_SITE: &str = "https://imgenai.net";
 /// 客户端专用的中转密钥名：登录后找这个名字的密钥，没有就新建一把。
@@ -76,6 +77,8 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         session_file: data_dir.join("session.json"),
         current_key: config.get("apiKey").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
         current_cn_key: config.get("cnApiKey").and_then(Value::as_str).unwrap_or_default().trim().to_string(),
+        can_draw: config.get("imageOff").and_then(Value::as_bool) != Some(true)
+            && !config.get("imageApiKey").and_then(Value::as_str).unwrap_or_default().trim().is_empty(),
     };
     let empty = Value::Object(Map::new());
     let params = if params.is_object() { params } else { &empty };
@@ -95,6 +98,11 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "createKey" => account.create_key(params).await,
         "deleteKey" => account.delete_key(params).await,
         "ensureCnKey" => account.ensure_cn_key().await,
+        "imageInfo" => account.image_info(params).await,
+        "syncImageTool" => {
+            account.sync_image_tool(false);
+            Ok(json!({}))
+        }
         "freeTrial" => account.post_message("/api/relay/free-trial", "已开通免费试用").await,
         "useResetCard" => account.use_reset_card(params).await,
         "switchPlan" => account.switch_plan(params).await,
@@ -151,6 +159,8 @@ struct Account {
     current_key: String,
     /// 拓展配置里正在用的国产模型密钥。
     current_cn_key: String,
+    /// 有生图密钥、也没有关掉生图。
+    can_draw: bool,
 }
 
 /// 本地保存的登录账号。文件里写成 `{ "active": 账号 id, "accounts": [{ id, token, user, savedAt, keyId? }] }`；
@@ -418,6 +428,7 @@ impl Account {
         // 退出登录后 Antigravity 和 Claude 也不再用这个账号的密钥；还有别的账号时，下次刷新状态会换成它的。
         log_line_error("logout", self.antigravity_line().restore());
         log_claude_line_error("logout", self.claude_line().restore());
+        self.sync_image_tool(false);
         log_claude_line_error("logout", self.claude_desktop().restore());
         Ok(json!({ "loggedIn": sessions.active.is_some(), "user": sessions.user(), "accounts": sessions.summary() }))
     }
@@ -614,6 +625,33 @@ impl Account {
             Some(token) => Ok(key_result(&token)),
             None => Err(ApiError::code("没有拿到国产模型密钥，请稍后刷新再试", "KEY_UNAVAILABLE")),
         }
+    }
+
+    /// 生图：客户在网站上的生图密钥（`create` 时没有就建一把，和网站上点「创建」一样）、还剩多少积分、
+    /// 能选的型号各要多少积分。页面拿密钥填拓展配置 `imageApiKey`，供应商池里随之多出「imgenai 生图」。
+    async fn image_info(&self, params: &Value) -> ApiResult<Value> {
+        let data = unwrap(self.api(reqwest::Method::GET, "/api/keys", None, true).await?);
+        let mut key = pick_image_key(&data);
+        if key.is_none() && params.get("create").and_then(Value::as_bool) == Some(true) {
+            let made = self.api(reqwest::Method::POST, "/api/keys/generate", Some(json!({ "name": KEY_NAME })), true).await?;
+            key = text_of(unwrap(made).get("api_key"));
+        }
+        // 价目读不到不影响使用，页面沿用上次的。
+        let models = match &key {
+            Some(key) => self.image_models(key).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        Ok(json!({ "key": key.unwrap_or_default(), "credits": data.get("sharedCredits").cloned().unwrap_or(Value::Null), "models": models }))
+    }
+
+    async fn image_models(&self, key: &str) -> ApiResult<Vec<Value>> {
+        let url = format!("{}/v1/models", self.site);
+        let request = client_for(&url)?.get(&url).header("Accept", "application/json").header("Authorization", format!("Bearer {key}"));
+        let (status, _, bytes) = send(request, MAX_JSON_BYTES).await?;
+        if !(200..300).contains(&status) {
+            return Err(ApiError::new(format!("imgenai 返回 HTTP {status}")));
+        }
+        Ok(crate::imgenai_image::catalog(&serde_json::from_slice(&bytes).unwrap_or_default()))
     }
 
     async fn post_message(&self, path: &str, fallback: &str) -> ApiResult<Value> {
@@ -839,6 +877,7 @@ impl Account {
         // 只看不建：密钥等真正写线路时再建。
         let route = self.claude_route(choice.line(), &data, &choice, false).await?;
         log_claude_line_error("refresh", self.claude_line().refresh(route.as_ref()));
+        self.sync_image_tool(false);
         Ok(self.claude_page(&data, &choice))
     }
 
@@ -1008,6 +1047,7 @@ impl Account {
             self.save_claude_line().await?;
         } else {
             line.set_keep(false, None).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
+            self.sync_image_tool(false);
         }
         Ok(json!({ "keepLine": line.keep(), "lineActive": line.active() }))
     }
@@ -1074,7 +1114,20 @@ impl Account {
         let line = self.claude_line();
         line.set_keep(true, Some(&route)).map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
         log_claude_line_error("onboarding", line.skip_onboarding());
+        self.sync_image_tool(true);
         Ok(())
+    }
+
+    /// Claude Code 走着 imgenai 线路、又有生图密钥时，给它装上生图工具；否则把这里装的拿掉。装不上不影响线路本身。
+    fn sync_image_tool(&self, asked: bool) {
+        let line = self.claude_line();
+        let body = (self.can_draw && line.in_use() && line.active())
+            .then(|| {
+                let program = std::env::current_exe()?;
+                crate::image_mcp::mcp_toml_body(&program, &crate::paths::default_app_state_dir(), &ToolId::Claude)
+            })
+            .transpose();
+        log_claude_line_error("image_tool", body.and_then(|body| line.sync_image_tool(body.as_deref(), asked)));
     }
 
     fn claude_line(&self) -> ClaudeLine {
@@ -1597,6 +1650,15 @@ fn pick_cn_token<'a>(list: &'a [Value], current: &str) -> Option<&'a Value> {
     })
 }
 
+/// 网站「API 密钥」里正常可用的那把生图密钥。
+fn pick_image_key(data: &Value) -> Option<String> {
+    data.get("keys")?
+        .as_array()?
+        .iter()
+        .filter(|item| item.get("status").and_then(Value::as_str) == Some("active"))
+        .find_map(|item| text_of(item.get("api_key")))
+}
+
 /// 列表里的默认 Codex 密钥：名字是「桌面客户端」、不是哪条线的专用密钥，且拿得到完整内容。
 fn pick_token(list: &[Value]) -> Option<&Value> {
     list.iter()
@@ -1820,6 +1882,41 @@ mod tests {
         assert_eq!(usable_key(&list[0]), None, "打码的密钥用不了");
         assert_eq!(normalize_key("plain"), "sk-plain");
         assert_eq!(normalize_key("sk-x"), "sk-x");
+    }
+
+    /// 生图密钥：有就用现成的，没有才建；停用的不算；价目读不到也照样给密钥。
+    #[tokio::test]
+    async fn image_key_is_reused_or_created() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let site = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("session.json"), json!({ "token": "jwt", "user": { "id": 3 } }).to_string()).unwrap();
+        let config = json!({ "siteBase": site.uri() });
+        let info = async |create: bool| call(&config, dir.path(), "imageInfo", &json!({ "create": create })).await.unwrap();
+        let answer = |body: Value| ResponseTemplate::new(200).set_body_json(body);
+        let old = json!({ "id": 1, "api_key": "sk_live_old", "status": "disabled" });
+
+        let empty = Mock::given(method("GET")).and(path("/api/keys")).and(header("authorization", "Bearer jwt"))
+            .respond_with(answer(json!({ "success": true, "data": { "sharedCredits": 1200, "keys": [old.clone()] } })))
+            .mount_as_scoped(&site).await;
+        let created = Mock::given(method("POST")).and(path("/api/keys/generate")).and(body_json(json!({ "name": KEY_NAME })))
+            .respond_with(answer(json!({ "success": true, "data": { "api_key": "sk_live_new" } })))
+            .expect(1).mount_as_scoped(&site).await;
+        assert_eq!(info(false).await, json!({ "ok": true, "key": "", "credits": 1200, "models": [] }));
+        assert_eq!(info(true).await, json!({ "ok": true, "key": "sk_live_new", "credits": 1200, "models": [] }));
+        drop((empty, created));
+
+        Mock::given(method("GET")).and(path("/api/keys"))
+            .respond_with(answer(json!({ "data": { "sharedCredits": 600, "keys": [old, { "api_key": "sk_live_mine", "status": "active" }] } })))
+            .mount(&site).await;
+        Mock::given(method("GET")).and(path("/v1/models")).and(header("authorization", "Bearer sk_live_mine"))
+            .respond_with(answer(json!({ "data": [{ "id": "gpt-image-2", "credits_per_call": 600, "supported_sizes": ["auto"] }] })))
+            .mount(&site).await;
+        assert_eq!(
+            info(true).await,
+            json!({ "ok": true, "key": "sk_live_mine", "credits": 600, "models": [{ "id": "gpt-image-2", "credits": 600, "sizes": [] }] })
+        );
     }
 
     #[test]

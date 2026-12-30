@@ -70,7 +70,7 @@ fn resolve_proxy_choice_with(
 }
 
 /// imgenai 自家的地址（api.imgenai.net 等），国内可以直连。
-fn is_imgenai_url(url: &str) -> bool {
+pub(crate) fn is_imgenai_url(url: &str) -> bool {
     reqwest::Url::parse(url.trim())
         .ok()
         .and_then(|url| {

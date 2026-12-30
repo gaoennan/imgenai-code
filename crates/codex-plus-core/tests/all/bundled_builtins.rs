@@ -498,6 +498,55 @@ fn imgenai_provider_is_written_into_the_pool_after_login() {
     assert_eq!(store.load().unwrap().providers.len(), 1);
 }
 
+/// 生图：网站的生图密钥单独成一家，只用来画图；对话那把密钥画不了，不能排进生图里先撞一次 401。
+#[test]
+fn image_provider_only_draws_and_the_chat_key_never_does() {
+    use codex_plus_core::gateway::extension_pool::{self, PoolSync};
+    use codex_plus_core::gateway::{images, route, store::GatewayStore};
+    use codex_plus_core::tools::ToolId;
+
+    let temp = tempfile::tempdir().unwrap();
+    let manager = ready(temp.path());
+    manager.migrate_bundled_builtins(&BackendSettings::default()).unwrap();
+    let store = GatewayStore::at(temp.path().join("gateway.json"));
+    let config = std::cell::RefCell::new(Map::new());
+    let set = |values: &[(&str, &str)]| {
+        for (key, value) in values {
+            config.borrow_mut().insert((*key).into(), json!(value));
+        }
+        manager.update_extension_config(IMGENAI_ACCOUNT_KEY, &config.borrow()).unwrap();
+        extension_pool::sync(&store, &manager).unwrap();
+        store.load().unwrap()
+    };
+
+    // 只有对话密钥：服务器的模型列表里带着 gpt-image，也不当成能画图，Codex 里不出现生图工具。
+    let mut gateway = set(&[("apiKey", "sk-chat")]);
+    gateway.providers[0].relay.model_list.push_str("\ngpt-image-1\ngpt-image-2");
+    assert!(route::relay_models(&gateway.providers[0].relay).contains(&"gpt-image-2".to_string()));
+    assert!(images::options(&gateway).is_empty());
+    assert!(images::targets(&gateway, &ToolId::Codex, Some("gpt-image-2")).is_err());
+
+    // 取到生图密钥：多出一家，Codex 要的 gpt-image-2 直接落在它上面。
+    let chat = gateway.providers.remove(0);
+    let mut gateway = set(&[("imageApiKey", "sk_live_one"), ("imageModels", "gpt-image-2,nano-banana-pro")]);
+    gateway.providers[0] = chat;
+    let entry = gateway.providers.iter().find(|entry| entry.relay.id == "imgenai-image").expect("生图单独一家");
+    assert_eq!((entry.relay.base_url.as_str(), entry.relay.api_key.as_str()), ("https://imgenai.net/v1", "sk_live_one"));
+    assert_eq!(route::relay_models(&entry.relay), ["gpt-image-2", "nano-banana-pro"]);
+    let pick = |gateway: &_, model: &str| {
+        let targets = images::targets(gateway, &ToolId::Codex, Some(model)).unwrap();
+        targets.into_iter().map(|target| (target.relay.id, target.model.unwrap())).collect::<Vec<_>>()
+    };
+    assert_eq!(pick(&gateway, "gpt-image-2"), [("imgenai-image".to_string(), "gpt-image-2".to_string())]);
+    gateway.image_models.insert("codex".into(), "imgenai-image/nano-banana-pro".into());
+    assert_eq!(pick(&gateway, "gpt-image-2"), [("imgenai-image".to_string(), "nano-banana-pro".to_string())]);
+    assert_eq!(extension_pool::sync(&store, &manager).unwrap(), PoolSync::default());
+
+    // 关掉生图或退出登录：密钥清空，这一家移走，对话那家不受影响。
+    let gateway = set(&[("imageApiKey", "")]);
+    assert_eq!(gateway.providers.iter().map(|entry| entry.relay.id.as_str()).collect::<Vec<_>>(), ["imgenai"]);
+}
+
 /// 国产模型：同一个地址、另一把密钥。和 GPT 那家各写各的，谁先有密钥都不互相挡住；
 /// 模型列表跟着账户给的走，用户自己加的不动。
 #[test]

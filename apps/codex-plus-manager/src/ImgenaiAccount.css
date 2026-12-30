@@ -1200,3 +1200,28 @@
 .imgenai-side-account-track.is-gem > i {
   background: linear-gradient(90deg, hsl(var(--imgenai-gem)), hsl(var(--imgenai-gem-end)));
 }
+
+/* 生图：积分用品牌色，和套餐、国产模型区分开 */
+.imgenai-acct-pill.is-image {
+  background: hsl(var(--imgenai-brand) / 0.12);
+  color: hsl(var(--imgenai-brand-fg));
+}
+
+.imgenai-acct-btn.is-image-outline {
+  border-color: hsl(var(--imgenai-brand) / 0.34);
+  color: hsl(var(--imgenai-brand-fg));
+}
+
+.imgenai-acct-btn.is-image-outline:hover:not(:disabled) {
+  background: hsl(var(--imgenai-brand) / 0.08);
+}
+
+.app-select.imgenai-acct-select-model {
+  flex: 0 0 200px;
+  width: 200px;
+}
+
+.app-select.imgenai-acct-select-size {
+  flex: 0 0 76px;
+  width: 76px;
+}

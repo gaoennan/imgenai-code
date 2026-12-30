@@ -445,7 +445,7 @@ fn set_private_dir_permissions(path: &Path) {
 
 /// 查找本机 Antigravity 桌面版可执行文件。
 pub fn detect_desktop_executable() -> Option<PathBuf> {
-    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    let home = crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
     let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
     let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
@@ -508,14 +508,14 @@ pub fn detect_cli_executable() -> Option<PathBuf> {
         if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
             candidates.push(local.join("agy/bin/agy.exe"));
         }
-        if let Some(home) = directories::BaseDirs::new() {
+        if let Some(home) = crate::user_dirs::BaseDirs::new() {
             candidates.push(home.home_dir().join(".local/bin/agy.exe"));
             candidates.push(home.home_dir().join(".cargo/bin/agy.exe"));
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Some(home) = directories::BaseDirs::new() {
+        if let Some(home) = crate::user_dirs::BaseDirs::new() {
             candidates.push(home.home_dir().join(".local/bin/agy"));
             candidates.push(home.home_dir().join(".cargo/bin/agy"));
         }
@@ -530,7 +530,7 @@ pub fn detect_cli_executable() -> Option<PathBuf> {
 
 /// 查找本机 Visual Studio Code 可执行文件。
 pub fn detect_vscode_executable() -> Option<PathBuf> {
-    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    let home = crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
     let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
     let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
@@ -591,7 +591,7 @@ fn vscode_candidates(
 
 /// 检查 `~/.vscode/extensions` 里是否已安装官方 Google Antigravity 插件。
 pub fn detect_vscode_extension() -> bool {
-    let Some(dirs) = directories::BaseDirs::new() else {
+    let Some(dirs) = crate::user_dirs::BaseDirs::new() else {
         return false;
     };
     detect_vscode_extension_in(&dirs.home_dir().join(".vscode").join("extensions"))

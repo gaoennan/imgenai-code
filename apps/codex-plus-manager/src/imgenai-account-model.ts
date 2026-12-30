@@ -579,6 +579,14 @@ export function shouldAutoSyncKey(sub: ImgenaiSubscription | null | undefined, c
   return hasGptPool(sub);
 }
 
+/**
+ * 本机存着的中转密钥不是这个账号的：换过账号或别人在这台电脑上登录过，留下的是另一个账号的密钥，
+ * 用起来会报那个账号没有额度。`keys` 是网站上这个账号的密钥列表，`current` 标出和本机相同的那把。
+ */
+export function isForeignKey(sub: ImgenaiSubscription | null | undefined, currentKey: string, keys: readonly ImgenaiApiKeyItem[]): boolean {
+  return Boolean(currentKey.trim()) && hasGptPool(sub) && !keys.some((item) => item.current);
+}
+
 export function defaultSelectedPlan(sub: ImgenaiSubscription | null | undefined): ImgenaiPlanKey {
   const tier = sub?.active ? sub.tier : null;
   const matched = plansFor(sub).find((plan) => plan.key === tier);

@@ -28,6 +28,25 @@
       "description": "随账户自动更新，一般不用手动改",
       "default": ""
     },
+    "imageApiKey": {
+      "type": "string",
+      "title": "生图密钥",
+      "description": "登录后自动填写，一般不用手动改",
+      "secret": true,
+      "default": ""
+    },
+    "imageModels": {
+      "type": "string",
+      "title": "生图模型列表",
+      "description": "随账户自动更新，一般不用手动改",
+      "default": ""
+    },
+    "imageOff": {
+      "type": "boolean",
+      "title": "关闭 imgenai 生图",
+      "description": "在「imgenai 账户」页的「生图」里开关",
+      "default": false
+    },
     "siteBase": {
       "type": "string",
       "title": "账户服务地址",
@@ -83,6 +102,26 @@
         "qwen3.8-flash"
       ],
       "modelsFrom": { "config": "cnModels" },
+      "prices": {}
+    },
+    {
+      "id": "imgenai-image",
+      "name": "imgenai 生图",
+      "protocol": "responses",
+      "baseUrl": "https://imgenai.net/v1",
+      "apiKey": { "config": "imageApiKey" },
+      "requiresKey": true,
+      "pool": true,
+      "ownKey": true,
+      "models": [
+        "gpt-image-2",
+        "gpt-image-2.5",
+        "gpt-image-2.6",
+        "nano-banana-2.1",
+        "nano-banana-3",
+        "nano-banana-pro"
+      ],
+      "modelsFrom": { "config": "imageModels" },
       "prices": {}
     }
   ]

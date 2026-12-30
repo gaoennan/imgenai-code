@@ -445,13 +445,26 @@ async fn handle_images(
                 continue;
             }
         };
-        let request = crate::gateway::images::prepare_request_body_with_config(
-            body,
-            content_type,
-            &relay,
-            target.model.as_deref(),
-            &gateway.image_config,
-        );
+        // imgenai 的生图接口有自己的写法；改图也走 generations（表单格式的照旧）。
+        let site = crate::imgenai_image::is_site(&relay) && !content_type.to_ascii_lowercase().starts_with("multipart/");
+        let edits = edits && !site;
+        let request = if site {
+            match crate::imgenai_image::request(body, target.model.as_deref(), &gateway.image_config) {
+                Ok(request) => request,
+                Err(message) => {
+                    log.record_error("400", message.clone());
+                    return write_error(stream, agent, 400, &message).await;
+                }
+            }
+        } else {
+            crate::gateway::images::prepare_request_body_with_config(
+                body,
+                content_type,
+                &relay,
+                target.model.as_deref(),
+                &gateway.image_config,
+            )
+        };
         log.entry.attempts += 1;
         log.entry.relay_id = target.relay.id.clone();
         log.entry.relay_name = target.relay.name.clone();
@@ -495,6 +508,7 @@ async fn handle_images(
         };
         // 若上游仍因可选扩展参数 400/422 拒收，剥离非通用字段后对同一上游重试一次（#3503）。
         if !upstream.is_success()
+            && !site
             && crate::gateway::images::looks_like_unsupported_param_error(
                 upstream.status_code,
                 &answer,
@@ -521,6 +535,12 @@ async fn handle_images(
                 };
                 answer = retry_answer;
             }
+        }
+        if site
+            && !upstream.is_success()
+            && let Some(message) = crate::imgenai_image::explain(upstream.status_code, &answer)
+        {
+            answer = message;
         }
         if upstream.is_success() && gateway.inline_image_urls_for(agent) {
             // 只给了图片链接的，下载下来补成 b64_json（Codex 只认它）；走这家自己的代理。

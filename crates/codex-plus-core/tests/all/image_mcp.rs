@@ -280,6 +280,68 @@ async fn downloads_url_results_and_shrinks_large_previews() {
     assert_eq!(response.pointer("/result/content/2/mimeType").and_then(Value::as_str), Some("image/png"));
 }
 
+/// 改图：本机文件读成 data URL，和 Codex 改图同一种格式发到 edits；不是图片的文件不外发。
+#[tokio::test]
+async fn reference_images_are_sent_the_way_codex_edits() {
+    let mock = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let image = png(8, 8, false);
+    std::fs::write(dir.path().join("原图.png"), &image).unwrap();
+    std::fs::write(dir.path().join("secret.txt"), "token").unwrap();
+    let local = format!("data:image/png;base64,{}", b64(&image));
+    Mock::given(method("POST"))
+        .and(path("/gw/claude/v1/images/edits"))
+        .and(body_json(json!({
+            "model": "gpt-image-2", "prompt": "换成蓝色",
+            "images": [{ "image_url": local }, { "image_url": "https://a.example/b.png" }],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [{ "b64_json": b64(&image) }] })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let server = server_for(&mock, dir.path());
+    let response = call(&server, json!({ "prompt": "换成蓝色", "images": ["原图.png", "https://a.example/b.png"] })).await;
+    assert!(!is_error(&response), "{response}");
+
+    for (images, reason) in [
+        (json!(["secret.txt"]), "不是图片"),
+        (json!(["没有.png"]), "找不到参考图"),
+        (json!("原图.png"), "一组"),
+        (json!(vec!["原图.png"; 9]), "最多 8 张"),
+    ] {
+        let response = call(&server, json!({ "prompt": "x", "images": images })).await;
+        assert!(is_error(&response) && text_of(&response).contains(reason), "{response}");
+    }
+}
+
+/// 一次只画一张的接口：不够的接着要，有失败的也把画成的留下。
+#[tokio::test]
+async fn missing_images_are_requested_one_by_one() {
+    let mock = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let one = json!({ "data": [{ "b64_json": b64(&png(8, 8, false)) }] });
+    Mock::given(body_json(json!({ "model": "gpt-image-2", "prompt": "猫", "n": 3 })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(one.clone()))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(body_json(json!({ "model": "gpt-image-2", "prompt": "猫" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(one))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(body_json(json!({ "model": "gpt-image-2", "prompt": "猫" })))
+        .respond_with(ResponseTemplate::new(402).set_body_json(json!({ "error": { "message": "积分不够" } })))
+        .with_priority(2)
+        .mount(&mock)
+        .await;
+    let response = call(&server_for(&mock, dir.path()), json!({ "prompt": "猫", "n": 3 })).await;
+    assert!(!is_error(&response), "{response}");
+    assert_eq!(saved_paths(text_of(&response)).len(), 2);
+    assert!(text_of(&response).contains("积分不够"));
+}
+
 #[tokio::test]
 async fn gateway_errors_are_reported_to_the_agent() {
     let mock = MockServer::start().await;

@@ -75,6 +75,16 @@ export async function callImgenaiAccount<T extends Record<string, unknown> = Rec
   }
 }
 
+let inFlightEnsureKey: ReturnType<typeof callImgenaiAccount<{ key?: string; name?: string; id?: string | number }>> | null = null;
+
+/** 取这个账号的中转密钥，没有就新建。同时来的几处合成一次，免得各建一把。 */
+export function ensureImgenaiKey() {
+  inFlightEnsureKey ??= callImgenaiAccount<{ key?: string; name?: string; id?: string | number }>("ensureKey").finally(() => {
+    inFlightEnsureKey = null;
+  });
+  return inFlightEnsureKey;
+}
+
 /** 账户页完成登录、切号、退出、续费、重置卡或刷新时推送给全局订阅者。 */
 export function publishImgenaiAccount(update: Omit<ImgenaiAccountSnapshot, "loading" | "revision">) {
   emitSnapshot({

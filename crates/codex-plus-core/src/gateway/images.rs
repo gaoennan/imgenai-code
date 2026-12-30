@@ -146,6 +146,9 @@ pub fn options(gateway: &GatewaySettings) -> Vec<ImageOption> {
     let mut options = Vec::new();
     for provider in gateway.providers.iter().filter(|provider| provider.enabled) {
         let relay = &provider.relay;
+        if crate::imgenai_image::cannot_draw(relay) {
+            continue;
+        }
         if is_chatgpt_account(relay) {
             options.push(ImageOption {
                 id: format!("{}/{CHATGPT_IMAGE_LABEL}", relay.id),

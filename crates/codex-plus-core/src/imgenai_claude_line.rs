@@ -8,6 +8,7 @@
 //!   原来的值存在 `claude-line.json`，关掉开关、退出登录或卸载时放回去。
 //! - 用户在页面上点了启动或打开开关，就算原来配着别家线路也换成 imgenai（原值已存好，关掉就回来）；
 //!   之后用户自己又换成别家的，自动刷新时不会再改回来。
+//! - 生图工具（[`crate::image_mcp`]）跟着线路走：写线路时装进 Claude Code，放回原设置时拿掉，见 [`ClaudeLine::sync_image_tool`]。
 //! - 文件解析不了时不动它，直接报错。
 
 use std::path::{Path, PathBuf};
@@ -97,11 +98,13 @@ struct State {
     saved: bool,
     env: Map<String, Value>,
     helper: Option<Value>,
+    /// Claude Code 里的生图工具是这里装的；用户自己在「MCP」页加的不算。
+    image_tool: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { keep: true, used: false, saved: false, env: Map::new(), helper: None }
+        Self { keep: true, used: false, saved: false, env: Map::new(), helper: None, image_tool: false }
     }
 }
 
@@ -191,6 +194,35 @@ impl ClaudeLine {
         }
         config.insert("hasCompletedOnboarding".into(), json!(true));
         write_json(&self.onboarding, &config)
+    }
+
+    /// 让 Claude Code 里的生图工具和现在的情况一致。`body` 是要写的 MCP 条目，None 表示不该有：是这里装的就拿掉。
+    /// `asked`：用户刚点了启动或打开开关。后台刷新时只装一次，用户在「MCP」页拿掉的不再加回来。
+    pub fn sync_image_tool(&self, body: Option<&str>, asked: bool) -> anyhow::Result<()> {
+        use crate::agent_mcp::{McpAgent, load_at, save_at};
+        let mut state = self.load_state();
+        let id = crate::image_mcp::SERVER_ID;
+        let Some(body) = body else {
+            if state.image_tool {
+                save_at(McpAgent::Claude, &self.onboarding, id, None)?;
+                state.image_tool = false;
+                self.save_state(&state)?;
+            }
+            return Ok(());
+        };
+        let current = load_at(McpAgent::Claude, &self.onboarding)?.entries.into_iter().find(|entry| entry.id == id);
+        if current.is_none() && state.image_tool && !asked {
+            return Ok(());
+        }
+        // 应用挪了位置时条目里的路径也跟着改。
+        if current.as_ref().is_none_or(|entry| entry.toml_body.trim() != body.trim()) {
+            save_at(McpAgent::Claude, &self.onboarding, id, Some(body))?;
+        }
+        if current.is_none() {
+            state.image_tool = true;
+            self.save_state(&state)?;
+        }
+        Ok(())
     }
 
     fn write_line(&self, mut state: State, line: &Line) -> anyhow::Result<()> {
@@ -469,5 +501,43 @@ mod tests {
         std::fs::write(&line.onboarding, used).unwrap();
         line.skip_onboarding().unwrap();
         assert_eq!(std::fs::read_to_string(&line.onboarding).unwrap(), used);
+    }
+
+    #[test]
+    fn image_tool_follows_the_line_and_respects_the_user() {
+        let (_temp, line) = line(None);
+        std::fs::write(&line.onboarding, json!({ "numStartups": 3, "mcpServers": { "mine": { "command": "x" } } }).to_string()).unwrap();
+        let body = |program: &str| {
+            crate::image_mcp::mcp_toml_body(Path::new(program), Path::new("/state"), &crate::tools::ToolId::Claude).unwrap()
+        };
+        let tool = || read(&line.onboarding)["mcpServers"][crate::image_mcp::SERVER_ID].clone();
+
+        line.sync_image_tool(None, true).unwrap();
+        assert_eq!(tool(), Value::Null);
+        line.sync_image_tool(Some(&body("/old/app")), false).unwrap();
+        assert_eq!(tool()["command"], "/old/app");
+        assert_eq!(tool()["args"][0], crate::image_mcp::MCP_FLAG);
+        // 应用挪了位置：路径跟着改；别的内容不动。
+        line.sync_image_tool(Some(&body("/new/app")), false).unwrap();
+        assert_eq!(tool()["command"], "/new/app");
+        assert_eq!((&read(&line.onboarding)["numStartups"], &read(&line.onboarding)["mcpServers"]["mine"]["command"]), (&json!(3), &json!("x")));
+
+        // 用户自己拿掉的，后台刷新不加回来；再点一次接入才加。
+        crate::agent_mcp::save_at(crate::agent_mcp::McpAgent::Claude, &line.onboarding, crate::image_mcp::SERVER_ID, None).unwrap();
+        line.sync_image_tool(Some(&body("/new/app")), false).unwrap();
+        assert_eq!(tool(), Value::Null);
+        line.sync_image_tool(Some(&body("/new/app")), true).unwrap();
+        assert_eq!(tool()["command"], "/new/app");
+        // 写线路、放回原设置都不影响这条记录。
+        line.set_keep(true, Some(&Line::claude("sk-one"))).unwrap();
+        line.set_keep(false, None).unwrap();
+        line.sync_image_tool(None, false).unwrap();
+        assert_eq!(tool(), Value::Null);
+
+        // 用户自己在「MCP」页加的：不归这里管，关掉生图时留着。
+        crate::agent_mcp::save_at(crate::agent_mcp::McpAgent::Claude, &line.onboarding, crate::image_mcp::SERVER_ID, Some(&body("/new/app"))).unwrap();
+        line.sync_image_tool(Some(&body("/new/app")), false).unwrap();
+        line.sync_image_tool(None, false).unwrap();
+        assert_eq!(tool()["command"], "/new/app");
     }
 }

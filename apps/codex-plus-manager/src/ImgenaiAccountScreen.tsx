@@ -80,9 +80,12 @@ import {
 } from "./imgenai-account-model";
 import {
   callImgenaiAccount,
+  ensureImgenaiKey,
   publishImgenaiAccount,
   type ImgenaiAccountSnapshot,
 } from "./ImgenaiAccountStore";
+import { ImgenaiImageCard } from "./ImgenaiImageCard";
+import type { ImgenaiImage } from "./useImgenaiImage";
 import type { Route } from "./routes";
 import "./ImgenaiAccount.css";
 
@@ -260,6 +263,7 @@ export function ImgenaiAccountScreen({
   claudeCodeRun,
   onSaveApiKey,
   onClearCnKey,
+  image,
   onNavigate,
   onNotify,
 }: {
@@ -270,6 +274,7 @@ export function ImgenaiAccountScreen({
   onSaveApiKey: (key: string) => Promise<boolean>;
   /** 退出登录时清掉国产模型的密钥；取和换由宿主按账户状态自动做。 */
   onClearCnKey: () => Promise<void>;
+  image: ImgenaiImage;
   onNavigate: (route: Route) => void;
   onNotify: (title: string, message: string, status?: "ok" | "warning" | "failed") => void;
 }) {
@@ -376,7 +381,7 @@ export function ImgenaiAccountScreen({
   }, [openLoginView, user?.phone]);
 
   const syncKey = useCallback(async (options: { quiet?: boolean; clearOnFail?: boolean } = {}): Promise<boolean> => {
-    const result = await callImgenaiAccount<EnsureKeyResult>("ensureKey");
+    const result = await ensureImgenaiKey();
     if (!result.ok) {
       if (options.clearOnFail && result.code && NO_SUBSCRIPTION_CODES.has(result.code)) {
         await persistApiKey("");
@@ -847,6 +852,7 @@ export function ImgenaiAccountScreen({
       await openLoginView();
       await persistApiKey("");
       await onClearCnKey();
+      await image.clear();
       onNotify(imgenaiAccountTitle(), L("已退出登录，客户端密钥已清除，imgenai 已移出供应商池", "Signed out and cleared local API key"), "ok");
     } finally {
       setBusyAction(null);
@@ -1915,6 +1921,12 @@ export function ImgenaiAccountScreen({
           </div>
         </section>
       ) : null}
+
+      <ImgenaiImageCard
+        image={image}
+        onError={(message) => onNotify(L("生图设置没有保存", "Image settings not saved"), message, "failed")}
+        onOpenSite={openSite}
+      />
 
       {/* 套餐续费、升级与切换 */}
       <section className="imgenai-acct-section">

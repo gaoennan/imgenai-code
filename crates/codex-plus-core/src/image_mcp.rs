@@ -5,6 +5,7 @@
 //!   没有任何 token；是否写进去由用户在管理器「MCP」页里手动打开（opt-in）。
 //! - 每次调用现读网关状态：本地服务端口、这个 Agent 的本地 token。这个 Agent 没开本地服务模式时
 //!   （例如 Claude Code 直连官方订阅），借用任一已开本地服务模式的 Agent 的身份，生图模型也按那个 Agent 的设置选。
+//! - imgenai：没有 Agent 接入本地服务、或客户端关着时，有生图密钥就直接请求网站（见 [`crate::imgenai_image::draw`]）。
 //! - 请求走 `POST /gw/<agent>/v1/images/generations`：选上游、轮换 Key、尺寸规整、链接转图片都由网关完成，
 //!   用量也照常记进请求日志。这里只把结果落盘，返回文件路径和一张预览图。
 
@@ -31,6 +32,8 @@ pub const TOOL_NAME: &str = "generate_image";
 /// 调用方没写模型时请求里带的名字（与 Codex 内置生图一致）。生图模型选「自动」时，
 /// 有这个模型的供应商用它，没有的用自己的第一个生图模型；固定了生图模型时网关会换掉它。
 const DEFAULT_REQUEST_MODEL: &str = "gpt-image-2";
+/// 参考图的上限：网站一次请求最多收 50 MB，base64 之后比原图大三分之一。
+const MAX_REFERENCE_BYTES: usize = 36 * 1024 * 1024;
 const PROMPT_MAX_CHARS: usize = 32_000;
 const MAX_IMAGES: u64 = 4;
 /// 单张图（含按链接下载的）上限。
@@ -47,7 +50,7 @@ const PREVIEW_MAX_RAW_BYTES: usize = 2 * 1024 * 1024;
 /// Grok 等沿用 Codex 规范的客户端默认 60 秒工具超时，生图不够用。Claude Code 没有这个字段，写入时会丢掉。
 const TOOL_TIMEOUT_TOML: &str = "tool_timeout_sec = 600";
 
-const INSTRUCTIONS: &str = "Codex++ 提供的生图工具（generate_image）：用 Codex++ 本地服务里配置的生图模型，根据文字描述生成图片，保存到本机并返回文件路径和预览。用户要画图、做插图 / 图标 / 海报 / 配图时使用。用户要把图放进项目时，用 output_dir 指定项目里的目录。工具没出现时先用 tool search 搜 generate_image 加载。";
+const INSTRUCTIONS: &str = "Codex++ 提供的生图工具（generate_image）：用 Codex++ 本地服务里配置的生图模型，根据文字描述生成图片或修改已有的图片，保存到本机并返回文件路径和预览。用户要画图、改图、做插图 / 图标 / 海报 / 配图时使用。用户要把图放进项目时，用 output_dir 指定项目里的目录。工具没出现时先用 tool search 搜 generate_image 加载。";
 
 // ---------------------------------------------------------------------------
 // MCP 条目
@@ -205,6 +208,8 @@ pub struct GenerateArgs {
     pub aspect_ratio: Option<String>,
     pub model: Option<String>,
     pub n: u64,
+    /// 参考图：本机文件路径或网址。给了就是照着它画、或在它上面改。
+    pub images: Vec<String>,
     /// 保存目录；None 时用服务的默认目录。相对路径按 MCP 进程的工作目录（Agent 的项目目录）解析。
     pub output_dir: Option<PathBuf>,
     /// 文件名（不含扩展名）。
@@ -226,7 +231,7 @@ pub fn parse_generate_args(arguments: &Value) -> anyhow::Result<GenerateArgs> {
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "prompt" | "size" | "aspect_ratio" | "model" | "n" | "output_dir" | "file_name"
+            "prompt" | "size" | "aspect_ratio" | "model" | "n" | "images" | "output_dir" | "file_name"
         ) {
             bail!("不认识的参数：{key}");
         }
@@ -258,11 +263,22 @@ pub fn parse_generate_args(arguments: &Value) -> anyhow::Result<GenerateArgs> {
             .filter(|n| (1..=MAX_IMAGES).contains(n))
             .with_context(|| format!("n 必须是 1 到 {MAX_IMAGES} 之间的整数"))?,
     };
+    let images = match arguments.get("images") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .context("images 必须是一组文件路径或网址")?,
+        Some(_) => bail!("images 必须是一组文件路径或网址"),
+    };
+    let most = crate::imgenai_image::MAX_REFERENCES;
+    ensure!(images.len() <= most, "参考图最多 {most} 张");
     let output_dir = optional_text(arguments, "output_dir")?.map(PathBuf::from);
     let file_name = optional_text(arguments, "file_name")?
         .map(|name| sanitize_file_stem(&name))
         .filter(|name| !name.is_empty());
-    Ok(GenerateArgs { prompt, size, aspect_ratio, model, n, output_dir, file_name })
+    Ok(GenerateArgs { prompt, size, aspect_ratio, model, n, images, output_dir, file_name })
 }
 
 /// 发给本地服务的请求体（OpenAI Images 格式）。
@@ -281,6 +297,29 @@ pub fn request_body(args: &GenerateArgs) -> Value {
         body["n"] = json!(args.n);
     }
     body
+}
+
+/// 参考图换成能放进请求的写法：网址原样，本机文件读成 data URL。相对路径按 `cwd` 解析，不是图片的不发。
+pub fn load_references(sources: &[String], cwd: &Path) -> anyhow::Result<Vec<String>> {
+    let mut total = 0;
+    sources
+        .iter()
+        .map(|source| {
+            if ["http://", "https://", "data:image/"].iter().any(|prefix| source.starts_with(prefix)) {
+                return Ok(source.clone());
+            }
+            let path = match source.strip_prefix("~/") {
+                Some(rest) => crate::computer_use::home_dir().join(rest),
+                None => cwd.join(source.strip_prefix("file://").unwrap_or(source)),
+            };
+            let size = std::fs::metadata(&path).with_context(|| format!("找不到参考图 {}", path.display()))?.len();
+            total += usize::try_from(size).unwrap_or(usize::MAX / 2);
+            ensure!(total <= MAX_REFERENCE_BYTES, "参考图太大（加起来最多 {} MB）", MAX_REFERENCE_BYTES / 1024 / 1024);
+            let bytes = std::fs::read(&path).with_context(|| format!("读取参考图 {} 失败", path.display()))?;
+            let (mime, _) = sniff_image(&bytes).with_context(|| format!("{} 不是图片（支持 PNG / JPEG / WebP / GIF）", path.display()))?;
+            Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)))
+        })
+        .collect()
 }
 
 /// 文件名去掉扩展名、路径分隔符和各平台的非法字符；中文等保留。
@@ -564,7 +603,7 @@ impl ImageMcpServer {
             "name": TOOL_NAME,
             "title": "生成图片（Codex++）",
             "description": format!(
-                "用 Codex++ 本地服务里配置的生图模型，根据文字描述生成图片。图片保存为本机文件，返回文件路径和预览。默认保存到 {}；用户要把图放进项目时用 output_dir 指定目录。{hint}",
+                "用 Codex++ 本地服务里配置的生图模型，根据文字描述生成图片，或在给出的图片（images）上修改。图片保存为本机文件，返回文件路径和预览。默认保存到 {}；用户要把图放进项目时用 output_dir 指定目录。{hint}",
                 default_dir.display()
             ),
             "inputSchema": {
@@ -575,6 +614,7 @@ impl ImageMcpServer {
                     "aspect_ratio": { "type": "string", "description": "可选：画面比例，写成 宽:高（如 1:1、16:9、9:16、4:3、3:4）。" },
                     "model": { "type": "string", "description": "可选：生图模型名。不写用 Codex++ 里为这个 Agent 选的生图模型。" },
                     "n": { "type": "integer", "minimum": 1, "maximum": MAX_IMAGES, "description": "可选：生成几张，默认 1。" },
+                    "images": { "type": "array", "items": { "type": "string" }, "maxItems": crate::imgenai_image::MAX_REFERENCES, "description": "可选：参考图，写本机文件路径或网址。要修改某张图、或照着某张图画时给，prompt 里写清楚怎么改。" },
                     "output_dir": { "type": "string", "description": "可选：保存目录。绝对路径，或相对当前工作目录的路径；不存在会自动创建。" },
                     "file_name": { "type": "string", "description": "可选：文件名（不含扩展名，扩展名按图片格式自动加）。同名文件不会被覆盖。" }
                 },
@@ -639,9 +679,26 @@ impl ImageMcpServer {
             bail!("没有这个工具：{name}");
         }
         let args = parse_generate_args(arguments)?;
-        let endpoint = self.endpoint()?;
-        let response = self.request(&endpoint, &request_body(&args)).await?;
-        let images = collect_images(&response, &self.download_http).await?;
+        let mut body = request_body(&args);
+        let references = load_references(&args.images, &self.cwd)?;
+        if !references.is_empty() {
+            body["images"] = references.into_iter().map(|image| json!({ "image_url": image })).collect();
+        }
+        let mut images = collect_images(&self.draw(&body).await?, &self.download_http).await?;
+        // 有的生图接口一次只画一张：不够的接着要，画成的先留下。
+        let missing = (args.n as usize).saturating_sub(images.len());
+        let mut failed = None;
+        if missing > 0 {
+            if let Some(fields) = body.as_object_mut() {
+                fields.remove("n");
+            }
+            for answer in futures_util::future::join_all((0..missing).map(|_| self.draw(&body))).await {
+                match answer {
+                    Ok(answer) => images.extend(collect_images(&answer, &self.download_http).await?),
+                    Err(error) => failed = Some(format!("{error:#}")),
+                }
+            }
+        }
         let dir = match &args.output_dir {
             Some(dir) if dir.is_absolute() => dir.clone(),
             Some(dir) => self.cwd.join(dir),
@@ -651,6 +708,9 @@ impl ImageMcpServer {
         let mut text = format!("已生成 {} 张图片，保存在：", images.len());
         for path in &paths {
             text.push_str(&format!("\n- {}", path.display()));
+        }
+        if let Some(failed) = failed {
+            text.push_str(&format!("\n还有几张没画成：{failed}"));
         }
         let revised: Vec<&str> = images.iter().filter_map(|image| image.revised_prompt.as_deref()).collect();
         if let Some(first) = revised.first() {
@@ -665,8 +725,27 @@ impl ImageMcpServer {
         Ok(content)
     }
 
+    /// 先走本地服务；没有 Agent 接入、或客户端关着时，有 imgenai 生图密钥就直接请求网站。
+    async fn draw(&self, body: &Value) -> anyhow::Result<Value> {
+        let failed = match self.endpoint() {
+            Ok(endpoint) => match self.request(&endpoint, body).await {
+                Err(error) if error.is::<GatewayDown>() => error,
+                answer => return answer,
+            },
+            Err(error) => error,
+        };
+        if let EndpointSource::Gateway(agent) = &self.source
+            && let Some(answer) = crate::imgenai_image::draw(&Self::load_gateway(agent), agent, body).await?
+        {
+            return Ok(answer);
+        }
+        Err(failed)
+    }
+
     async fn request(&self, endpoint: &GatewayEndpoint, body: &Value) -> anyhow::Result<Value> {
-        let url = format!("{}/v1/images/generations", endpoint.base_url.trim_end_matches('/'));
+        // 带参考图的按 Codex 改图的格式发到 edits，网关再按上游换写法。
+        let kind = if body.get("images").is_some() { "edits" } else { "generations" };
+        let url = format!("{}/v1/images/{kind}", endpoint.base_url.trim_end_matches('/'));
         let mut response = self
             .gateway_http
             .post(&url)
@@ -676,7 +755,7 @@ impl ImageMcpServer {
             .await
             .map_err(|error| {
                 if error.is_connect() {
-                    anyhow::anyhow!("连不上 Codex++ 本地服务（{}）：请确认 Codex++ 正在运行", endpoint.base_url)
+                    GatewayDown(endpoint.base_url.clone()).into()
                 } else if error.is_timeout() {
                     anyhow::anyhow!("生图超时（{} 秒）", REQUEST_TIMEOUT.as_secs())
                 } else {
@@ -705,6 +784,11 @@ impl ImageMcpServer {
         serde_json::from_slice(&bytes).context("Codex++ 本地服务的答复不是 JSON")
     }
 }
+
+/// 本地服务连不上（客户端没开着）。
+#[derive(Debug, thiserror::Error)]
+#[error("连不上 Codex++ 本地服务（{0}）：请确认 Codex++ 正在运行")]
+struct GatewayDown(String);
 
 /// stdio 循环：每行一个 JSON-RPC 请求。工具调用并行处理，慢的生图不挡后面的请求。
 pub async fn serve(server: ImageMcpServer) -> anyhow::Result<()> {

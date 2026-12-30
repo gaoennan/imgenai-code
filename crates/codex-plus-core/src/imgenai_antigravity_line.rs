@@ -35,11 +35,13 @@ struct State {
     saved: bool,
     gateway: Option<Value>,
     models: Option<Value>,
+    /// 生图工具是这里装的。
+    image_tool: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { keep: true, used: false, saved: false, gateway: None, models: None }
+        Self { keep: true, used: false, saved: false, gateway: None, models: None, image_tool: false }
     }
 }
 
@@ -117,6 +119,18 @@ impl AntigravityLine {
     pub fn restore(&self) -> anyhow::Result<()> {
         let state = self.load_state();
         self.put_back(state)
+    }
+
+    /// 生图工具（[`crate::image_mcp`]）跟着线路走，和 Claude Code 一样；工具单独放在同目录的 `mcp_config.json`。
+    pub fn sync_image_tool(&self, body: Option<&str>, asked: bool) -> anyhow::Result<()> {
+        let mut state = self.load_state();
+        let tools = self.config.with_file_name("mcp_config.json");
+        let installed = crate::agent_mcp::keep_own_entry(&tools, crate::image_mcp::SERVER_ID, body, state.image_tool, asked)?;
+        if installed != state.image_tool {
+            state.image_tool = installed;
+            self.save_state(&state)?;
+        }
+        Ok(())
     }
 
     fn write_line(&self, mut state: State, line: &Line) -> anyhow::Result<()> {
@@ -392,5 +406,22 @@ mod tests {
         std::fs::write(&line.config, company).unwrap();
         line.set_keep(false, None).unwrap();
         assert_eq!(std::fs::read_to_string(&line.config).unwrap(), company);
+    }
+
+    #[test]
+    fn image_tool_goes_into_the_shared_tool_file() {
+        let (_temp, line) = line(Some("{}"));
+        let tools = line.config.with_file_name("mcp_config.json");
+        // Antigravity 自己会建一个空文件。
+        std::fs::write(&tools, "").unwrap();
+        line.remember(&Line::gemini("sk-one")).unwrap();
+        let body = crate::image_mcp::mcp_toml_body(Path::new("/app"), Path::new("/state"), &crate::tools::ToolId::Claude).unwrap();
+        line.sync_image_tool(Some(&body), false).unwrap();
+        let read_tools = || -> Value { serde_json::from_slice(&std::fs::read(&tools).unwrap()).unwrap() };
+        assert_eq!(read_tools()["mcpServers"][crate::image_mcp::SERVER_ID]["command"], "/app");
+        line.set_keep(false, None).unwrap();
+        line.sync_image_tool(None, false).unwrap();
+        assert_eq!(read_tools()["mcpServers"], json!({}));
+        assert!(!line.load_state().image_tool);
     }
 }

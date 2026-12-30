@@ -69,12 +69,12 @@ export function ImgenaiImageCard({ image, onOpenSite, onError }: {
   });
 
   const note = !on
-    ? L("已关闭，Codex 和 Claude Code 里不再出现生图工具", "Off — no image tool in Codex or Claude Code")
+    ? L("已关闭，几个 Agent 里都不再出现生图工具", "Off — no image tool in any agent")
     : error
       ? error
       : !ready
         ? L("正在准备…", "Preparing…")
-        : L("在 Codex、Claude Code 里直接说要画什么；Codex 画图时保持 imgenai Code 打开", "Just ask in Codex or Claude Code. Keep imgenai Code open for Codex");
+        : L("在 Codex、Claude Code、Antigravity 里直接说要画什么；Codex 画图时保持 imgenai Code 打开", "Just ask in Codex, Claude Code or Antigravity. Keep imgenai Code open for Codex");
 
   return (
     <section className="imgenai-acct-section">

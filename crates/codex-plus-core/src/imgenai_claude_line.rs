@@ -199,27 +199,10 @@ impl ClaudeLine {
     /// 让 Claude Code 里的生图工具和现在的情况一致。`body` 是要写的 MCP 条目，None 表示不该有：是这里装的就拿掉。
     /// `asked`：用户刚点了启动或打开开关。后台刷新时只装一次，用户在「MCP」页拿掉的不再加回来。
     pub fn sync_image_tool(&self, body: Option<&str>, asked: bool) -> anyhow::Result<()> {
-        use crate::agent_mcp::{McpAgent, load_at, save_at};
         let mut state = self.load_state();
-        let id = crate::image_mcp::SERVER_ID;
-        let Some(body) = body else {
-            if state.image_tool {
-                save_at(McpAgent::Claude, &self.onboarding, id, None)?;
-                state.image_tool = false;
-                self.save_state(&state)?;
-            }
-            return Ok(());
-        };
-        let current = load_at(McpAgent::Claude, &self.onboarding)?.entries.into_iter().find(|entry| entry.id == id);
-        if current.is_none() && state.image_tool && !asked {
-            return Ok(());
-        }
-        // 应用挪了位置时条目里的路径也跟着改。
-        if current.as_ref().is_none_or(|entry| entry.toml_body.trim() != body.trim()) {
-            save_at(McpAgent::Claude, &self.onboarding, id, Some(body))?;
-        }
-        if current.is_none() {
-            state.image_tool = true;
+        let installed = crate::agent_mcp::keep_own_entry(&self.onboarding, crate::image_mcp::SERVER_ID, body, state.image_tool, asked)?;
+        if installed != state.image_tool {
+            state.image_tool = installed;
             self.save_state(&state)?;
         }
         Ok(())

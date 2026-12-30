@@ -114,6 +114,26 @@ pub fn save_at(agent: McpAgent, path: &Path, id: &str, toml_body: Option<&str>) 
     write_with_backup(path, before.as_deref(), &rendered)
 }
 
+/// 本应用替用户装进 `mcpServers`（Claude Code、Antigravity 都是这个写法）的一条，跟着线路装上和拿掉。
+/// `installed`：上次是不是这里装的；返回现在是不是。`body` 为 `None` 表示不该有。
+/// 用户自己拿掉的，后台刷新（`asked` 为假）不加回来；用户自己加的只跟着应用位置改路径，不拿掉。
+pub fn keep_own_entry(path: &Path, id: &str, body: Option<&str>, installed: bool, asked: bool) -> anyhow::Result<bool> {
+    let Some(body) = body else {
+        if installed {
+            save_at(McpAgent::Claude, path, id, None)?;
+        }
+        return Ok(false);
+    };
+    let current = load_at(McpAgent::Claude, path)?.entries.into_iter().find(|entry| entry.id == id);
+    if current.is_none() && installed && !asked {
+        return Ok(true);
+    }
+    if current.as_ref().is_none_or(|entry| entry.toml_body.trim() != body.trim()) {
+        save_at(McpAgent::Claude, path, id, Some(body))?;
+    }
+    Ok(installed || current.is_none())
+}
+
 fn validate_id(id: &str) -> anyhow::Result<()> {
     let id = id.trim();
     if id.is_empty() {

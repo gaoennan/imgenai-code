@@ -101,6 +101,7 @@ pub async fn call(config: &Value, data_dir: &Path, method: &str, params: &Value)
         "imageInfo" => account.image_info(params).await,
         "syncImageTool" => {
             account.sync_image_tool(false);
+            account.sync_antigravity_image_tool(false);
             Ok(json!({}))
         }
         "freeTrial" => account.post_message("/api/relay/free-trial", "已开通免费试用").await,
@@ -427,9 +428,10 @@ impl Account {
         self.write_sessions(&sessions)?;
         // 退出登录后 Antigravity 和 Claude 也不再用这个账号的密钥；还有别的账号时，下次刷新状态会换成它的。
         log_line_error("logout", self.antigravity_line().restore());
+        self.sync_antigravity_image_tool(false);
         log_claude_line_error("logout", self.claude_line().restore());
-        self.sync_image_tool(false);
         log_claude_line_error("logout", self.claude_desktop().restore());
+        self.sync_image_tool(false);
         Ok(json!({ "loggedIn": sessions.active.is_some(), "user": sessions.user(), "accounts": sessions.summary() }))
     }
 
@@ -731,6 +733,7 @@ impl Account {
         let choice = self.sources().get(ANTIGRAVITY_AGENT);
         let route = self.antigravity_route(choice.line(), &data, &choice, false).await?;
         log_line_error("refresh", self.antigravity_line().refresh(route.as_ref()));
+        self.sync_antigravity_image_tool(false);
         Ok(self.antigravity_page(&data, &choice, route.as_ref()))
     }
 
@@ -832,6 +835,7 @@ impl Account {
             let saved = self.antigravity_line().remember(&route);
             let active = saved.as_ref().is_ok_and(|active| *active);
             log_line_error("launch", saved.map(|_| ()));
+            self.sync_antigravity_image_tool(true);
             active
         };
         let launched = match mode {
@@ -859,6 +863,7 @@ impl Account {
         let line = self.antigravity_line();
         line.set_keep(keep, route.as_ref())
             .map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
+        self.sync_antigravity_image_tool(keep);
         Ok(json!({ "keepLine": line.keep(), "lineActive": line.active() }))
     }
 
@@ -1092,12 +1097,15 @@ impl Account {
         // 查安装位置、等旧进程退出都可能要好几秒。
         tokio::task::spawn_blocking(move || connect_desktop(&desktop, &line, restart, open, save))
             .await
-            .map_err(|error| ApiError::code(format!("打开桌面版失败：{error}"), "LAUNCH_FAILED"))?
+            .map_err(|error| ApiError::code(format!("打开桌面版失败：{error}"), "LAUNCH_FAILED"))??;
+        self.sync_image_tool(true);
+        Ok(())
     }
 
     fn restore_claude_desktop(&self) -> ApiResult<Value> {
         let desktop = self.claude_desktop();
         desktop.disconnect().map_err(|error| ApiError::code(format!("{error:#}"), "LINE_FAILED"))?;
+        self.sync_image_tool(false);
         Ok(json!({ "message": "已恢复桌面版原来的设置，重新打开后生效", "desktopConnected": desktop.connected() }))
     }
 
@@ -1121,13 +1129,25 @@ impl Account {
     /// Claude Code 走着 imgenai 线路、又有生图密钥时，给它装上生图工具；否则把这里装的拿掉。装不上不影响线路本身。
     fn sync_image_tool(&self, asked: bool) {
         let line = self.claude_line();
-        let body = (self.can_draw && line.in_use() && line.active())
-            .then(|| {
-                let program = std::env::current_exe()?;
-                crate::image_mcp::mcp_toml_body(&program, &crate::paths::default_app_state_dir(), &ToolId::Claude)
-            })
-            .transpose();
-        log_claude_line_error("image_tool", body.and_then(|body| line.sync_image_tool(body.as_deref(), asked)));
+        // 桌面版的 Code 会话读的也是 Claude Code 的这份配置。
+        let wanted = line.in_use() && line.active() || self.claude_desktop().connected();
+        let result = self.image_tool(wanted).and_then(|body| line.sync_image_tool(body.as_deref(), asked));
+        log_claude_line_error("image_tool", result);
+    }
+
+    fn sync_antigravity_image_tool(&self, asked: bool) {
+        let line = self.antigravity_line();
+        let result = self.image_tool(line.in_use() && line.active()).and_then(|body| line.sync_image_tool(body.as_deref(), asked));
+        log_line_error("image_tool", result);
+    }
+
+    /// 生图工具的启动配置；用不上或画不了时为 `None`。型号统一跟着「生图」卡，所以都按 Claude Code 的身份启动。
+    fn image_tool(&self, wanted: bool) -> anyhow::Result<Option<String>> {
+        if !wanted || !self.can_draw {
+            return Ok(None);
+        }
+        let program = std::env::current_exe()?;
+        crate::image_mcp::mcp_toml_body(&program, &crate::paths::default_app_state_dir(), &ToolId::Claude).map(Some)
     }
 
     fn claude_line(&self) -> ClaudeLine {

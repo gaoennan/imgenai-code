@@ -18,8 +18,9 @@ if [ "$#" -eq 0 ]; then
 fi
 
 cd "$ROOT"
-# 去掉代理：本地网络测试会被代理劫持而假失败。编译产物放在桌面（iCloud 同步）以外。
-exec env -u all_proxy -u ALL_PROXY -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY -u NO_PROXY -u no_proxy \
+# 去掉代理：本地网络测试会被代理劫持而假失败。光清掉环境变量不够，reqwest 会改读系统代理，所以写明本机地址直连。编译产物放在桌面（iCloud 同步）以外。
+exec env -u all_proxy -u ALL_PROXY -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY -u no_proxy \
+  NO_PROXY="127.0.0.1,localhost,::1" \
   PATH="/opt/homebrew/opt/rustup/bin:$PATH" \
   CARGO_HOME="${CARGO_HOME:-$REAL_HOME/.cargo}" \
   RUSTUP_HOME="${RUSTUP_HOME:-$REAL_HOME/.rustup}" \

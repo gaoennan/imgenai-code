@@ -185,7 +185,7 @@ pub async fn draw(gateway: &GatewaySettings, agent: &ToolId, body: &Value) -> an
 /// 网站 `/v1/models` 里能给客户选的：型号、每张多少积分、有哪几档清晰度。内部路由用的不列。
 pub fn catalog(models: &Value) -> Vec<Value> {
     let listed = models.get("data").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    listed
+    let mut models: Vec<Value> = listed
         .iter()
         .filter_map(|item| {
             let id = item.get("id")?.as_str()?.trim();
@@ -202,7 +202,10 @@ pub fn catalog(models: &Value) -> Vec<Value> {
                 .collect();
             Some(json!({ "id": id, "credits": item.get("credits_per_call").and_then(Value::as_u64).unwrap_or(0), "sizes": sizes }))
         })
-        .collect()
+        .collect();
+    // GPT Image 排前面：没选过型号时用的就是它，各处「自动」显示的也是排第一的那个。
+    models.sort_by_key(|model| !model["id"].as_str().is_some_and(|id| id.starts_with("gpt-image")));
+    models
 }
 
 #[cfg(test)]
@@ -295,8 +298,8 @@ mod tests {
     #[test]
     fn catalog_lists_what_customers_can_pick() {
         let models = json!({ "data": [
-            { "id": "gpt-image-2", "credits_per_call": 600, "supported_sizes": ["auto"] },
             { "id": "nano-banana-pro", "credits_per_call": 1800, "supported_sizes": ["1K", "2K", "4K"] },
+            { "id": "gpt-image-2", "credits_per_call": 600, "supported_sizes": ["auto"] },
             { "id": "nano-banana-2-4k-cl", "credits_per_call": 13000, "supported_sizes": ["4K"] },
             { "id": "gpt-6-sol" },
         ] });
